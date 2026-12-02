@@ -1,0 +1,272 @@
+#include "bindings.h"
+
+#include <windows.h>
+#include <d3d11.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "dx12.h"
+#include "log.h"
+
+namespace nier {
+
+  namespace {
+
+    constexpr uint32_t FrameSlot = 3u;     // Device vf3 runs once per frame
+
+    // Offsets in the Hw context (state cache at +0xA0); stage 0 = VS, 1 = PS
+    constexpr size_t VertexBuffers = 0xC0;         // ID3D11Buffer*[8]
+    constexpr size_t IndexBufferImpl = 0x148;      // impl {ID3D11Buffer*, DXGI_FORMAT}
+    constexpr size_t ConstantBuffers[2] = { 0x168, 0x1E0 };   // ID3D11Buffer*[14]
+    constexpr size_t ShaderResources[2] = { 0x258, 0x360 };   // ID3D11ShaderResourceView*[32]
+    constexpr size_t Samplers[2] = { 0x468, 0x4F0 };          // ID3D11SamplerState*[16]
+
+    struct Entry {
+      const void* key;
+      BindKind    kind;
+    };
+
+    std::mutex                                                g_lock;
+    std::unordered_map<const void*, Entry>                    g_objects;   // D3D11 object -> DX12 copy
+    std::unordered_multimap<const void*, const void*>         g_byKey;     // key -> D3D11 objects
+
+    // Census results, sorted by category
+    enum Category : uint32_t { CatVb, CatIb, CatCb, CatSrv, CatSampler, CatCount };
+    const char* const CategoryName[CatCount] = { "VB", "IB", "CB", "SRV", "sampler" };
+
+    enum Missing : uint32_t { MissRenderTarget, MissTexture, MissBuffer, MissUnknown, MissCount };
+    const char* const MissingName[MissCount] = { "render target", "other texture", "other buffer", "unknown" };
+
+    struct Census {
+      uint64_t draws = 0;
+      uint64_t refs[CatCount] = { };
+      uint64_t byKind[CatCount][size_t(BindKind::Count)] = { };
+      uint64_t missing[CatCount][MissCount] = { };
+      uint64_t made[CatCount] = { };                 // DX12 GPU resources created during this census
+      std::unordered_set<const void*> distinct[CatCount];
+      std::unordered_map<const void*, Missing> classified;
+    };
+
+    const uint64_t*        g_frame = nullptr;
+    std::atomic<bool>      g_request;
+    uint64_t               g_censusFrame = ~0ull;      // frame being checked
+    bool                   g_armed = false;
+    Census                 g_census;
+    std::vector<std::string> g_results;                // lines for the reporter
+    std::mutex             g_resultLock;
+
+    const char* const KindName[size_t(BindKind::Count)] = { "texture", "static", "immutable CB", "dynamic CB (ring)",
+      "dynamic VB/IB", "structured (ring)", "GPU resource" };
+
+    template<typename T> T field(const void* p, size_t offset) {
+      T v;
+      std::memcpy(&v, static_cast<const uint8_t*>(p) + offset, sizeof(T));
+      return v;
+    }
+
+    // What an unregistered SRV / buffer points at (asked once per object per census)
+    Missing classify(const void* obj, Category cat) {
+      auto it = g_census.classified.find(obj);
+
+      if (it != g_census.classified.end())
+        return it->second;
+
+      Missing m = MissUnknown;
+      ID3D11Resource* res = nullptr;
+
+      if (cat == CatSrv)
+        static_cast<ID3D11View*>(const_cast<void*>(obj))->GetResource(&res);
+      else
+        static_cast<ID3D11Resource*>(const_cast<void*>(obj))->AddRef(), res = static_cast<ID3D11Resource*>(const_cast<void*>(obj));
+
+      if (res) {
+        D3D11_RESOURCE_DIMENSION dim;
+        res->GetType(&dim);
+
+        if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
+          m = MissBuffer;
+        } else {
+          m = MissTexture;
+          ID3D11Texture2D* tex = nullptr;
+
+          if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex)))) {
+            D3D11_TEXTURE2D_DESC td;
+            tex->GetDesc(&td);
+
+            if (td.BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_UNORDERED_ACCESS))
+              m = MissRenderTarget;
+
+            tex->Release();
+          }
+        }
+
+        // Render targets, depth buffers and buffers written on the GPU: make the DX12 copy now, so the next census
+        // (and the draw path) finds it; static data the creation hooks missed stays "missing"
+        if ((m == MissRenderTarget || m == MissBuffer) && dx12EnsureGpuResource(res)) {
+          g_objects[obj] = { res, BindKind::GpuResource };
+          g_byKey.emplace(res, obj);
+          g_census.made[cat]++;
+        }
+
+        res->Release();
+      }
+
+      g_census.classified.emplace(obj, m);
+      return m;
+    }
+
+    void count(Category cat, const void* obj) {
+      if (!obj)
+        return;
+
+      g_census.refs[cat]++;
+      g_census.distinct[cat].insert(obj);
+
+      if (cat == CatSampler)
+        return;                                   // samplers are made from their D3D11 desc, nothing to look up
+
+      auto it = g_objects.find(obj);
+
+      if (it != g_objects.end())
+        g_census.byKind[cat][size_t(it->second.kind)]++;
+      else
+        g_census.missing[cat][classify(obj, cat)]++;
+    }
+
+    void publish() {
+      std::vector<std::string> lines;
+      char buf[700];
+      snprintf(buf, sizeof(buf), "binding census frame %llu: %llu draws", static_cast<unsigned long long>(g_censusFrame),
+        static_cast<unsigned long long>(g_census.draws));
+      lines.push_back(buf);
+
+      for (uint32_t c = 0; c < CatCount; c++) {
+        int n = snprintf(buf, sizeof(buf), "  %-7s %7llu bindings, %5zu objects |", CategoryName[c],
+          static_cast<unsigned long long>(g_census.refs[c]), g_census.distinct[c].size());
+
+        for (size_t k = 0; k < size_t(BindKind::Count); k++) {
+          if (g_census.byKind[c][k])
+            n += snprintf(buf + n, sizeof(buf) - n, " %s %llu,", KindName[k], static_cast<unsigned long long>(g_census.byKind[c][k]));
+        }
+
+        for (uint32_t m = 0; m < MissCount; m++) {
+          if (g_census.missing[c][m])
+            n += snprintf(buf + n, sizeof(buf) - n, " MISSING %s %llu,", MissingName[m], static_cast<unsigned long long>(g_census.missing[c][m]));
+        }
+
+        if (g_census.made[c])
+          snprintf(buf + n, sizeof(buf) - n, " (made %llu GPU resources)", static_cast<unsigned long long>(g_census.made[c]));
+
+        lines.push_back(buf);
+      }
+
+      std::lock_guard lock(g_resultLock);
+      g_results = std::move(lines);
+    }
+
+  }
+
+
+  void bindRegister(const void* d3dObject, const void* key, BindKind kind) {
+    if (!d3dObject || !key)
+      return;
+
+    std::lock_guard lock(g_lock);
+    g_objects[d3dObject] = { key, kind };
+    g_byKey.emplace(key, d3dObject);
+  }
+
+
+  void bindUnregisterKey(const void* key) {
+    std::lock_guard lock(g_lock);
+    auto range = g_byKey.equal_range(key);
+
+    for (auto it = range.first; it != range.second; ++it) {
+      auto obj = g_objects.find(it->second);
+
+      if (obj != g_objects.end() && obj->second.key == key)
+        g_objects.erase(obj);
+    }
+
+    g_byKey.erase(range.first, range.second);
+  }
+
+
+  void hookBindings(const HookedClass& device) {
+    if (device.counts)
+      g_frame = &device.counts[FrameSlot];
+  }
+
+
+  void bindCensusDraw(const void* ctx) {
+    if (!g_frame || !ctx)
+      return;
+
+    uint64_t frame = *reinterpret_cast<const volatile uint64_t*>(g_frame);
+
+    // Idle unless a census was asked for: start on the next frame, finish when the frame number moves on
+    if (!g_armed) {
+      if (!g_request.load(std::memory_order_relaxed))
+        return;
+
+      g_request = false;
+      g_armed = true;
+      g_censusFrame = frame + 1u;
+      g_census = Census();
+      return;
+    }
+
+    if (frame < g_censusFrame)
+      return;
+
+    if (frame > g_censusFrame) {
+      publish();
+      g_armed = false;
+      return;
+    }
+
+    std::lock_guard lock(g_lock);
+    g_census.draws++;
+
+    for (uint32_t i = 0; i < 8u; i++)
+      count(CatVb, field<const void*>(ctx, VertexBuffers + 8u * i));
+
+    if (auto impl = field<const void*>(ctx, IndexBufferImpl))
+      count(CatIb, field<const void*>(impl, 0));
+
+    for (uint32_t s = 0; s < 2u; s++) {
+      for (uint32_t i = 0; i < 14u; i++)
+        count(CatCb, field<const void*>(ctx, ConstantBuffers[s] + 8u * i));
+
+      for (uint32_t i = 0; i < 32u; i++)
+        count(CatSrv, field<const void*>(ctx, ShaderResources[s] + 8u * i));
+
+      for (uint32_t i = 0; i < 16u; i++)
+        count(CatSampler, field<const void*>(ctx, Samplers[s] + 8u * i));
+    }
+  }
+
+
+  void reportBindings(uint32_t seconds) {
+    // Ask for a census every 30 s; the lines of the last finished one go to the log
+    if (seconds % 30u == 0u)
+      g_request = true;
+
+    std::vector<std::string> lines;
+    {
+      std::lock_guard lock(g_resultLock);
+      lines.swap(g_results);
+    }
+
+    for (const auto& l : lines)
+      log("%s", l.c_str());
+  }
+
+}

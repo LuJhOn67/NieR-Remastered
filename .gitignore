@@ -6,3 +6,4 @@ out/
 catalog.json
 __pycache__/
 *.zip
+engine/build/

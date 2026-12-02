@@ -1,0 +1,59 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include "fixedstate.h"
+
+namespace nier {
+
+  // Stage 2: our own DX12 device next to the game's renderer. Every texture the game creates from a DDS is copied
+  // into a DX12 texture on a worker thread (the game keeps drawing with its own D3D11 / DXVK path for now), so the
+  // DX12 side builds up the same resources before it takes over any drawing.
+  void dx12MirrorTexture(const void* hwTexture, const uint8_t* dds, uint32_t size, bool srgb);
+
+  // The game destroyed this Hw texture object: drop its waiting job and its DX12 copy
+  void dx12ReleaseTexture(const void* hwTexture);
+
+  // Static vertex / index buffers, keyed by the Hw buffer impl block (the Hw buffer objects live in reused pools,
+  // the impl is allocated per buffer and freed by the game's buffer release function)
+  void dx12MirrorBuffer(const void* impl, const void* data, uint32_t size);
+  void dx12ReleaseBuffer(const void* impl);
+
+  // A combination of the game's own shaders (DXBC) and input layout seen at draw time. The DX12 side builds a
+  // graphics pipeline state object from it (root signature: VS / PS tables of 14 CBV, 32 SRV, 16 samplers like the
+  // Hw state cache, plus 8 UAV for PS) to prove the original shaders run on DX12 as they are.
+  struct PipelineElement {
+    const char* semantic = nullptr;     // the game's own string (static, in the exe)
+    uint32_t    semanticIndex = 0;
+    uint32_t    format = 0;             // DXGI_FORMAT
+    uint32_t    slot = 0;
+    uint32_t    offset = 0;
+  };
+
+  struct PipelineJob {
+    std::shared_ptr<const std::vector<uint8_t>>         vs, ps;      // ps may be null (depth only)
+    std::shared_ptr<const std::vector<PipelineElement>> elements;    // may be null (no vertex input)
+    std::shared_ptr<const FixedState>                   fixed;       // real blend / raster / depth / targets
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE                       topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+  };
+
+  void dx12ValidatePipeline(PipelineJob job);
+
+  // Data the game rewrites every frame (constant buffer updates, structured buffer uploads): each write is copied
+  // into the current frame's segment of one persistently mapped upload buffer (3 frames, 256-byte aligned like a
+  // CBV) and the latest version per key (the game's buffer impl) is remembered for the draw path (stage 3).
+  void dx12DynamicWrite(const void* key, const void* data, uint32_t size);
+
+  // Called on the first write of a new frame (Device vf3 count changed): the next segment of the ring starts
+  void dx12FrameEnd();
+
+  // Resources the game creates on the GPU (render targets, depth buffers, buffers written by compute): made on the
+  // DX12 side from the D3D11 resource's own desc (same format, size, mips, samples, bind flags) the first time a
+  // draw needs one. Contents come from DX12 rendering in stage 3. Returns false if it could not be made.
+  bool dx12EnsureGpuResource(void* d3d11Resource);
+
+  void dx12Report(uint32_t seconds);
+
+}

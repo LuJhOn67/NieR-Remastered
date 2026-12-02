@@ -1,0 +1,33 @@
+#pragma once
+
+#include <cstdint>
+
+#include "hooks.h"
+
+namespace nier {
+
+  // Stage 3: the D3D11 objects the Hw state cache holds (ID3D11Buffer* for vertex / constant buffers,
+  // ID3D11ShaderResourceView*, ID3D11SamplerState*; the index buffer as its impl) mapped to what the DX12 side has
+  // for them. Creation hooks register each D3D11 object with the key of its DX12 copy.
+  enum class BindKind : uint8_t {
+    Texture,          // key = Hw texture object (dx12MirrorTexture)
+    StaticBuffer,     // key = buffer impl (dx12MirrorBuffer: static VB / IB)
+    ImmutableCB,      // key = buffer impl (dx12MirrorBuffer)
+    DynamicCB,        // key = buffer impl (dx12DynamicWrite ring versions)
+    DynamicBuffer,    // dynamic VB / IB: not on DX12 yet (copied per draw in stage 3)
+    Structured,       // key = structured buffer impl (dx12DynamicWrite ring versions)
+    GpuResource,      // key = ID3D11Resource* (dx12EnsureGpuResource: render targets, depth, compute buffers)
+    Count
+  };
+
+  void bindRegister(const void* d3dObject, const void* key, BindKind kind);
+  void bindUnregisterKey(const void* key);
+
+  // Hw context state cache layout (ctx+0xA0): see FINDINGS "Hw layer ABI". Every 30 s one whole frame is checked:
+  // each draw's bound vertex / index / constant buffers, shader resource views and samplers are looked up here, and
+  // the ones nobody registered are sorted out (render targets, other textures, other buffers).
+  void hookBindings(const HookedClass& device);
+  void bindCensusDraw(const void* ctx);
+  void reportBindings(uint32_t seconds);
+
+}

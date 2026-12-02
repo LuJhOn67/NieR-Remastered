@@ -69,8 +69,8 @@ namespace dxvk {
     if (!Config::getUserConfig().getOption<bool>("d3d11.nierTextures", true))
       return;
 
-    // Largest replacement size to upload (0 = no limit); bigger files start at a smaller mip (saves VRAM)
-    m_maxSize = uint32_t(std::max(0, Config::getUserConfig().getOption<int32_t>("d3d11.nierTexturesMaxSize", 0)));
+    // Largest replacement size to upload (default 2048, 0 = no limit); bigger files start at a smaller mip (saves VRAM)
+    m_maxSize = uint32_t(std::max(0, Config::getUserConfig().getOption<int32_t>("d3d11.nierTexturesMaxSize", 2048)));
 
     std::string exe = env::getExePath();
     m_dir = exe.substr(0, exe.find_last_of("\\/") + 1u) + "nier_textures\\";
@@ -92,7 +92,7 @@ namespace dxvk {
     ::FindClose(handle);
 
     m_enabled = !m_files.empty();
-    report(str::format("texture replacement: ", m_files.size(), " textures in ", m_dir));
+    report(str::format("texture replacement: ", m_files.size(), " textures in ", m_dir, ", max size ", m_maxSize ? std::to_string(m_maxSize) : std::string("none")));
   }
 
 
@@ -201,17 +201,20 @@ namespace dxvk {
     if (!file)
       return false;
 
-    out.file.resize(size_t(file.tellg()));
+    // Read the headers first and only the mips we upload afterwards: with a size limit most of a 4K file
+    // is skipped, and reading it all made every texture load four times slower (stutter)
+    size_t fileSize = size_t(file.tellg());
+    std::vector<char> header(std::min(fileSize, DdsHeaderSize + DdsDx10Size));
     file.seekg(0);
-    file.read(out.file.data(), out.file.size());
+    file.read(header.data(), header.size());
 
-    if (out.file.size() < DdsHeaderSize || std::memcmp(out.file.data(), "DDS ", 4))
+    if (header.size() < DdsHeaderSize || std::memcmp(header.data(), "DDS ", 4))
       return false;
 
     uint32_t height, width, mips;
-    std::memcpy(&height, &out.file[DdsHeightOff], 4);
-    std::memcpy(&width,  &out.file[DdsWidthOff],  4);
-    std::memcpy(&mips,   &out.file[DdsMipsOff],   4);
+    std::memcpy(&height, &header[DdsHeightOff], 4);
+    std::memcpy(&width,  &header[DdsWidthOff],  4);
+    std::memcpy(&mips,   &header[DdsMipsOff],   4);
     mips = std::max(mips, 1u);
 
     // Same compression (or BC7 from a DX10 header, e.g. Special K style packs) and aspect ratio as the
@@ -219,12 +222,12 @@ namespace dxvk {
     DXGI_FORMAT format = desc.Format;
     size_t offset = DdsHeaderSize;
 
-    if (!std::memcmp(&out.file[DdsFourccOff], "DX10", 4)) {
-      if (out.file.size() < DdsHeaderSize + DdsDx10Size)
+    if (!std::memcmp(&header[DdsFourccOff], "DX10", 4)) {
+      if (header.size() < DdsHeaderSize + DdsDx10Size)
         return false;
 
       uint32_t dxgi;
-      std::memcpy(&dxgi, &out.file[DdsHeaderSize], 4);
+      std::memcpy(&dxgi, &header[DdsHeaderSize], 4);
       offset += DdsDx10Size;
 
       if (dxgi == DXGI_FORMAT_BC7_TYPELESS || dxgi == DXGI_FORMAT_BC7_UNORM || dxgi == DXGI_FORMAT_BC7_UNORM_SRGB)
@@ -232,7 +235,7 @@ namespace dxvk {
       else if (dxgi < DXGI_FORMAT_BC1_TYPELESS || dxgi > DXGI_FORMAT_BC3_UNORM_SRGB
             || std::strcmp(bcFourcc(DXGI_FORMAT(dxgi)), bcFourcc(desc.Format)))
         return false;   // only BC1-3 of the original's kind, or BC7
-    } else if (std::memcmp(&out.file[DdsFourccOff], bcFourcc(desc.Format), 4)) {
+    } else if (std::memcmp(&header[DdsFourccOff], bcFourcc(desc.Format), 4)) {
       return false;
     }
 
@@ -250,16 +253,31 @@ namespace dxvk {
       mips -= 1u;
     }
 
+    size_t total = 0;
+
+    for (uint32_t i = 0; i < mips; i++) {
+      uint32_t pitch = std::max(1u, (std::max(1u, width >> i) + 3u) / 4u) * blockBytes;
+      total += size_t(pitch) * std::max(1u, (std::max(1u, height >> i) + 3u) / 4u);
+    }
+
+    if (offset + total > fileSize)
+      return false;
+
+    out.file.resize(total);
+    file.seekg(std::streamoff(offset));
+    file.read(out.file.data(), std::streamsize(total));
+
+    if (!file)
+      return false;
+
     out.data.resize(mips);
+    offset = 0;
 
     for (uint32_t i = 0; i < mips; i++) {
       uint32_t w = std::max(1u, width >> i);
       uint32_t h = std::max(1u, height >> i);
       uint32_t pitch = std::max(1u, (w + 3u) / 4u) * blockBytes;
       uint32_t size = pitch * std::max(1u, (h + 3u) / 4u);
-
-      if (offset + size > out.file.size())
-        return false;
 
       out.data[i].pSysMem = &out.file[offset];
       out.data[i].SysMemPitch = pitch;

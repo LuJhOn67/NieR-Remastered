@@ -1,0 +1,985 @@
+#include "dx12.h"
+
+#include <windows.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <d3d11.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <atomic>
+#include <climits>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "log.h"
+
+using Microsoft::WRL::ComPtr;
+
+namespace nier {
+
+  namespace {
+
+    // Live mirrored resources stop here (safety cap; released resources give their memory back)
+    constexpr uint64_t MirrorBudget = 6ull << 30;
+    constexpr size_t   BatchJobs = 32u;
+
+    // What a mirror stands for: a Hw texture object, or the impl block of a Hw vertex / index buffer
+    enum Kind : uint32_t { KindTexture = 0, KindBuffer = 1, KindCount = 2 };
+    const char* const KindName[KindCount] = { "textures", "buffers" };
+
+    struct Job {
+      Kind                 kind = KindTexture;
+      const void*          key = nullptr;
+      uint64_t             ticket = 0;     // matches g_live[kind][key] while the game's resource still exists
+      std::vector<uint8_t> data;           // DDS file (textures) or raw contents (buffers), copied from the game
+      bool                 srgb = false;
+    };
+
+    struct Mirror {
+      ComPtr<ID3D12Resource> resource;
+      uint64_t               bytes = 0;
+    };
+
+    struct DdsInfo {
+      DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+      uint32_t    width = 0, height = 0, mips = 1, faces = 1;
+      size_t      dataOffset = 128u;
+      uint32_t    blockBytes = 0;          // BC formats; 0 = uncompressed
+      uint32_t    pixelBytes = 0;
+    };
+
+    struct Counters {
+      std::atomic<uint64_t> mirrored, skipped, failed, released, bytes;
+    };
+
+    std::mutex                  g_lock;
+    std::condition_variable     g_wake;
+    std::deque<Job>             g_jobs;
+    std::deque<PipelineJob>     g_pipelineJobs;
+    std::once_flag              g_start;
+
+    Counters                    g_count[KindCount];
+    std::atomic<uint64_t>       g_queuedBytes;
+    std::atomic<bool>           g_broken;
+
+    ComPtr<ID3D12Device>              g_device;
+    ComPtr<ID3D12CommandQueue>        g_queue;
+    ComPtr<ID3D12CommandAllocator>    g_allocator;
+    ComPtr<ID3D12GraphicsCommandList> g_list;
+    ComPtr<ID3D12Fence>               g_fence;
+    HANDLE                            g_fenceEvent = nullptr;
+    uint64_t                          g_fenceValue = 0;
+    ComPtr<ID3D12RootSignature>       g_rootSignature;
+
+    std::atomic<uint64_t>             g_psoOk, g_psoFailed;
+    std::atomic<uint32_t>             g_psoLogged;
+
+    // Dynamic upload ring: RingFrames segments of RingSegment bytes, one per frame in flight
+    constexpr uint64_t RingSegment = 64ull << 20;
+    constexpr uint32_t RingFrames = 3u;
+
+    struct DynamicVersion {
+      uint64_t offset = 0;                    // in the ring buffer
+      uint32_t size = 0;
+      uint32_t frame = 0;
+    };
+
+    ComPtr<ID3D12Resource>                        g_ring;
+    uint8_t*                                      g_ringCpu = nullptr;
+    std::atomic<bool>                             g_ringReady;
+    std::atomic<uint64_t>                         g_ringHead;     // bytes used in the current segment
+    std::atomic<uint32_t>                         g_ringFrame;
+    std::mutex                                    g_dynamicLock;
+    std::unordered_map<const void*, DynamicVersion> g_dynamicLatest;
+    std::atomic<uint64_t>                         g_dynWrites, g_dynBytes, g_dynOverflow, g_dynEarly, g_dynTicks;
+    std::atomic<uint64_t>                         g_dynFrames, g_dynPeak;
+
+    // GPU-made resources, keyed by the game's ID3D11Resource*
+    struct GpuResource {
+      ComPtr<ID3D12Resource> resource;
+      uint64_t               bytes = 0;
+      uint64_t               descHash = 0;      // the D3D11 desc it was made from (a reused pointer is remade)
+    };
+
+    std::mutex                                    g_gpuLock;
+    std::unordered_map<const void*, GpuResource>  g_gpu;
+    std::atomic<uint64_t>                         g_gpuTextures, g_gpuBuffers, g_gpuBytes, g_gpuFailed;
+    std::atomic<uint32_t>                         g_gpuLogged;
+
+    template<typename T> uint64_t hashOf(const T& v) {
+      uint64_t h = 0xCBF29CE484222325ull;
+      auto b = reinterpret_cast<const uint8_t*>(&v);
+
+      for (size_t i = 0; i < sizeof(T); i++)
+        h = (h ^ b[i]) * 0x100000001B3ull;
+
+      return h;
+    }
+
+    D3D12_RESOURCE_FLAGS flagsFor(UINT bind) {
+      D3D12_RESOURCE_FLAGS f = D3D12_RESOURCE_FLAG_NONE;
+
+      if (bind & D3D11_BIND_RENDER_TARGET)
+        f |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
+      if (bind & D3D11_BIND_DEPTH_STENCIL) {
+        f |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+
+        if (!(bind & D3D11_BIND_SHADER_RESOURCE))
+          f |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+      }
+
+      if (bind & D3D11_BIND_UNORDERED_ACCESS)
+        f |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+      return f;
+    }
+
+    // D3D11 resource -> D3D12 resource desc (+ hash of the D3D11 desc); false for types we do not make
+    bool describe(ID3D11Resource* res, D3D12_RESOURCE_DESC& rd, uint64_t& hash, bool& buffer, UINT& bind) {
+      D3D11_RESOURCE_DIMENSION dim;
+      res->GetType(&dim);
+      rd = { };
+      rd.SampleDesc.Count = 1;
+      buffer = false;
+
+      switch (dim) {
+        case D3D11_RESOURCE_DIMENSION_BUFFER: {
+          ComPtr<ID3D11Buffer> b;
+          if (FAILED(res->QueryInterface(IID_PPV_ARGS(&b)))) return false;
+          D3D11_BUFFER_DESC d;
+          b->GetDesc(&d);
+          rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+          rd.Width = (uint64_t(d.ByteWidth) + 255u) & ~uint64_t(255u);
+          rd.Height = 1;
+          rd.DepthOrArraySize = 1;
+          rd.MipLevels = 1;
+          rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+          rd.Flags = flagsFor(d.BindFlags & D3D11_BIND_UNORDERED_ACCESS);
+          hash = hashOf(d);
+          bind = d.BindFlags;
+          buffer = true;
+          return true;
+        }
+        case D3D11_RESOURCE_DIMENSION_TEXTURE1D: {
+          ComPtr<ID3D11Texture1D> t;
+          if (FAILED(res->QueryInterface(IID_PPV_ARGS(&t)))) return false;
+          D3D11_TEXTURE1D_DESC d;
+          t->GetDesc(&d);
+          rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+          rd.Width = d.Width;
+          rd.Height = 1;
+          rd.DepthOrArraySize = UINT16(d.ArraySize);
+          rd.MipLevels = UINT16(d.MipLevels);
+          rd.Format = d.Format;
+          rd.Flags = flagsFor(d.BindFlags);
+          hash = hashOf(d);
+          bind = d.BindFlags;
+          return true;
+        }
+        case D3D11_RESOURCE_DIMENSION_TEXTURE2D: {
+          ComPtr<ID3D11Texture2D> t;
+          if (FAILED(res->QueryInterface(IID_PPV_ARGS(&t)))) return false;
+          D3D11_TEXTURE2D_DESC d;
+          t->GetDesc(&d);
+          rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+          rd.Width = d.Width;
+          rd.Height = d.Height;
+          rd.DepthOrArraySize = UINT16(d.ArraySize);
+          rd.MipLevels = UINT16(d.MipLevels);
+          rd.Format = d.Format;
+          rd.SampleDesc = { d.SampleDesc.Count, d.SampleDesc.Quality };
+          rd.Flags = flagsFor(d.BindFlags);
+          hash = hashOf(d);
+          bind = d.BindFlags;
+          return true;
+        }
+        case D3D11_RESOURCE_DIMENSION_TEXTURE3D: {
+          ComPtr<ID3D11Texture3D> t;
+          if (FAILED(res->QueryInterface(IID_PPV_ARGS(&t)))) return false;
+          D3D11_TEXTURE3D_DESC d;
+          t->GetDesc(&d);
+          rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+          rd.Width = d.Width;
+          rd.Height = d.Height;
+          rd.DepthOrArraySize = UINT16(d.Depth);
+          rd.MipLevels = UINT16(d.MipLevels);
+          rd.Format = d.Format;
+          rd.Flags = flagsFor(d.BindFlags);
+          hash = hashOf(d);
+          bind = d.BindFlags;
+          return true;
+        }
+        default:
+          return false;
+      }
+    }
+
+    // Guarded by g_lock: game resource -> DX12 copy, and -> ticket of its newest job
+    std::unordered_map<const void*, Mirror>   g_mirrors[KindCount];
+    std::unordered_map<const void*, uint64_t> g_live[KindCount];
+    uint64_t                                  g_nextTicket = 0;
+
+    uint64_t liveBytes() {
+      return g_count[KindTexture].bytes.load(std::memory_order_relaxed) + g_count[KindBuffer].bytes.load(std::memory_order_relaxed);
+    }
+
+    DXGI_FORMAT srgbOf(DXGI_FORMAT f) {
+      switch (f) {
+        case DXGI_FORMAT_BC1_UNORM:      return DXGI_FORMAT_BC1_UNORM_SRGB;
+        case DXGI_FORMAT_BC2_UNORM:      return DXGI_FORMAT_BC2_UNORM_SRGB;
+        case DXGI_FORMAT_BC3_UNORM:      return DXGI_FORMAT_BC3_UNORM_SRGB;
+        case DXGI_FORMAT_BC7_UNORM:      return DXGI_FORMAT_BC7_UNORM_SRGB;
+        case DXGI_FORMAT_B8G8R8A8_UNORM: return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        case DXGI_FORMAT_R8G8B8A8_UNORM: return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        default:                         return f;
+      }
+    }
+
+    uint32_t bcBlockBytes(DXGI_FORMAT f) {
+      if (f >= DXGI_FORMAT_BC1_TYPELESS && f <= DXGI_FORMAT_BC1_UNORM_SRGB) return 8u;
+      if (f >= DXGI_FORMAT_BC4_TYPELESS && f <= DXGI_FORMAT_BC4_SNORM) return 8u;
+      if ((f >= DXGI_FORMAT_BC2_TYPELESS && f <= DXGI_FORMAT_BC3_UNORM_SRGB)
+       || (f >= DXGI_FORMAT_BC5_TYPELESS && f <= DXGI_FORMAT_BC5_SNORM)
+       || (f >= DXGI_FORMAT_BC6H_TYPELESS && f <= DXGI_FORMAT_BC7_UNORM_SRGB)) return 16u;
+      return 0u;
+    }
+
+    uint32_t pixelBytesOf(DXGI_FORMAT f) {
+      switch (f) {
+        case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8X8_UNORM: case DXGI_FORMAT_R32_FLOAT:
+          return 4u;
+        case DXGI_FORMAT_R16G16B16A16_FLOAT: return 8u;
+        case DXGI_FORMAT_R8_UNORM:           return 1u;
+        default:                             return 0u;
+      }
+    }
+
+    // Legacy DDS header (+ optional DX10 header) -> format, size, mips, cube faces
+    bool parseDds(const std::vector<uint8_t>& d, DdsInfo& out) {
+      if (d.size() < 128u || std::memcmp(d.data(), "DDS ", 4))
+        return false;
+
+      auto u32 = [&](size_t off) { uint32_t v; std::memcpy(&v, &d[off], 4); return v; };
+      out.height = u32(12);
+      out.width  = u32(16);
+      out.mips   = std::max(1u, u32(28));
+      out.faces  = (u32(112) & 0x200u) ? 6u : 1u;    // DDSCAPS2_CUBEMAP
+
+      const char* fourcc = reinterpret_cast<const char*>(&d[84]);
+
+      if (!std::memcmp(fourcc, "DX10", 4)) {
+        if (d.size() < 148u)
+          return false;
+        out.format = DXGI_FORMAT(u32(128));
+        out.dataOffset = 148u;
+        if (u32(136) & 0x4u)                            // D3D11_RESOURCE_MISC_TEXTURECUBE
+          out.faces = 6u * std::max(1u, u32(140));
+      } else if (!std::memcmp(fourcc, "DXT1", 4)) {
+        out.format = DXGI_FORMAT_BC1_UNORM;
+      } else if (!std::memcmp(fourcc, "DXT3", 4)) {
+        out.format = DXGI_FORMAT_BC2_UNORM;
+      } else if (!std::memcmp(fourcc, "DXT5", 4)) {
+        out.format = DXGI_FORMAT_BC3_UNORM;
+      } else if (!d[84] && u32(88) == 32u) {
+        // Uncompressed 32-bit: red mask tells BGRA from RGBA
+        out.format = u32(92) == 0x00FF0000u ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+      } else {
+        return false;
+      }
+
+      out.blockBytes = bcBlockBytes(out.format);
+      out.pixelBytes = out.blockBytes ? 0u : pixelBytesOf(out.format);
+      return out.width && out.height && (out.blockBytes || out.pixelBytes);
+    }
+
+    // Tightly packed size of one mip as stored in the DDS file
+    void mipLayout(const DdsInfo& info, uint32_t mip, uint32_t& rowBytes, uint32_t& rows) {
+      uint32_t w = std::max(1u, info.width >> mip), h = std::max(1u, info.height >> mip);
+
+      if (info.blockBytes) {
+        rowBytes = std::max(1u, (w + 3u) / 4u) * info.blockBytes;
+        rows = std::max(1u, (h + 3u) / 4u);
+      } else {
+        rowBytes = w * info.pixelBytes;
+        rows = h;
+      }
+    }
+
+    D3D12_RESOURCE_DESC bufferDesc(uint64_t bytes) {
+      D3D12_RESOURCE_DESC bd = { };
+      bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+      bd.Width = bytes;
+      bd.Height = bd.DepthOrArraySize = bd.MipLevels = 1;
+      bd.SampleDesc.Count = 1;
+      bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+      return bd;
+    }
+
+    bool createDevice() {
+      ComPtr<IDXGIFactory6> factory;
+      ComPtr<IDXGIAdapter1> adapter;
+
+      if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)))
+       || FAILED(factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter))))
+        return false;
+
+      if (FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&g_device))))
+        return false;
+
+      DXGI_ADAPTER_DESC1 desc = { };
+      adapter->GetDesc1(&desc);
+      char name[128] = { };
+      ::WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, sizeof(name), nullptr, nullptr);
+
+      D3D12_COMMAND_QUEUE_DESC qd = { };
+      qd.Type = D3D12_COMMAND_LIST_TYPE_COPY;
+
+      if (FAILED(g_device->CreateCommandQueue(&qd, IID_PPV_ARGS(&g_queue)))
+       || FAILED(g_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY, IID_PPV_ARGS(&g_allocator)))
+       || FAILED(g_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, g_allocator.Get(), nullptr, IID_PPV_ARGS(&g_list)))
+       || FAILED(g_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_fence))))
+        return false;
+
+      g_list->Close();
+      g_fenceEvent = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+      log("dx12: device on %s (%llu MB VRAM), copy queue ready", name,
+        static_cast<unsigned long long>(desc.DedicatedVideoMemory >> 20));
+      return true;
+    }
+
+    // Records the copy of one texture job; false = skipped / failed (counted)
+    bool recordTexture(Job& job, ComPtr<ID3D12Resource>& texture, ComPtr<ID3D12Resource>& upload, uint64_t& bytes) {
+      DdsInfo info;
+
+      if (!parseDds(job.data, info)) {
+        g_count[KindTexture].skipped.fetch_add(1, std::memory_order_relaxed);
+        return false;
+      }
+
+      D3D12_RESOURCE_DESC rd = { };
+      rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+      rd.Width = info.width;
+      rd.Height = info.height;
+      rd.DepthOrArraySize = UINT16(info.faces);
+      rd.MipLevels = UINT16(info.mips);
+      rd.Format = job.srgb ? srgbOf(info.format) : info.format;
+      rd.SampleDesc.Count = 1;
+
+      UINT subresources = info.mips * info.faces;
+      std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> fp(subresources);
+      std::vector<UINT> rowCount(subresources);
+      std::vector<UINT64> rowSize(subresources);
+      UINT64 uploadBytes = 0;
+      g_device->GetCopyableFootprints(&rd, 0, subresources, 0, fp.data(), rowCount.data(), rowSize.data(), &uploadBytes);
+
+      D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_DEFAULT };
+      D3D12_HEAP_PROPERTIES upHeap = { D3D12_HEAP_TYPE_UPLOAD };
+      D3D12_RESOURCE_DESC bd = bufferDesc(uploadBytes);
+
+      if (FAILED(g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON,
+            nullptr, IID_PPV_ARGS(&texture)))
+       || FAILED(g_device->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ,
+            nullptr, IID_PPV_ARGS(&upload)))) {
+        g_count[KindTexture].failed.fetch_add(1, std::memory_order_relaxed);
+        return false;
+      }
+
+      uint8_t* mapped = nullptr;
+      upload->Map(0, nullptr, reinterpret_cast<void**>(&mapped));
+
+      // DDS order: face 0 mips 0..n, face 1 mips 0..n, ...
+      size_t src = info.dataOffset;
+      bool ok = true;
+
+      for (UINT face = 0; face < info.faces && ok; face++) {
+        for (UINT mip = 0; mip < info.mips; mip++) {
+          UINT sub = face * info.mips + mip;
+          uint32_t rowBytes, rows;
+          mipLayout(info, mip, rowBytes, rows);
+
+          if (src + size_t(rowBytes) * rows > job.data.size()) {
+            ok = false;
+            break;
+          }
+
+          for (uint32_t r = 0; r < rows; r++)
+            std::memcpy(mapped + fp[sub].Offset + size_t(r) * fp[sub].Footprint.RowPitch, &job.data[src + size_t(r) * rowBytes], rowBytes);
+
+          src += size_t(rowBytes) * rows;
+        }
+      }
+
+      upload->Unmap(0, nullptr);
+
+      if (!ok) {
+        g_count[KindTexture].failed.fetch_add(1, std::memory_order_relaxed);
+        return false;
+      }
+
+      for (UINT sub = 0; sub < subresources; sub++) {
+        D3D12_TEXTURE_COPY_LOCATION dst = { texture.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+        dst.SubresourceIndex = sub;
+        D3D12_TEXTURE_COPY_LOCATION from = { upload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
+        from.PlacedFootprint = fp[sub];
+        g_list->CopyTextureRegion(&dst, 0, 0, 0, &from, nullptr);
+      }
+
+      bytes = g_device->GetResourceAllocationInfo(0, 1, &rd).SizeInBytes;
+      return true;
+    }
+
+    // Records the copy of one buffer job (static vertex / index data)
+    bool recordBuffer(Job& job, ComPtr<ID3D12Resource>& buffer, ComPtr<ID3D12Resource>& upload, uint64_t& bytes) {
+      uint64_t size = (uint64_t(job.data.size()) + 255u) & ~uint64_t(255u);
+      D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_DEFAULT };
+      D3D12_HEAP_PROPERTIES upHeap = { D3D12_HEAP_TYPE_UPLOAD };
+      D3D12_RESOURCE_DESC bd = bufferDesc(size);
+
+      if (job.data.empty()
+       || FAILED(g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON,
+            nullptr, IID_PPV_ARGS(&buffer)))
+       || FAILED(g_device->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ,
+            nullptr, IID_PPV_ARGS(&upload)))) {
+        g_count[KindBuffer].failed.fetch_add(1, std::memory_order_relaxed);
+        return false;
+      }
+
+      uint8_t* mapped = nullptr;
+      upload->Map(0, nullptr, reinterpret_cast<void**>(&mapped));
+      std::memcpy(mapped, job.data.data(), job.data.size());
+      upload->Unmap(0, nullptr);
+
+      g_list->CopyBufferRegion(buffer.Get(), 0, upload.Get(), 0, job.data.size());
+      bytes = g_device->GetResourceAllocationInfo(0, 1, &bd).SizeInBytes;
+      return true;
+    }
+
+    // Uploads a batch: one upload buffer per job, one copy command list, one fence wait
+    void uploadBatch(std::vector<Job>& batch) {
+      struct Made { Kind kind; const void* key; uint64_t ticket; Mirror mirror; };
+      std::vector<ComPtr<ID3D12Resource>> uploads;
+      std::vector<Made> made;
+
+      g_allocator->Reset();
+      g_list->Reset(g_allocator.Get(), nullptr);
+
+      for (auto& job : batch) {
+        ComPtr<ID3D12Resource> resource, upload;
+        uint64_t bytes = 0;
+        bool ok = job.kind == KindTexture ? recordTexture(job, resource, upload, bytes) : recordBuffer(job, resource, upload, bytes);
+
+        if (!ok)
+          continue;
+
+        uploads.push_back(std::move(upload));
+        made.push_back({ job.kind, job.key, job.ticket, { std::move(resource), bytes } });
+      }
+
+      g_list->Close();
+
+      if (!made.empty()) {
+        ID3D12CommandList* lists[] = { g_list.Get() };
+        g_queue->ExecuteCommandLists(1, lists);
+      }
+
+      g_queue->Signal(g_fence.Get(), ++g_fenceValue);
+      g_fence->SetEventOnCompletion(g_fenceValue, g_fenceEvent);
+      ::WaitForSingleObject(g_fenceEvent, INFINITE);
+
+      // Keep a copy only if the game's resource still exists (it may have been released while the copy ran)
+      std::lock_guard lock(g_lock);
+
+      for (auto& m : made) {
+        auto live = g_live[m.kind].find(m.key);
+
+        if (live == g_live[m.kind].end() || live->second != m.ticket)
+          continue;
+
+        Mirror& slot = g_mirrors[m.kind][m.key];
+        g_count[m.kind].bytes.fetch_sub(slot.bytes, std::memory_order_relaxed);
+        g_count[m.kind].bytes.fetch_add(m.mirror.bytes, std::memory_order_relaxed);
+        slot = std::move(m.mirror);
+        g_count[m.kind].mirrored.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+
+    // One root signature for every game shader: per stage a CBV/SRV(/UAV) table and a sampler table, sized like the
+    // Hw state cache (14 constant buffers, 32 textures, 16 samplers per stage)
+    bool createRootSignature() {
+      auto range = [](D3D12_DESCRIPTOR_RANGE_TYPE type, UINT count) {
+        D3D12_DESCRIPTOR_RANGE r = { };
+        r.RangeType = type;
+        r.NumDescriptors = count;
+        r.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+        return r;
+      };
+
+      D3D12_DESCRIPTOR_RANGE vsRanges[] = { range(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 14), range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 32) };
+      D3D12_DESCRIPTOR_RANGE psRanges[] = { range(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 14), range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 32),
+                                            range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 8) };
+      D3D12_DESCRIPTOR_RANGE samplers[] = { range(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 16) };
+
+      D3D12_ROOT_PARAMETER params[4] = { };
+      auto table = [](D3D12_ROOT_PARAMETER& p, const D3D12_DESCRIPTOR_RANGE* r, UINT n, D3D12_SHADER_VISIBILITY v) {
+        p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        p.DescriptorTable.NumDescriptorRanges = n;
+        p.DescriptorTable.pDescriptorRanges = r;
+        p.ShaderVisibility = v;
+      };
+      table(params[0], vsRanges, 2, D3D12_SHADER_VISIBILITY_VERTEX);
+      table(params[1], samplers, 1, D3D12_SHADER_VISIBILITY_VERTEX);
+      table(params[2], psRanges, 3, D3D12_SHADER_VISIBILITY_PIXEL);
+      table(params[3], samplers, 1, D3D12_SHADER_VISIBILITY_PIXEL);
+
+      D3D12_ROOT_SIGNATURE_DESC desc = { };
+      desc.NumParameters = 4;
+      desc.pParameters = params;
+      desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+
+      ComPtr<ID3DBlob> blob, error;
+
+      if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error))
+       || FAILED(g_device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&g_rootSignature)))) {
+        log("dx12: root signature FAILED%s%s", error ? ": " : "", error ? static_cast<const char*>(error->GetBufferPointer()) : "");
+        return false;
+      }
+
+      return true;
+    }
+
+    // Builds a PSO from the game's own shaders with neutral fixed-function state; the real blend / raster /
+    // depth states and target formats come with the draw path (stage 3). Only the result is kept for now.
+    void buildPipeline(const PipelineJob& job) {
+      std::vector<D3D12_INPUT_ELEMENT_DESC> layout;
+
+      if (job.elements) {
+        for (const auto& e : *job.elements) {
+          layout.push_back({ e.semantic, e.semanticIndex, DXGI_FORMAT(e.format), e.slot, e.offset,
+            D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
+        }
+      }
+
+      D3D12_GRAPHICS_PIPELINE_STATE_DESC d = { };
+      d.pRootSignature = g_rootSignature.Get();
+      d.VS = { job.vs->data(), job.vs->size() };
+
+      if (job.ps)
+        d.PS = { job.ps->data(), job.ps->size() };
+
+      if (job.fixed) {
+        const FixedState& f = *job.fixed;
+        d.BlendState = f.blend;
+        d.SampleMask = f.sampleMask;
+        d.RasterizerState = f.raster;
+        d.DepthStencilState = f.depth;
+        d.InputLayout = { layout.data(), UINT(layout.size()) };
+        d.PrimitiveTopologyType = job.topology;
+        d.NumRenderTargets = f.numRenderTargets;
+
+        for (uint32_t i = 0; i < 8u; i++)
+          d.RTVFormats[i] = DXGI_FORMAT(f.rtvFormats[i]);
+
+        d.DSVFormat = DXGI_FORMAT(f.dsvFormat);
+        d.SampleDesc.Count = f.sampleCount ? f.sampleCount : 1u;
+      } else {
+      for (auto& rt : d.BlendState.RenderTarget) {
+        rt.SrcBlend = rt.SrcBlendAlpha = D3D12_BLEND_ONE;
+        rt.DestBlend = rt.DestBlendAlpha = D3D12_BLEND_ZERO;
+        rt.BlendOp = rt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        rt.LogicOp = D3D12_LOGIC_OP_NOOP;
+        rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+      }
+
+      d.SampleMask = UINT_MAX;
+      d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+      d.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
+      d.RasterizerState.DepthClipEnable = TRUE;
+      d.DepthStencilState.DepthEnable = TRUE;
+      d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+      d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+      d.DepthStencilState.StencilReadMask = d.DepthStencilState.StencilWriteMask = 0xFF;
+      d.DepthStencilState.FrontFace = d.DepthStencilState.BackFace = { D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+        D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS };
+      d.InputLayout = { layout.data(), UINT(layout.size()) };
+      d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+      d.NumRenderTargets = 8;                  // any PS output count fits; formats are placeholders until stage 3
+      for (auto& f : d.RTVFormats)
+        f = DXGI_FORMAT_R8G8B8A8_UNORM;
+      d.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
+      d.SampleDesc.Count = 1;
+      }
+
+      ComPtr<ID3D12PipelineState> pso;
+      HRESULT hr = g_device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso));
+
+      if (SUCCEEDED(hr)) {
+        g_psoOk.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
+
+      g_psoFailed.fetch_add(1, std::memory_order_relaxed);
+
+      if (g_psoLogged.fetch_add(1, std::memory_order_relaxed) < 16u) {
+        char elements[512] = { };
+        int len = 0;
+
+        for (const auto& e : layout) {
+          len += snprintf(elements + len, sizeof(elements) - len, " %s%u:fmt%u:s%u:+%u", e.SemanticName,
+            e.SemanticIndex, uint32_t(e.Format), e.InputSlot, e.AlignedByteOffset);
+
+          if (len >= int(sizeof(elements)) - 40)
+            break;
+        }
+
+        char targets[160] = "neutral states";
+
+        if (job.fixed) {
+          const FixedState& f = *job.fixed;
+          int n = snprintf(targets, sizeof(targets), "topo %u, %u RT", uint32_t(job.topology), f.numRenderTargets);
+
+          for (uint32_t i = 0; i < f.numRenderTargets && n < int(sizeof(targets)) - 24; i++)
+            n += snprintf(targets + n, sizeof(targets) - n, " %u%s", f.rtvFormats[i], f.blend.RenderTarget[i].BlendEnable ? "b" : "");
+
+          snprintf(targets + n, sizeof(targets) - n, ", DSV %u, x%u", f.dsvFormat, f.sampleCount);
+        }
+
+        log("dx12 PSO FAILED hr=%08X: VS %zu bytes, PS %zu bytes, %zu elements:%s | %s", uint32_t(hr), job.vs->size(),
+          job.ps ? job.ps->size() : size_t(0), layout.size(), elements, targets);
+      }
+    }
+
+    bool createRing() {
+      D3D12_HEAP_PROPERTIES heap = { };
+      heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+      D3D12_RESOURCE_DESC rd = { };
+      rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+      rd.Width = RingSegment * RingFrames;
+      rd.Height = 1;
+      rd.DepthOrArraySize = 1;
+      rd.MipLevels = 1;
+      rd.SampleDesc.Count = 1;
+      rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+      D3D12_RANGE none = { 0, 0 };
+
+      if (FAILED(g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ,
+            nullptr, IID_PPV_ARGS(&g_ring)))
+       || FAILED(g_ring->Map(0, &none, reinterpret_cast<void**>(&g_ringCpu)))) {
+        log("dx12: dynamic upload ring FAILED");
+        return false;
+      }
+
+      log("dx12: dynamic upload ring %llu MB (%u x %llu MB)", static_cast<unsigned long long>((RingSegment * RingFrames) >> 20),
+        RingFrames, static_cast<unsigned long long>(RingSegment >> 20));
+      g_ringReady = true;
+      return true;
+    }
+
+    void worker() {
+      if (!createDevice()) {
+        log("dx12: device creation FAILED, mirroring disabled");
+        g_broken = true;
+        std::lock_guard lock(g_lock);
+        g_jobs.clear();
+        return;
+      }
+
+      bool pipelines = createRootSignature();
+      createRing();
+
+      for (;;) {
+        std::vector<Job> batch;
+        std::vector<PipelineJob> psos;
+        {
+          std::unique_lock lock(g_lock);
+          g_wake.wait(lock, [] { return !g_jobs.empty() || !g_pipelineJobs.empty(); });
+
+          while (!g_jobs.empty() && batch.size() < BatchJobs) {
+            g_queuedBytes.fetch_sub(g_jobs.front().data.size(), std::memory_order_relaxed);
+            batch.push_back(std::move(g_jobs.front()));
+            g_jobs.pop_front();
+          }
+
+          while (!g_pipelineJobs.empty() && psos.size() < BatchJobs) {
+            psos.push_back(std::move(g_pipelineJobs.front()));
+            g_pipelineJobs.pop_front();
+          }
+        }
+
+        if (!batch.empty())
+          uploadBatch(batch);
+
+        for (const auto& job : psos) {
+          if (pipelines)
+            buildPipeline(job);
+        }
+      }
+    }
+
+    void enqueue(Kind kind, const void* key, const uint8_t* data, size_t size, bool srgb) {
+      if (g_broken || !key || !data || !size)
+        return;
+
+      if (liveBytes() >= MirrorBudget) {
+        g_count[kind].skipped.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
+
+      // Started on the first resource, not in DllMain (no device creation under the loader lock)
+      std::call_once(g_start, [] { std::thread(worker).detach(); });
+
+      Job job;
+      job.kind = kind;
+      job.key = key;
+      job.data.assign(data, data + size);     // the game frees its copy after creation
+      job.srgb = srgb;
+      g_queuedBytes.fetch_add(size, std::memory_order_relaxed);
+      {
+        std::lock_guard lock(g_lock);
+        job.ticket = ++g_nextTicket;
+        g_live[kind][key] = job.ticket;       // a new resource at a reused address supersedes older jobs
+        g_jobs.push_back(std::move(job));
+      }
+      g_wake.notify_one();
+    }
+
+    void release(Kind kind, const void* key) {
+      ComPtr<ID3D12Resource> drop;            // freed after the lock; the copy queue is done with it (see uploadBatch)
+      {
+        std::lock_guard lock(g_lock);
+
+        if (!g_live[kind].erase(key))
+          return;
+
+        // Jobs still waiting for it are dropped; a batch already copying it is discarded on completion
+        for (auto it = g_jobs.begin(); it != g_jobs.end(); ) {
+          if (it->kind == kind && it->key == key) {
+            g_queuedBytes.fetch_sub(it->data.size(), std::memory_order_relaxed);
+            it = g_jobs.erase(it);
+          } else {
+            ++it;
+          }
+        }
+
+        auto mirror = g_mirrors[kind].find(key);
+
+        if (mirror != g_mirrors[kind].end()) {
+          g_count[kind].bytes.fetch_sub(mirror->second.bytes, std::memory_order_relaxed);
+          drop = std::move(mirror->second.resource);
+          g_mirrors[kind].erase(mirror);
+        }
+      }
+
+      g_count[kind].released.fetch_add(1, std::memory_order_relaxed);
+    }
+
+  }
+
+
+  void dx12MirrorTexture(const void* hwTexture, const uint8_t* dds, uint32_t size, bool srgb) {
+    if (size >= 128u)
+      enqueue(KindTexture, hwTexture, dds, size, srgb);
+  }
+
+
+  void dx12ReleaseTexture(const void* hwTexture) {
+    release(KindTexture, hwTexture);
+  }
+
+
+  void dx12MirrorBuffer(const void* impl, const void* data, uint32_t size) {
+    enqueue(KindBuffer, impl, static_cast<const uint8_t*>(data), size, false);
+  }
+
+
+  void dx12ReleaseBuffer(const void* impl) {
+    release(KindBuffer, impl);
+  }
+
+
+  void dx12ValidatePipeline(PipelineJob job) {
+    if (g_broken || !job.vs)
+      return;
+
+    std::call_once(g_start, [] { std::thread(worker).detach(); });
+    {
+      std::lock_guard lock(g_lock);
+      g_pipelineJobs.push_back(std::move(job));
+    }
+    g_wake.notify_one();
+  }
+
+
+  void dx12DynamicWrite(const void* key, const void* data, uint32_t size) {
+    if (!key || !data || !size || g_broken)
+      return;
+
+    if (!g_ringReady.load(std::memory_order_acquire)) {
+      g_dynEarly.fetch_add(1, std::memory_order_relaxed);
+      std::call_once(g_start, [] { std::thread(worker).detach(); });
+      return;
+    }
+
+    LARGE_INTEGER t0, t1;
+    ::QueryPerformanceCounter(&t0);
+    uint64_t aligned = (uint64_t(size) + 255u) & ~uint64_t(255u);
+    uint64_t offset = g_ringHead.fetch_add(aligned, std::memory_order_relaxed);
+
+    if (offset + aligned > RingSegment) {
+      g_dynOverflow.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+
+    uint32_t frame = g_ringFrame.load(std::memory_order_relaxed);
+    uint64_t at = uint64_t(frame % RingFrames) * RingSegment + offset;
+    std::memcpy(g_ringCpu + at, data, size);
+    {
+      std::lock_guard lock(g_dynamicLock);
+      g_dynamicLatest[key] = { at, size, frame };
+    }
+
+    ::QueryPerformanceCounter(&t1);
+    g_dynTicks.fetch_add(uint64_t(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
+    g_dynWrites.fetch_add(1, std::memory_order_relaxed);
+    g_dynBytes.fetch_add(size, std::memory_order_relaxed);
+  }
+
+
+  void dx12FrameEnd() {
+    uint64_t used = g_ringHead.exchange(0, std::memory_order_relaxed);
+    uint64_t peak = g_dynPeak.load(std::memory_order_relaxed);
+
+    while (used > peak && !g_dynPeak.compare_exchange_weak(peak, used)) {
+    }
+
+    g_ringFrame.fetch_add(1, std::memory_order_relaxed);
+    g_dynFrames.fetch_add(1, std::memory_order_relaxed);
+  }
+
+
+  bool dx12EnsureGpuResource(void* d3d11Resource) {
+    if (!d3d11Resource || g_broken || !g_device)
+      return false;
+
+    auto res = static_cast<ID3D11Resource*>(d3d11Resource);
+    D3D12_RESOURCE_DESC rd;
+    uint64_t hash = 0;
+    bool buffer = false;
+    UINT bind = 0;
+
+    if (!describe(res, rd, hash, buffer, bind))
+      return false;
+
+    {
+      std::lock_guard lock(g_gpuLock);
+      auto it = g_gpu.find(d3d11Resource);
+
+      if (it != g_gpu.end() && it->second.descHash == hash)
+        return true;
+    }
+
+    D3D12_HEAP_PROPERTIES heap = { };
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_STATES state = (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ? D3D12_RESOURCE_STATE_DEPTH_WRITE
+                                : (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) ? D3D12_RESOURCE_STATE_RENDER_TARGET
+                                : D3D12_RESOURCE_STATE_COMMON;
+    GpuResource gr;
+    gr.descHash = hash;
+    HRESULT hr = g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr, IID_PPV_ARGS(&gr.resource));
+
+    if (FAILED(hr)) {
+      g_gpuFailed.fetch_add(1, std::memory_order_relaxed);
+
+      if (g_gpuLogged.fetch_add(1, std::memory_order_relaxed) < 12u)
+        log("dx12 GPU resource FAILED hr=%08X: dim %u %llux%u x%u mips %u format %u samples %u bind %X", uint32_t(hr),
+          uint32_t(rd.Dimension), static_cast<unsigned long long>(rd.Width), rd.Height, rd.DepthOrArraySize, rd.MipLevels,
+          uint32_t(rd.Format), rd.SampleDesc.Count, bind);
+
+      return false;
+    }
+
+    gr.bytes = g_device->GetResourceAllocationInfo(0, 1, &rd).SizeInBytes;
+    (buffer ? g_gpuBuffers : g_gpuTextures).fetch_add(1, std::memory_order_relaxed);
+    g_gpuBytes.fetch_add(gr.bytes, std::memory_order_relaxed);
+
+    std::lock_guard lock(g_gpuLock);
+    auto& slot = g_gpu[d3d11Resource];
+
+    if (slot.resource)
+      g_gpuBytes.fetch_sub(slot.bytes, std::memory_order_relaxed);   // a reused pointer: the old copy goes
+
+    slot = std::move(gr);
+    return true;
+  }
+
+
+  void dx12Report(uint32_t seconds) {
+    {
+      static uint64_t lastTextures = 0, lastBuffers = 0;
+      uint64_t t = g_gpuTextures.load(), b = g_gpuBuffers.load();
+
+      if (t != lastTextures || b != lastBuffers || g_gpuFailed.load()) {
+        lastTextures = t;
+        lastBuffers = b;
+        log("%3us dx12 GPU resources (render targets / depth / compute buffers): %llu textures, %llu buffers, %.1f MB, "
+          "failed %llu", seconds, static_cast<unsigned long long>(t), static_cast<unsigned long long>(b),
+          double(g_gpuBytes.load()) / 1048576.0, static_cast<unsigned long long>(g_gpuFailed.exchange(0)));
+      }
+    }
+
+    uint64_t writes = g_dynWrites.exchange(0), bytes = g_dynBytes.exchange(0), frames = g_dynFrames.exchange(0);
+    uint64_t overflow = g_dynOverflow.exchange(0), early = g_dynEarly.exchange(0), ticks = g_dynTicks.exchange(0);
+    uint64_t peak = g_dynPeak.exchange(0);
+
+    if (writes || overflow || early) {
+      LARGE_INTEGER freq;
+      ::QueryPerformanceFrequency(&freq);
+      size_t keys;
+      {
+        std::lock_guard lock(g_dynamicLock);
+        keys = g_dynamicLatest.size();
+      }
+      log("%3us dx12 dynamic ring: %llu writes, %.1f MB (%.2f MB / frame, peak frame %.2f MB of %llu), copy time %.2f ms, "
+        "%zu buffers, overflow %llu, before ring %llu", seconds, static_cast<unsigned long long>(writes),
+        double(bytes) / 1048576.0, frames ? double(bytes) / 1048576.0 / double(frames) : 0.0, double(peak) / 1048576.0,
+        static_cast<unsigned long long>(RingSegment >> 20), double(ticks) * 1000.0 / double(freq.QuadPart), keys,
+        static_cast<unsigned long long>(overflow), static_cast<unsigned long long>(early));
+    }
+
+    uint64_t psoOk = g_psoOk.exchange(0), psoFailed = g_psoFailed.exchange(0);
+
+    if (psoOk || psoFailed)
+      log("%3us dx12 pipelines from the game's shaders: %llu built, %llu FAILED", seconds,
+        static_cast<unsigned long long>(psoOk), static_cast<unsigned long long>(psoFailed));
+
+    for (uint32_t k = 0; k < KindCount; k++) {
+      Counters& c = g_count[k];
+      uint64_t mirrored = c.mirrored.exchange(0), skipped = c.skipped.exchange(0), failed = c.failed.exchange(0);
+      uint64_t released = c.released.exchange(0);
+
+      if (!mirrored && !skipped && !failed && !released)
+        continue;
+
+      size_t live;
+      {
+        std::lock_guard lock(g_lock);
+        live = g_mirrors[k].size();
+      }
+
+      log("%3us dx12 %s: +%llu, -%llu released (skipped %llu, failed %llu), %zu live, %.1f MB in VRAM, %.1f MB waiting",
+        seconds, KindName[k], static_cast<unsigned long long>(mirrored), static_cast<unsigned long long>(released),
+        static_cast<unsigned long long>(skipped), static_cast<unsigned long long>(failed), live,
+        double(int64_t(c.bytes.load())) / 1048576.0, double(g_queuedBytes.load()) / 1048576.0);
+    }
+  }
+
+}

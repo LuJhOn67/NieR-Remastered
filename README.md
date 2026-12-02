@@ -1,6 +1,6 @@
 # NieR Remastered
 
-A graphics mod for **NieR:Automata** (Steam, 2021 version) that runs the game on **Vulkan** through a custom DXVK fork and adds **NVIDIA DLSS (DLAA)**, an **in-game settings menu** and **frame generation**, plus tools to **AI-remaster** the world textures.
+A graphics mod for **NieR:Automata** (Steam: the October 2026 update and the July 2021 version) that runs the game on **Vulkan** through a custom DXVK fork and adds **NVIDIA DLSS (DLAA)**, an **in-game settings menu** and **frame generation**, plus tools to **AI-remaster** the world textures.
 
 [العربية ↓](#العربية)
 
@@ -16,7 +16,7 @@ A graphics mod for **NieR:Automata** (Steam, 2021 version) that runs the game on
 
 ## Requirements
 
-- Windows 10/11, NieR:Automata on Steam (the July 2021 update).
+- Windows 10/11, NieR:Automata on Steam: the October 2026 update or the July 2021 update.
 - A GPU with Vulkan 1.3.
 - DLSS: an NVIDIA RTX GPU. Frame generation: an RTX 50 series GPU.
 
@@ -78,7 +78,7 @@ Packs whose files are named after the CRC32C of the original texture (`XXXXXXXX.
    ```
    python remaster\link_4k_pack.py "<pack>\textures" out\pack_map.json "<game>"
    ```
-3. Optional, in `dxvk.conf`: `d3d11.nierTexturesMaxSize = 2048` uploads at most 2048x2048 per texture (a quarter of the VRAM of 4K). `0` = no limit.
+3. Optional, in `dxvk.conf`: `d3d11.nierTexturesMaxSize` is the largest size uploaded per texture. The default is `2048` (a quarter of the VRAM of 4K, and only the mips that are uploaded are read from disk, so loading does not stutter). `0` = no limit.
 
 BC7 replacements of BC1/BC3 originals are supported; the game's sRGB choice is kept.
 
@@ -86,6 +86,25 @@ BC7 replacements of BC1/BC3 originals are supported; the game's sRGB choice is k
 
 - DLSS only knows the camera motion, not the motion of characters, so fast-moving characters can leave a slight trail.
 - DLSS needs the game's Anti-Aliasing (MSAA) off. The menu tells you if it is on.
+- LodMod (`xinput1_4.dll`) does not load on the October 2026 update, so its settings do nothing there.
+
+## NieR Recomp engine (in development)
+
+`engine/` is the start of a new renderer for the game. It is a `dinput8.dll` that loads into `NieRAutomata.exe`, finds the game's own rendering layer (`Hw::cGraphicDeviceDx11`, `Hw::cGraphicContextDx11`, `Hw::cComputeContextDx11`) at run time through RTTI, and moves its work onto **DirectX 12** step by step (Vulkan later). The goal is drawing on DX12, then ray tracing, new shaders, an unlocked frame rate and native DLSS Frame Generation.
+
+It is a preview for developers and **does not change the picture yet**: the game still draws through the DXVK fork, while the engine copies the game's resources to DX12 next to it and checks them. It writes a log to `nier_engine\engine.log` in the game folder.
+
+| Stage | What | Status |
+|---|---|---|
+| 0 | Proxy DLL that finds the game's rendering classes | Done |
+| 1 | Every call of the rendering layer hooked and counted, nothing changed | Done |
+| 2 | Textures, vertex / index / constant buffers, the game's own shaders and per-frame data copied to DX12 | About 90% |
+| 3 | Drawing on DX12. Real pipeline states (blend, rasterizer, depth, render target formats) build from the original shaders (303 in a gameplay session, 0 failed), and every draw's bindings are found on DX12. Next: command lists, the first pass, comparison with the game's image | About 25% |
+| 4 | Ray tracing, PBR, new HLSL Shader Model 6 shaders | Planned |
+
+Also planned: an **unlocked frame rate** (the game clamps its speed to 1..2 for 60 fps; the engine will lower the clamp and set the frame limiter) and **native DLSS Frame Generation** (it needs motion vectors the game does not make, starting with camera vectors from depth).
+
+To try it, build it (see below) and copy `engine\build\dinput8.dll` next to `NieRAutomata.exe`. Delete the file to remove it.
 
 ## Build from source
 
@@ -93,6 +112,7 @@ BC7 replacements of BC1/BC3 originals are supported; the game's sRGB choice is k
 2. Get the DLSS SDK: `git clone https://github.com/NVIDIA/DLSS tools\dlss-sdk`
 3. Install Visual Studio 2022 Build Tools, meson, ninja and glslang.
 4. Run `dxvk-nier\build-msvc.bat`. The DLLs are written to `dxvk-nier\build.w64\src\d3d11\` and `...\dxgi\`.
+5. The engine (optional): Visual Studio 2022 Build Tools with C++ and CMake, then run `engine\build.bat`. Output: `engine\build\dinput8.dll`.
 
 ## Credits and licenses
 
@@ -108,7 +128,7 @@ BC7 replacements of BC1/BC3 originals are supported; the game's sRGB choice is k
 
 ## العربية
 
-**NieR Remastered** مود رسوميات للعبة **NieR:Automata**، نسخة ستيم 2021. يشغّل اللعبة على **Vulkan** عبر نسخة معدّلة من DXVK. ويضيف إليها **DLSS (DLAA)** من NVIDIA، و**قائمة إعدادات داخل اللعبة**، و**توليد الإطارات (Frame Generation)**. ويأتي معه أيضاً أدوات **لإعادة رسم خامات العالم بالذكاء الاصطناعي (ريماستر)**.
+**NieR Remastered** مود رسوميات للعبة **NieR:Automata** على ستيم، يعمل مع تحديث أكتوبر 2026 ومع نسخة 2021. يشغّل اللعبة على **Vulkan** عبر نسخة معدّلة من DXVK. ويضيف إليها **DLSS (DLAA)** من NVIDIA، و**قائمة إعدادات داخل اللعبة**، و**توليد الإطارات (Frame Generation)**. ويأتي معه أيضاً أدوات **لإعادة رسم خامات العالم بالذكاء الاصطناعي (ريماستر)**.
 
 ### المميزات
 
@@ -168,12 +188,31 @@ BC7 replacements of BC1/BC3 originals are supported; the game's sRGB choice is k
 
 1. نفّذ `pip install crc32c`، وبعدها اربط الحزمة بلعبتك (يقرأ ملفات CPK مباشرة، كم دقيقة): الأمر الأول بالقسم الإنجليزي.
 2. حط الملفات المربوطة بمجلد `<game>\nier_textures\` بأسمائها الجديدة (الأمر الثاني بالقسم الإنجليزي، `link_4k_pack.py`). إذا الحزمة واللعبة على نفس القرص، الروابط ما تاخذ مساحة إضافية.
-3. اختياري بـ `dxvk.conf`: السطر `d3d11.nierTexturesMaxSize = 2048` يخلي أقصى حجم للخامة 2048، فتصرف ربع ذاكرة كارت الـ 4K. القيمة `0` تعني بدون حد.
+3. اختياري بـ `dxvk.conf`: السطر `d3d11.nierTexturesMaxSize` يحدد أقصى حجم للخامة. القيمة الافتراضية `2048`، فتصرف ربع ذاكرة كارت الـ 4K، والمود يقرا من القرص بس المستويات اللي يرفعها فما يصير تقطيع وقت التحميل. القيمة `0` تعني بدون حد.
 
 ### مشاكل معروفة
 
 - يعرف DLSS حركة الكاميرا فقط، لا حركة الشخصيات، فقد يظهر أثر خفيف خلف الشخصيات السريعة.
 - يحتاج DLSS أن يكون الـ Anti-Aliasing في اللعبة مطفأً، والقائمة تنبّهك إن كان مشغّلاً.
+- مود LodMod (`xinput1_4.dll`) لا يعمل مع تحديث أكتوبر 2026، فإعداداته لا تؤثر هناك.
+
+### محرك NieR Recomp (قيد التطوير)
+
+مجلد `engine/` هو بداية محرك رسم جديد للعبة. هو ملف `dinput8.dll` يُحمَّل داخل `NieRAutomata.exe`، ويجد طبقة الرسم الخاصة باللعبة (`Hw::cGraphicDeviceDx11` و`Hw::cGraphicContextDx11` و`Hw::cComputeContextDx11`) أثناء التشغيل عبر RTTI، وينقل عملها إلى **DirectX 12** خطوة بخطوة (وVulkan لاحقاً). الهدف: الرسم بـ DX12، ثم تتبع الأشعة، وشيدرات جديدة، وفتح الفريمات، وFrame Generation أصلي من DLSS.
+
+هذه نسخة تجريبية للمطورين، و**لا تغيّر الصورة بعد**: اللعبة ما زالت ترسم عبر DXVK المعدّل، والمحرك ينسخ موارد اللعبة إلى DX12 بجانبها ويتحقق منها. ويكتب سجلاً في `nier_engine\engine.log` داخل مجلد اللعبة.
+
+| المرحلة | العمل | الحالة |
+|---|---|---|
+| 0 | ملف DLL وسيط يجد كلاسات الرسم في اللعبة | منجزة |
+| 1 | مراقبة كل استدعاءات طبقة الرسم وعدّها، بدون أي تغيير | منجزة |
+| 2 | نسخ الخامات والبفرات وشيدرات اللعبة الأصلية والبيانات المتغيرة كل فريم إلى DX12 | نحو 90% |
+| 3 | الرسم بـ DX12. تُبنى الـ pipelines بإعدادات اللعبة الحقيقية من شيدراتها الأصلية (303 في جلسة لعب، ولا واحدة فشلت)، وكل موارد الرسمات موجودة على DX12. التالي: قوائم الأوامر، وأول pass، ومقارنتها بصورة اللعبة | نحو 25% |
+| 4 | تتبع الأشعة، والإضاءة الواقعية (PBR)، وشيدرات HLSL جديدة | مخطط لها |
+
+ومخطط أيضاً: **فتح الفريمات** (اللعبة تحصر سرعتها بين 1 و2 على أساس 60 فريم، والمحرك سيخفض هذا الحد ويضبط محدد الفريمات)، و**Frame Generation أصلي من DLSS** (يحتاج متجهات حركة لا تصنعها اللعبة، نبدأ بحركة الكاميرا من الـ depth).
+
+للتجربة: ابنِ المحرك (الخطوة 5 من البناء في القسم الإنجليزي) وانسخ `engine\build\dinput8.dll` إلى جانب `NieRAutomata.exe`. لإزالته احذف الملف.
 
 ### الحقوق
 

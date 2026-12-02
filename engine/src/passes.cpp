@@ -1,0 +1,115 @@
+#include "passes.h"
+
+#include <windows.h>
+
+#include <atomic>
+#include <cstdio>
+#include <mutex>
+#include <vector>
+
+#include "draws.h"
+#include "log.h"
+
+namespace nier {
+
+  namespace {
+
+    constexpr uint32_t Slot = 2u;
+    constexpr uint32_t FrameSlot = 3u;   // Device vf3 runs once per frame
+
+    using SetTargetFn = int(__fastcall*)(void* context, const uint8_t* target, void* depth);
+
+    struct Pass {
+      const void* target;
+      uint32_t    width, height;
+      bool        depth;
+      uint64_t    firstDraw;
+    };
+
+    SetTargetFn            g_original = nullptr;
+    const HookedClass*     g_device = nullptr;
+    std::mutex             g_lock;
+    std::vector<Pass>      g_frame;
+    uint64_t               g_frameId = 0;
+    std::atomic<bool>      g_capture = false;
+    std::atomic<uint64_t>  g_passes;
+    std::atomic<uint64_t>  g_targetChanges;
+
+    uint64_t frameId() {
+      return *reinterpret_cast<volatile uint64_t*>(&g_device->counts[FrameSlot]);
+    }
+
+    void writeFrame(uint64_t endDraw) {
+      log("frame %llu: %zu passes, %llu draws", static_cast<unsigned long long>(g_frameId), g_frame.size(),
+        static_cast<unsigned long long>(g_frame.empty() ? 0 : endDraw - g_frame.front().firstDraw));
+
+      for (size_t i = 0; i < g_frame.size(); i++) {
+        const Pass& p = g_frame[i];
+        uint64_t next = i + 1 < g_frame.size() ? g_frame[i + 1].firstDraw : endDraw;
+
+        log("  pass %2zu: target %p %ux%u%s, %llu draws", i, p.target, p.width, p.height,
+          p.depth ? " +depth" : "", static_cast<unsigned long long>(next - p.firstDraw));
+      }
+    }
+
+    int __fastcall setTargetHook(void* context, const uint8_t* target, void* depth) {
+      g_passes.fetch_add(1, std::memory_order_relaxed);
+      g_targetChanges.fetch_add(1, std::memory_order_relaxed);
+
+      if (target) {
+        std::lock_guard lock(g_lock);
+        uint64_t id = frameId();
+        uint64_t draw = drawTotal();
+
+        if (id != g_frameId) {
+          // The previous frame is complete: write it if a capture was asked for
+          if (!g_frame.empty() && g_capture.exchange(false))
+            writeFrame(draw);
+
+          g_frame.clear();
+          g_frameId = id;
+        }
+
+        if (g_frame.size() < 512u) {
+          g_frame.push_back({ target, *reinterpret_cast<const uint32_t*>(target + 0xC),
+            *reinterpret_cast<const uint32_t*>(target + 0x10), depth != nullptr, draw });
+        }
+      }
+
+      return g_original(context, target, depth);
+    }
+
+  }
+
+
+  void hookPasses(HookedClass& context, const HookedClass& device) {
+    if (!context.original || context.vtable.count <= Slot || !device.counts)
+      return;
+
+    DWORD old = 0;
+    void** slot = context.vtable.slots + Slot;
+
+    if (!::VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old))
+      return;
+
+    g_device = &device;
+    g_original = reinterpret_cast<SetTargetFn>(context.original[Slot]);
+    *slot = reinterpret_cast<void*>(&setTargetHook);
+    ::VirtualProtect(slot, sizeof(void*), old, &old);
+    log("typed hooks: Context vf2 (render target)");
+  }
+
+
+  uint64_t renderTargetChanges() {
+    return g_targetChanges.load(std::memory_order_relaxed);
+  }
+
+
+  void reportPasses(uint32_t seconds) {
+    log("%3us render target changes %llu", seconds, static_cast<unsigned long long>(g_passes.exchange(0)));
+
+    if (seconds % 30u == 0u)
+      g_capture = true;
+  }
+
+}
