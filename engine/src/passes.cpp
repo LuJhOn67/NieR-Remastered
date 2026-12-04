@@ -32,7 +32,6 @@ namespace nier {
     std::vector<Pass>      g_frame;
     uint64_t               g_frameId = 0;
     std::atomic<bool>      g_capture = false;
-    std::atomic<uint64_t>  g_passes;
     std::atomic<uint64_t>  g_targetChanges;
 
     uint64_t frameId() {
@@ -53,7 +52,6 @@ namespace nier {
     }
 
     int __fastcall setTargetHook(void* context, const uint8_t* target, void* depth) {
-      g_passes.fetch_add(1, std::memory_order_relaxed);
       g_targetChanges.fetch_add(1, std::memory_order_relaxed);
 
       if (target) {
@@ -106,7 +104,10 @@ namespace nier {
 
 
   void reportPasses(uint32_t seconds) {
-    log("%3us render target changes %llu", seconds, static_cast<unsigned long long>(g_passes.exchange(0)));
+    static uint64_t last = 0;
+    uint64_t now = renderTargetChanges();
+    log("%3us render target changes %llu", seconds, static_cast<unsigned long long>(now - last));
+    last = now;
 
     if (seconds % 30u == 0u)
       g_capture = true;

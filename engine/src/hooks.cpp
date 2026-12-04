@@ -123,6 +123,19 @@ namespace nier {
     }
   }
 
+  bool patchSlot(HookedClass& cls, uint32_t slot, void* hook) {
+    DWORD old = 0;
+    void** p = cls.vtable.slots + slot;
+
+    if (!::VirtualProtect(p, sizeof(void*), PAGE_READWRITE, &old))
+      return false;
+
+    *p = hook;
+    ::VirtualProtect(p, sizeof(void*), old, &old);
+    return true;
+  }
+
+
   void startReporter(HookedClass* classes, uint32_t count) {
     auto r = new Reporter{ classes, count };
     ::CloseHandle(::CreateThread(nullptr, 0, reporterThread, r, 0, nullptr));

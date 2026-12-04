@@ -21,4 +21,7 @@ namespace nier {
 
   void reportDynamic(uint32_t seconds);
 
+  // The game freed this buffer impl (buffers.cpp release hook): its address may be reused by any buffer now
+  void forgetImpl(const void* impl);
+
 }

@@ -92,7 +92,7 @@ BC7 replacements of BC1/BC3 originals are supported; the game's sRGB choice is k
 
 `engine/` is the start of a new renderer for the game. It is a `dinput8.dll` that loads into `NieRAutomata.exe`, finds the game's own rendering layer (`Hw::cGraphicDeviceDx11`, `Hw::cGraphicContextDx11`, `Hw::cComputeContextDx11`) at run time through RTTI, and moves its work onto **DirectX 12** step by step (Vulkan later). The goal is drawing on DX12, then ray tracing, new shaders, an unlocked frame rate and native DLSS Frame Generation.
 
-It is a preview for developers and **does not change the picture yet**: the game still draws through the DXVK fork, while the engine copies the game's resources to DX12 next to it and checks them. It writes a log to `nier_engine\engine.log` in the game folder.
+It is a preview for developers and **does not change the picture yet**: the game still draws through the DXVK fork, while the engine copies the game's resources to DX12 next to it and checks them. It writes a log to `nier_engine\engine.log` in the game folder. It needs about 2 GB of extra VRAM (the DX12 copies) and a little CPU time each frame, with nothing to see yet: for developers only.
 
 | Stage | What | Status |
 |---|---|---|
@@ -202,7 +202,7 @@ To try it, build it (see below) and copy `engine\build\dinput8.dll` next to `Nie
 
 مجلد `engine/` بداية محرك رسم جديد للعبة: ملف `dinput8.dll` يُحمَّل داخل `NieRAutomata.exe`، ويعثر أثناء التشغيل عبر RTTI على طبقة الرسم في اللعبة (`Hw::cGraphicDeviceDx11` و`Hw::cGraphicContextDx11` و`Hw::cComputeContextDx11`)، وينقل عملها إلى **DirectX 12** خطوة بخطوة (ثم Vulkan). الهدف: الرسم بـ DX12، ثم تتبّع الأشعة، وشيدرات جديدة، وفتح الإطارات، وتوليد إطارات أصلي من DLSS.
 
-نسخة تجريبية للمطورين **لا تغيّر الصورة بعد**: ما زالت اللعبة ترسم عبر DXVK المعدّل، والمحرك ينسخ مواردها إلى DX12 بجانبها ويتحقق منها، ويكتب سجلاً في `nier_engine\engine.log` داخل مجلد اللعبة.
+نسخة تجريبية للمطورين **لا تغيّر الصورة بعد**: ما زالت اللعبة ترسم عبر DXVK المعدّل، والمحرك ينسخ مواردها إلى DX12 بجانبها ويتحقق منها، ويكتب سجلاً في `nier_engine\engine.log` داخل مجلد اللعبة. ويحتاج نحو 2 غيغابايت إضافية من ذاكرة كرت الشاشة (لنسخ DX12) وقليلاً من وقت المعالج كل إطار، دون أي تغيير مرئي بعد، فهو للمطورين فقط.
 
 | المرحلة | العمل | الحالة |
 |---|---|---|

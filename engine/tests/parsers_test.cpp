@@ -1,0 +1,75 @@
+// Self-check for the parsers that read the game's data: run build\parsers_test.exe, exit code 0 = all good.
+// The DDS sizes are real ones from the engine log (texture #4: 256x256 DXT1, 9 mips, 43832 bytes).
+#undef NDEBUG                // the checks must run in Release builds too
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#include "../src/dds.h"
+#include "../src/dxbc.h"
+
+using namespace nier;
+
+static std::vector<uint8_t> dds(uint32_t w, uint32_t h, uint32_t mips, const char* fourcc, uint32_t bits, size_t total) {
+  std::vector<uint8_t> d(total, 0);
+  std::memcpy(d.data(), "DDS ", 4);
+  std::memcpy(&d[12], &h, 4);
+  std::memcpy(&d[16], &w, 4);
+  std::memcpy(&d[28], &mips, 4);
+  if (fourcc)
+    std::memcpy(&d[84], fourcc, 4);
+  std::memcpy(&d[88], &bits, 4);
+  return d;
+}
+
+// Bytes of all mips as laid out in the file
+static size_t payload(const DdsInfo& info) {
+  size_t n = 0;
+  for (uint32_t m = 0; m < info.mips; m++) {
+    uint32_t rowBytes, rows;
+    mipLayout(info, m, rowBytes, rows);
+    n += size_t(rowBytes) * rows;
+  }
+  return n * info.faces;
+}
+
+int main() {
+  DdsInfo info;
+
+  auto bc1 = dds(256, 256, 9, "DXT1", 0, 43832);
+  assert(parseDds(bc1, info) && info.format == DXGI_FORMAT_BC1_UNORM && info.blockBytes == 8);
+  assert(info.dataOffset + payload(info) == 43832);
+
+  auto rgba = dds(64, 64, 0, nullptr, 32, 16512);      // mips 0 in the header means one
+  assert(parseDds(rgba, info) && info.mips == 1 && info.pixelBytes == 4);
+  assert(info.dataOffset + payload(info) == 16512);
+
+  auto bc7 = dds(4, 4, 1, "DX10", 0, 148 + 16);
+  uint32_t fmt = DXGI_FORMAT_BC7_UNORM;
+  std::memcpy(&bc7[128], &fmt, 4);
+  assert(parseDds(bc7, info) && info.dataOffset == 148 && info.blockBytes == 16 && payload(info) == 16);
+
+  assert(!parseDds(std::vector<uint8_t>(100, 0), info));                        // too short
+  auto bad = bc1;
+  bad[0] = 'X';
+  assert(!parseDds(bad, info));                                                  // not a DDS
+
+  // DXBC: one SHEX chunk with token vs_5_0 (type 1, version 5.0)
+  std::vector<uint8_t> bc(64, 0);
+  std::memcpy(bc.data(), "DXBC", 4);
+  uint32_t one = 1, at = 36, token = 0x10050;
+  std::memcpy(&bc[28], &one, 4);
+  std::memcpy(&bc[32], &at, 4);
+  std::memcpy(&bc[36], "SHEX", 4);
+  std::memcpy(&bc[44], &token, 4);
+  assert(dxbcVersion(bc.data(), bc.size()) == 0x10050);
+
+  uint32_t far = 0xFFFFFFF8u;                                                    // wrapped past the old check
+  std::memcpy(&bc[32], &far, 4);
+  assert(dxbcVersion(bc.data(), bc.size()) == 0);
+  assert(dxbcVersion(bc.data(), 20) == 0);
+
+  std::puts("parsers_test: all checks passed");
+  return 0;
+}

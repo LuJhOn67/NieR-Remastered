@@ -15,6 +15,7 @@
 #include "passes.h"
 #include "shaders.h"
 #include "textures.h"
+#include "watch.h"
 
 namespace {
 
@@ -96,6 +97,9 @@ BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
       report();
     }
   }
+
+  if (reason == DLL_PROCESS_DETACH)
+    nier::g_watchersOff = true;      // before our statics are destroyed; DXVK may free objects later
 
   return TRUE;
 }

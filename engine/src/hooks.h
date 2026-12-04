@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include "game.h"
 
@@ -17,6 +19,20 @@ namespace nier {
   };
 
   bool hookClass(HookedClass& cls);
+
+  // Points one vtable slot at a typed hook (the game's function stays in cls.original)
+  bool patchSlot(HookedClass& cls, uint32_t slot, void* hook);
+
+  // A value at a byte offset inside a game object (memcpy: no alignment or aliasing assumptions)
+  template<typename T> T field(const void* p, size_t offset) {
+    T v;
+    std::memcpy(&v, static_cast<const uint8_t*>(p) + offset, sizeof(T));
+    return v;
+  }
+
+  template<typename T> T field(uint64_t p, size_t offset) {
+    return field<T>(reinterpret_cast<const void*>(p), offset);
+  }
   void startReporter(HookedClass* classes, uint32_t count);
 
 }

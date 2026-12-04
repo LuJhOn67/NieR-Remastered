@@ -8,6 +8,7 @@
 #include "detour.h"
 #include "bindings.h"
 #include "dx12.h"
+#include "dynamic.h"
 #include "log.h"
 
 namespace nier {
@@ -28,12 +29,6 @@ namespace nier {
     CreateIbFn             g_createIb = nullptr;
     ReleaseFn              g_release = nullptr;
     std::atomic<uint64_t>  g_vbCount, g_vbBytes, g_ibCount, g_ibBytes, g_released;
-
-    template<typename T> T field(const uint8_t* obj, size_t offset) {
-      T v;
-      std::memcpy(&v, obj + offset, sizeof(T));
-      return v;
-    }
 
     int __fastcall createVbHook(void* device, uint8_t* hw, const void* data, const void* layout, uint32_t stream, int count) {
       // The game returns 1 even when the D3D11 call failed; a new impl pointer tells success
@@ -77,6 +72,7 @@ namespace nier {
       g_released.fetch_add(1, std::memory_order_relaxed);
       dx12ReleaseBuffer(impl);
       bindUnregisterKey(impl);
+      forgetImpl(impl);
       return g_release(impl);
     }
 
@@ -109,18 +105,6 @@ namespace nier {
       }
 
       return nullptr;
-    }
-
-    bool patchSlot(HookedClass& cls, uint32_t slot, void* hook) {
-      DWORD old = 0;
-      void** p = cls.vtable.slots + slot;
-
-      if (!::VirtualProtect(p, sizeof(void*), PAGE_READWRITE, &old))
-        return false;
-
-      *p = hook;
-      ::VirtualProtect(p, sizeof(void*), old, &old);
-      return true;
     }
 
   }

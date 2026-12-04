@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "dx12.h"
+#include "dxbc.h"
 #include "fixedstate.h"
 #include "log.h"
 
@@ -51,32 +52,6 @@ namespace nier {
 
     std::atomic<uint64_t>  g_vsCount, g_psCount, g_layoutCount, g_pipelines, g_unknown;
     thread_local Triple    t_last;
-
-    template<typename T> T field(const uint8_t* p, size_t offset) {
-      T v;
-      std::memcpy(&v, p + offset, sizeof(T));
-      return v;
-    }
-
-    // DXBC container -> version token of its SHEX / SHDR chunk ((type << 16) | (major << 4) | minor), 0 = unknown
-    uint32_t dxbcVersion(const uint8_t* bc, size_t size) {
-      if (size < 32u || std::memcmp(bc, "DXBC", 4))
-        return 0u;
-
-      uint32_t chunks = field<uint32_t>(bc, 28);
-
-      for (uint32_t i = 0; i < chunks && 32u + 4u * i + 4u <= size; i++) {
-        uint32_t offset = field<uint32_t>(bc, 32 + 4 * i);
-
-        if (offset + 12u > size)
-          continue;
-
-        if (!std::memcmp(bc + offset, "SHEX", 4) || !std::memcmp(bc + offset, "SHDR", 4))
-          return field<uint32_t>(bc, offset + 8);
-      }
-
-      return 0u;
-    }
 
     void keepShader(std::unordered_map<const void*, Blob>& map, const void* impl, const uint8_t* bc, uint64_t size) {
       if (!impl || !bc || !size || size > (64u << 20))
@@ -178,18 +153,6 @@ namespace nier {
       }
 
       return false;
-    }
-
-    bool patchSlot(HookedClass& cls, uint32_t slot, void* hook) {
-      DWORD old = 0;
-      void** p = cls.vtable.slots + slot;
-
-      if (!::VirtualProtect(p, sizeof(void*), PAGE_READWRITE, &old))
-        return false;
-
-      *p = hook;
-      ::VirtualProtect(p, sizeof(void*), old, &old);
-      return true;
     }
 
   }

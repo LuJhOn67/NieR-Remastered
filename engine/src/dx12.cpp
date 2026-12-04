@@ -18,7 +18,9 @@
 #include <unordered_map>
 #include <vector>
 
+#include "dds.h"
 #include "log.h"
+#include "watch.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -45,14 +47,6 @@ namespace nier {
     struct Mirror {
       ComPtr<ID3D12Resource> resource;
       uint64_t               bytes = 0;
-    };
-
-    struct DdsInfo {
-      DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-      uint32_t    width = 0, height = 0, mips = 1, faces = 1;
-      size_t      dataOffset = 128u;
-      uint32_t    blockBytes = 0;          // BC formats; 0 = uncompressed
-      uint32_t    pixelBytes = 0;
     };
 
     struct Counters {
@@ -110,7 +104,8 @@ namespace nier {
 
     std::mutex                                    g_gpuLock;
     std::unordered_map<const void*, GpuResource>  g_gpu;
-    std::atomic<uint64_t>                         g_gpuTextures, g_gpuBuffers, g_gpuBytes, g_gpuFailed;
+    std::atomic<uint64_t>                         g_gpuTextures, g_gpuBuffers, g_gpuBytes, g_gpuFailed, g_gpuReleased;
+    constexpr GUID GpuWatchId = { 0x6b1c2f3e, 0x4a7d, 0x4e21, { 0x9d, 0x31, 0x5c, 0x0a, 0x77, 0x18, 0xe2, 0x41 } };
     std::atomic<uint32_t>                         g_gpuLogged;
 
     template<typename T> uint64_t hashOf(const T& v) {
@@ -240,78 +235,6 @@ namespace nier {
         case DXGI_FORMAT_B8G8R8A8_UNORM: return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
         case DXGI_FORMAT_R8G8B8A8_UNORM: return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
         default:                         return f;
-      }
-    }
-
-    uint32_t bcBlockBytes(DXGI_FORMAT f) {
-      if (f >= DXGI_FORMAT_BC1_TYPELESS && f <= DXGI_FORMAT_BC1_UNORM_SRGB) return 8u;
-      if (f >= DXGI_FORMAT_BC4_TYPELESS && f <= DXGI_FORMAT_BC4_SNORM) return 8u;
-      if ((f >= DXGI_FORMAT_BC2_TYPELESS && f <= DXGI_FORMAT_BC3_UNORM_SRGB)
-       || (f >= DXGI_FORMAT_BC5_TYPELESS && f <= DXGI_FORMAT_BC5_SNORM)
-       || (f >= DXGI_FORMAT_BC6H_TYPELESS && f <= DXGI_FORMAT_BC7_UNORM_SRGB)) return 16u;
-      return 0u;
-    }
-
-    uint32_t pixelBytesOf(DXGI_FORMAT f) {
-      switch (f) {
-        case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-        case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-        case DXGI_FORMAT_B8G8R8X8_UNORM: case DXGI_FORMAT_R32_FLOAT:
-          return 4u;
-        case DXGI_FORMAT_R16G16B16A16_FLOAT: return 8u;
-        case DXGI_FORMAT_R8_UNORM:           return 1u;
-        default:                             return 0u;
-      }
-    }
-
-    // Legacy DDS header (+ optional DX10 header) -> format, size, mips, cube faces
-    bool parseDds(const std::vector<uint8_t>& d, DdsInfo& out) {
-      if (d.size() < 128u || std::memcmp(d.data(), "DDS ", 4))
-        return false;
-
-      auto u32 = [&](size_t off) { uint32_t v; std::memcpy(&v, &d[off], 4); return v; };
-      out.height = u32(12);
-      out.width  = u32(16);
-      out.mips   = std::max(1u, u32(28));
-      out.faces  = (u32(112) & 0x200u) ? 6u : 1u;    // DDSCAPS2_CUBEMAP
-
-      const char* fourcc = reinterpret_cast<const char*>(&d[84]);
-
-      if (!std::memcmp(fourcc, "DX10", 4)) {
-        if (d.size() < 148u)
-          return false;
-        out.format = DXGI_FORMAT(u32(128));
-        out.dataOffset = 148u;
-        if (u32(136) & 0x4u)                            // D3D11_RESOURCE_MISC_TEXTURECUBE
-          out.faces = 6u * std::max(1u, u32(140));
-      } else if (!std::memcmp(fourcc, "DXT1", 4)) {
-        out.format = DXGI_FORMAT_BC1_UNORM;
-      } else if (!std::memcmp(fourcc, "DXT3", 4)) {
-        out.format = DXGI_FORMAT_BC2_UNORM;
-      } else if (!std::memcmp(fourcc, "DXT5", 4)) {
-        out.format = DXGI_FORMAT_BC3_UNORM;
-      } else if (!d[84] && u32(88) == 32u) {
-        // Uncompressed 32-bit: red mask tells BGRA from RGBA
-        out.format = u32(92) == 0x00FF0000u ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
-      } else {
-        return false;
-      }
-
-      out.blockBytes = bcBlockBytes(out.format);
-      out.pixelBytes = out.blockBytes ? 0u : pixelBytesOf(out.format);
-      return out.width && out.height && (out.blockBytes || out.pixelBytes);
-    }
-
-    // Tightly packed size of one mip as stored in the DDS file
-    void mipLayout(const DdsInfo& info, uint32_t mip, uint32_t& rowBytes, uint32_t& rows) {
-      uint32_t w = std::max(1u, info.width >> mip), h = std::max(1u, info.height >> mip);
-
-      if (info.blockBytes) {
-        rowBytes = std::max(1u, (w + 3u) / 4u) * info.blockBytes;
-        rows = std::max(1u, (h + 3u) / 4u);
-      } else {
-        rowBytes = w * info.pixelBytes;
-        rows = h;
       }
     }
 
@@ -803,6 +726,8 @@ namespace nier {
 
   void dx12ReleaseBuffer(const void* impl) {
     release(KindBuffer, impl);
+    std::lock_guard lock(g_dynamicLock);
+    g_dynamicLatest.erase(impl);
   }
 
 
@@ -911,13 +836,29 @@ namespace nier {
     (buffer ? g_gpuBuffers : g_gpuTextures).fetch_add(1, std::memory_order_relaxed);
     g_gpuBytes.fetch_add(gr.bytes, std::memory_order_relaxed);
 
-    std::lock_guard lock(g_gpuLock);
-    auto& slot = g_gpu[d3d11Resource];
+    {
+      std::lock_guard lock(g_gpuLock);
+      auto& slot = g_gpu[d3d11Resource];
 
-    if (slot.resource)
-      g_gpuBytes.fetch_sub(slot.bytes, std::memory_order_relaxed);   // a reused pointer: the old copy goes
+      if (slot.resource)
+        g_gpuBytes.fetch_sub(slot.bytes, std::memory_order_relaxed);   // a reused pointer: the old copy goes
 
-    slot = std::move(gr);
+      slot = std::move(gr);
+    }
+
+    // The copy goes with the game's resource. A re-made copy replaces this watcher: the hash keeps the old
+    // watcher from erasing the new copy. Outside g_gpuLock, since replacing a watcher runs the old one.
+    // shortcut: frees the D3D12 resource at once, fine while nothing draws with it; stage 3 must wait for its fence.
+    watchRelease(res, GpuWatchId, [d3d11Resource, hash] {
+      std::lock_guard lock(g_gpuLock);
+      auto it = g_gpu.find(d3d11Resource);
+
+      if (it != g_gpu.end() && it->second.descHash == hash) {
+        g_gpuBytes.fetch_sub(it->second.bytes, std::memory_order_relaxed);
+        g_gpuReleased.fetch_add(1, std::memory_order_relaxed);
+        g_gpu.erase(it);
+      }
+    });
     return true;
   }
 
@@ -930,8 +871,9 @@ namespace nier {
       if (t != lastTextures || b != lastBuffers || g_gpuFailed.load()) {
         lastTextures = t;
         lastBuffers = b;
-        log("%3us dx12 GPU resources (render targets / depth / compute buffers): %llu textures, %llu buffers, %.1f MB, "
-          "failed %llu", seconds, static_cast<unsigned long long>(t), static_cast<unsigned long long>(b),
+        log("%3us dx12 GPU resources (render targets / depth / compute buffers): %llu textures, %llu buffers made, "
+          "%llu freed, %.1f MB live, failed %llu", seconds, static_cast<unsigned long long>(t),
+          static_cast<unsigned long long>(b), static_cast<unsigned long long>(g_gpuReleased.load()),
           double(g_gpuBytes.load()) / 1048576.0, static_cast<unsigned long long>(g_gpuFailed.exchange(0)));
       }
     }

@@ -14,6 +14,7 @@
 
 #include "dx12.h"
 #include "log.h"
+#include "watch.h"
 
 namespace nier {
 
@@ -33,7 +34,9 @@ namespace nier {
       BindKind    kind;
     };
 
-    std::mutex                                                g_lock;
+    // Recursive: a release watcher can run inside a D3D11 call made while the census holds the lock
+    std::recursive_mutex                                      g_lock;
+    constexpr GUID BindWatchId = { 0x91d40c6a, 0x5f2e, 0x47b3, { 0x8c, 0x0d, 0x6a, 0xe1, 0x24, 0x9b, 0x3f, 0x70 } };
     std::unordered_map<const void*, Entry>                    g_objects;   // D3D11 object -> DX12 copy
     std::unordered_multimap<const void*, const void*>         g_byKey;     // key -> D3D11 objects
 
@@ -64,12 +67,6 @@ namespace nier {
 
     const char* const KindName[size_t(BindKind::Count)] = { "texture", "static", "immutable CB", "dynamic CB (ring)",
       "dynamic VB/IB", "structured (ring)", "GPU resource" };
-
-    template<typename T> T field(const void* p, size_t offset) {
-      T v;
-      std::memcpy(&v, static_cast<const uint8_t*>(p) + offset, sizeof(T));
-      return v;
-    }
 
     // What an unregistered SRV / buffer points at (asked once per object per census)
     Missing classify(const void* obj, Category cat) {
@@ -112,6 +109,7 @@ namespace nier {
         if ((m == MissRenderTarget || m == MissBuffer) && dx12EnsureGpuResource(res)) {
           g_objects[obj] = { res, BindKind::GpuResource };
           g_byKey.emplace(res, obj);
+          watchRelease(res, BindWatchId, [res] { bindUnregisterKey(res); });
           g_census.made[cat]++;
         }
 

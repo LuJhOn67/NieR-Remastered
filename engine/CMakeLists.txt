@@ -31,3 +31,8 @@ target_compile_definitions(dinput8 PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE 
 target_compile_options(dinput8 PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(dinput8 PRIVATE d3d12 dxgi)
 set_target_properties(dinput8 PROPERTIES OUTPUT_NAME "dinput8")
+
+# Parser self-check (no game, no device): build\parsers_test.exe
+add_executable(parsers_test tests/parsers_test.cpp)
+target_compile_options(parsers_test PRIVATE /W4 /permissive- /utf-8)
+target_compile_definitions(parsers_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
