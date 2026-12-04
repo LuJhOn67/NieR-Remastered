@@ -107,9 +107,14 @@ namespace nier {
         // Render targets, depth buffers and buffers written on the GPU: make the DX12 copy now, so the next census
         // (and the draw path) finds it; static data the creation hooks missed stays "missing"
         if ((m == MissRenderTarget || m == MissBuffer) && dx12EnsureGpuResource(res)) {
+          // One watcher per resource: a second one on a later view would release the first, which looks
+          // like a destruction and unregisters every view of it
+          bool first = g_byKey.find(res) == g_byKey.end();
           g_objects[obj] = { res, BindKind::GpuResource };
           g_byKey.emplace(res, obj);
-          watchRelease(res, BindWatchId, [res] { bindUnregisterKey(res); });
+
+          if (first)
+            watchRelease(res, BindWatchId, [res] { bindUnregisterKey(res); });
           g_census.made[cat]++;
         }
 
