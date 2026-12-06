@@ -34,7 +34,8 @@ namespace nier {
     std::mutex                          g_pendingLock;
     std::vector<ComPtr<ID3D12Resource>> g_pending;      // retired since the current frame began
 
-    std::atomic<uint64_t> g_frames, g_waits, g_waitTicks, g_freed;
+    std::atomic<uint64_t> g_frames, g_waits, g_waitTicks, g_freed, g_otherThread;
+    DWORD                 g_thread = 0;                  // the thread that opened the first frame
 
     bool init(ID3D12Device* device) {
       D3D12_COMMAND_QUEUE_DESC qd = { };
@@ -93,9 +94,14 @@ namespace nier {
         return;
       }
 
+      g_thread = ::GetCurrentThreadId();
       g_ready = true;
-      log("dx12 frame: graphics queue ready (%u frames in flight)", FrameSlots);
+      log("dx12 frame: graphics queue ready (%u frames in flight), thread %lu", FrameSlots, g_thread);
     }
+
+    // Recording is single-threaded: a frame change from another thread is a bug to fix before draws are recorded
+    if (::GetCurrentThreadId() != g_thread)
+      g_otherThread.fetch_add(1, std::memory_order_relaxed);
 
     if (g_open)
       submit();
@@ -136,7 +142,7 @@ namespace nier {
 
   void frameReport(uint32_t seconds) {
     uint64_t frames = g_frames.exchange(0), waits = g_waits.exchange(0), ticks = g_waitTicks.exchange(0);
-    uint64_t freed = g_freed.exchange(0);
+    uint64_t freed = g_freed.exchange(0), other = g_otherThread.exchange(0);
 
     if (!frames)
       return;
@@ -149,8 +155,8 @@ namespace nier {
       pending = g_pending.size();
     }
     log("%3us dx12 frame: %llu frames submitted, waited on the GPU %llu times (%.2f ms), %llu retired resources freed, "
-      "%zu waiting", seconds, static_cast<unsigned long long>(frames), static_cast<unsigned long long>(waits),
-      double(ticks) * 1000.0 / double(freq.QuadPart), static_cast<unsigned long long>(freed), pending);
+      "%zu waiting, %llu from ANOTHER thread", seconds, static_cast<unsigned long long>(frames), static_cast<unsigned long long>(waits),
+      double(ticks) * 1000.0 / double(freq.QuadPart), static_cast<unsigned long long>(freed), pending, static_cast<unsigned long long>(other));
   }
 
 }

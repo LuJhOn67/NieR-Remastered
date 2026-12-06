@@ -19,6 +19,10 @@ namespace nier {
     std::lock_guard lock(g_lock);
     // _wfsopen: other programs may read the log while the game runs (fopen_s opens files unshared)
     g_file = _wfsopen((dir + L"\\engine.log").c_str(), L"w", _SH_DENYWR);
+
+    // Another game process (e.g. one stuck at exit) still holds it: log next to it under our process id
+    if (!g_file)
+      g_file = _wfsopen((dir + L"\\engine." + std::to_wstring(::GetCurrentProcessId()) + L".log").c_str(), L"w", _SH_DENYWR);
   }
 
   void log(const char* fmt, ...) {
