@@ -94,15 +94,22 @@ BC7 replacements of BC1/BC3 originals are supported; the game's sRGB choice is k
 
 It is a preview for developers and **does not change the picture yet**: the game still draws through the DXVK fork, while the engine copies the game's resources to DX12 next to it and checks them. It writes a log to `nier_engine\engine.log` in the game folder. It needs about 2 GB of extra VRAM (the DX12 copies) and a little CPU time each frame, with nothing to see yet: for developers only.
 
-**Overall progress:** `████████░░░░░░░░░░░░` **40%**
+**Progress**
 
-| Stage | What | Progress |
+- 🟩🟩🟩🟩⬜⬜⬜⬜⬜⬜ **40%** overall
+- 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100% stage 0, proxy DLL
+- 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100% stage 1, hooks
+- 🟩🟩🟩🟩🟩🟩🟩🟩🟩⬜ 95% stage 2, copy to DX12 (in-game test pending)
+- 🟩🟩🟩⬜⬜⬜⬜⬜⬜⬜ 30% stage 3, drawing on DX12
+- ⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 0% stage 4, ray tracing
+
+| Stage | What | Status |
 |---|---|---|
-| 0 | Proxy DLL that finds the game's rendering classes | `██████████` 100% |
-| 1 | Every call of the rendering layer hooked and counted, nothing changed | `██████████` 100% |
-| 2 | Textures, vertex / index / constant buffers (including the ones rewritten every frame), the game's own shaders and per-frame data copied to DX12. Code done, in-game test pending | `█████████░` 95% |
-| 3 | Drawing on DX12. Real pipeline states (blend, rasterizer, depth, render target formats) build from the original shaders (303 in a gameplay session, 0 failed), and every draw's bindings are found on DX12. Next: command lists, the first pass, comparison with the game's image | `██░░░░░░░░` 25% |
-| 4 | Ray tracing, PBR, new HLSL Shader Model 6 shaders | `░░░░░░░░░░` 0% |
+| 0 | Proxy DLL that finds the game's rendering classes | 100% |
+| 1 | Every call of the rendering layer hooked and counted, nothing changed | 100% |
+| 2 | Textures, vertex / index / constant buffers (including the ones rewritten every frame), the game's own shaders and per-frame data copied to DX12. Code done, in-game test pending | 95% |
+| 3 | Drawing on DX12. Real pipeline states (blend, rasterizer, depth, render target formats) build from the original shaders (303 in a gameplay session, 0 failed), every draw's bindings are found on DX12, and our own graphics queue runs one command list per frame with fences. Next: descriptor tables, per-draw translation, the first pass, comparison with the game's image | 30% |
+| 4 | Ray tracing, PBR, new HLSL Shader Model 6 shaders | 0% |
 
 Also planned: an **unlocked frame rate** (the game clamps its speed to 1..2 for 60 fps; the engine will lower the clamp and set the frame limiter) and **native DLSS Frame Generation** (it needs motion vectors the game does not make, starting with camera vectors from depth).
 
@@ -206,15 +213,22 @@ To try it, build it (see below) and copy `engine\build\dinput8.dll` next to `Nie
 
 نسخة تجريبية للمطورين **لا تغيّر الصورة بعد**: ما زالت اللعبة ترسم عبر DXVK المعدّل، والمحرك ينسخ مواردها إلى DX12 بجانبها ويتحقق منها، ويكتب سجلاً في `nier_engine\engine.log` داخل مجلد اللعبة. ويحتاج نحو 2 غيغابايت إضافية من ذاكرة كرت الشاشة (لنسخ DX12) وقليلاً من وقت المعالج كل إطار، دون أي تغيير مرئي بعد، فهو للمطورين فقط.
 
-**التقدم الكلي:** `████████░░░░░░░░░░░░` **40%**
+**التقدم**
 
-| المرحلة | العمل | التقدم |
+- 🟩🟩🟩🟩⬜⬜⬜⬜⬜⬜ **40%** المشروع كله
+- 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100% المرحلة 0، الملف الوسيط
+- 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100% المرحلة 1، المراقبة
+- 🟩🟩🟩🟩🟩🟩🟩🟩🟩⬜ 95% المرحلة 2، النسخ إلى DX12 (بانتظار التجربة داخل اللعبة)
+- 🟩🟩🟩⬜⬜⬜⬜⬜⬜⬜ 30% المرحلة 3، الرسم بـ DX12
+- ⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 0% المرحلة 4، تتبّع الأشعة
+
+| المرحلة | العمل | الحالة |
 |---|---|---|
-| 0 | ملف DLL وسيط يعثر على فئات الرسم في اللعبة | `██████████` 100% |
-| 1 | مراقبة كل استدعاءات طبقة الرسم وعدّها، دون أي تغيير | `██████████` 100% |
-| 2 | نسخ الخامات والبفرات (ومنها التي تُعاد كتابتها كل إطار) وشيدرات اللعبة الأصلية والبيانات المتغيرة كل إطار إلى DX12. اكتملت البرمجة، وبقيت التجربة داخل اللعبة | `█████████░` 95% |
-| 3 | الرسم بـ DX12: تُبنى حالات الرسم (Pipelines) بإعدادات اللعبة الحقيقية من شيدراتها الأصلية (303 في جلسة لعب، دون أي فشل)، وكل موارد الرسم موجودة على DX12. التالي: قوائم الأوامر، وأول مرحلة رسم، ومقارنتها بصورة اللعبة | `██░░░░░░░░` 25% |
-| 4 | تتبّع الأشعة، والإضاءة الواقعية (PBR)، وشيدرات HLSL جديدة | `░░░░░░░░░░` 0% |
+| 0 | ملف DLL وسيط يعثر على فئات الرسم في اللعبة | 100% |
+| 1 | مراقبة كل استدعاءات طبقة الرسم وعدّها، دون أي تغيير | 100% |
+| 2 | نسخ الخامات والبفرات (ومنها التي تُعاد كتابتها كل إطار) وشيدرات اللعبة الأصلية والبيانات المتغيرة كل إطار إلى DX12. اكتملت البرمجة، وبقيت التجربة داخل اللعبة | 95% |
+| 3 | الرسم بـ DX12: تُبنى حالات الرسم (Pipelines) بإعدادات اللعبة الحقيقية من شيدراتها الأصلية (303 في جلسة لعب، دون أي فشل)، وكل موارد الرسم موجودة على DX12، ويعمل طابور رسم خاص بقائمة أوامر لكل إطار مع أسوار التزامن (Fences). التالي: جداول الواصفات (Descriptors)، وترجمة كل أمر رسم، وأول مرحلة رسم، ومقارنتها بصورة اللعبة | 30% |
+| 4 | تتبّع الأشعة، والإضاءة الواقعية (PBR)، وشيدرات HLSL جديدة | 0% |
 
 ومخطط أيضاً: **فتح الإطارات** (تحصر اللعبة سرعتها بين 1 و2 على أساس 60 إطاراً، وسيخفض المحرك هذا الحد ويضبط محدد الإطارات)، و**توليد إطارات أصلي من DLSS** (يحتاج متجهات حركة لا تنتجها اللعبة، والبداية بحركة الكاميرا من عمق المشهد).
 
