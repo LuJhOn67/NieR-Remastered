@@ -9,6 +9,9 @@
 #include "../src/dds.h"
 #include "../src/dxbc.h"
 #include "../src/writewatch.h"
+#include "../src/frame.h"
+
+#include <dxgi1_4.h>
 
 using namespace nier;
 
@@ -88,6 +91,35 @@ int main() {
   writtenRanges(mem, vbSize, ranges);
   assert(ranges.empty());                           // the call reset the watch
   VirtualFree(mem, 0, MEM_RELEASE);
+
+  // Frame fences (WARP, no GPU needed): a retired resource lives until its frame slot comes round again
+  Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
+  Microsoft::WRL::ComPtr<IDXGIAdapter> warp;
+  Microsoft::WRL::ComPtr<ID3D12Device> device;
+  assert(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))));
+  assert(SUCCEEDED(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))));
+  frameNext(device.Get(), nullptr, 1);              // frame 1 recording (slot 1)
+
+  D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_DEFAULT };
+  D3D12_RESOURCE_DESC rd = { };
+  rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  rd.Width = 256;
+  rd.Height = rd.DepthOrArraySize = rd.MipLevels = 1;
+  rd.SampleDesc.Count = 1;
+  rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  Microsoft::WRL::ComPtr<ID3D12Resource> res;
+  assert(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+    IID_PPV_ARGS(&res))));
+  ID3D12Resource* raw = res.Get();
+  raw->AddRef();                                    // our own reference, to watch the count
+  frameRetire(std::move(res));                      // retired during frame 1
+
+  frameNext(device.Get(), nullptr, 2);
+  frameNext(device.Get(), nullptr, 3);
+  raw->AddRef();
+  assert(raw->Release() == 2);                      // slot 1 not reused yet: still kept
+  frameNext(device.Get(), nullptr, 4);              // slot 1 again: waits for frame 1's fence, frees its garbage
+  assert(raw->Release() == 0);                      // ours was the last reference
 
   std::puts("parsers_test: all checks passed");
   return 0;

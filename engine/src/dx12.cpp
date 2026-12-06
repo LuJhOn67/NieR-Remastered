@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "dds.h"
+#include "frame.h"
 #include "log.h"
 #include "watch.h"
 
@@ -77,7 +78,7 @@ namespace nier {
 
     // Dynamic upload ring: RingFrames segments of RingSegment bytes, one per frame in flight
     constexpr uint64_t RingSegment = 64ull << 20;
-    constexpr uint32_t RingFrames = 3u;
+    constexpr uint32_t RingFrames = FrameSlots;     // a segment is rewritten only after its frame slot's fence
 
     struct DynamicVersion {
       uint64_t offset = 0;                    // in the ring buffer
@@ -429,6 +430,7 @@ namespace nier {
           continue;
 
         Mirror& slot = g_mirrors[m.kind][m.key];
+        frameRetire(std::move(slot.resource));
         g_count[m.kind].bytes.fetch_sub(slot.bytes, std::memory_order_relaxed);
         g_count[m.kind].bytes.fetch_add(m.mirror.bytes, std::memory_order_relaxed);
         slot = std::move(m.mirror);
@@ -676,7 +678,7 @@ namespace nier {
     }
 
     void release(Kind kind, const void* key) {
-      ComPtr<ID3D12Resource> drop;            // freed after the lock; the copy queue is done with it (see uploadBatch)
+      ComPtr<ID3D12Resource> drop;            // retired after the lock; the copy queue is done with it (see uploadBatch)
       {
         std::lock_guard lock(g_lock);
 
@@ -702,6 +704,7 @@ namespace nier {
         }
       }
 
+      frameRetire(std::move(drop));
       g_count[kind].released.fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -795,13 +798,20 @@ namespace nier {
 
 
   void dx12FrameEnd() {
-    uint64_t used = g_ringHead.exchange(0, std::memory_order_relaxed);
+    uint64_t used = g_ringHead.load(std::memory_order_relaxed);
     uint64_t peak = g_dynPeak.load(std::memory_order_relaxed);
 
     while (used > peak && !g_dynPeak.compare_exchange_weak(peak, used)) {
     }
 
-    g_ringFrame.fetch_add(1, std::memory_order_relaxed);
+    // The next segment is written only once the GPU finished the frame that last used it
+    uint32_t next = g_ringFrame.load(std::memory_order_relaxed) + 1u;
+
+    if (g_ringReady.load(std::memory_order_acquire))
+      frameNext(g_device.Get(), g_rootSignature.Get(), next);
+
+    g_ringHead.store(0, std::memory_order_relaxed);
+    g_ringFrame.store(next, std::memory_order_relaxed);
     g_dynFrames.fetch_add(1, std::memory_order_relaxed);
   }
 
@@ -858,12 +868,13 @@ namespace nier {
       if (slot.resource)
         g_gpuBytes.fetch_sub(slot.bytes, std::memory_order_relaxed);   // a reused pointer: the old copy goes
 
+      frameRetire(std::move(slot.resource));
       slot = std::move(gr);
     }
 
     // The copy goes with the game's resource. A re-made copy replaces this watcher: the hash keeps the old
     // watcher from erasing the new copy. Outside g_gpuLock, since replacing a watcher runs the old one.
-    // shortcut: frees the D3D12 resource at once, fine while nothing draws with it; stage 3 must wait for its fence.
+    // The D3D12 copy is retired: freed once the GPU finished the frames that may use it.
     watchRelease(res, GpuWatchId, [d3d11Resource, hash] {
       std::lock_guard lock(g_gpuLock);
       auto it = g_gpu.find(d3d11Resource);
@@ -871,6 +882,7 @@ namespace nier {
       if (it != g_gpu.end() && it->second.descHash == hash) {
         g_gpuBytes.fetch_sub(it->second.bytes, std::memory_order_relaxed);
         g_gpuReleased.fetch_add(1, std::memory_order_relaxed);
+        frameRetire(std::move(it->second.resource));
         g_gpu.erase(it);
       }
     });
@@ -879,6 +891,8 @@ namespace nier {
 
 
   void dx12Report(uint32_t seconds) {
+    frameReport(seconds);
+
     {
       static uint64_t lastTextures = 0, lastBuffers = 0;
       uint64_t t = g_gpuTextures.load(), b = g_gpuBuffers.load();
