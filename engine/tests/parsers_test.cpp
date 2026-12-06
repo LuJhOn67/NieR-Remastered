@@ -8,6 +8,7 @@
 
 #include "../src/dds.h"
 #include "../src/dxbc.h"
+#include "../src/writewatch.h"
 
 using namespace nier;
 
@@ -65,10 +66,28 @@ int main() {
   std::memcpy(&bc[44], &token, 4);
   assert(dxbcVersion(bc.data(), bc.size()) == 0x10050);
 
-  uint32_t far = 0xFFFFFFF8u;                                                    // wrapped past the old check
-  std::memcpy(&bc[32], &far, 4);
+  uint32_t wrapped = 0xFFFFFFF8u;                                                    // wrapped past the old check
+  std::memcpy(&bc[32], &wrapped, 4);
   assert(dxbcVersion(bc.data(), bc.size()) == 0);
   assert(dxbcVersion(bc.data(), 20) == 0);
+
+  // Dynamic VB map: only written pages come back, adjacent ones merged, the last clipped to the buffer size
+  const uint32_t vbSize = 3u * 4096u + 100u;       // 4 pages, the last one partly past the buffer
+  auto mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, vbSize, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE));
+  assert(mem);
+  std::vector<ByteRange> ranges;
+  writtenRanges(mem, vbSize, ranges);
+  assert(ranges.empty());                           // nothing written yet
+  mem[10] = 1;
+  mem[4096 + 5] = 1;                                // pages 0 + 1 -> one range
+  mem[3u * 4096u + 50u] = 1;                        // page 3 -> clipped to 100 bytes
+  writtenRanges(mem, vbSize, ranges);
+  assert(ranges.size() == 2);
+  assert(ranges[0].offset == 0 && ranges[0].size == 2u * 4096u);
+  assert(ranges[1].offset == 3u * 4096u && ranges[1].size == 100u);
+  writtenRanges(mem, vbSize, ranges);
+  assert(ranges.empty());                           // the call reset the watch
+  VirtualFree(mem, 0, MEM_RELEASE);
 
   std::puts("parsers_test: all checks passed");
   return 0;

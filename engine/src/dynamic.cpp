@@ -6,11 +6,13 @@
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 #include "bindings.h"
 #include "dx12.h"
 #include "log.h"
 #include "watch.h"
+#include "writewatch.h"
 
 namespace nier {
 
@@ -36,7 +38,28 @@ namespace nier {
     std::unordered_map<const void*, const void*> g_owner;  // impl -> the D3D11 buffer registered with it
 
     std::atomic<uint64_t> g_vbCreated, g_vbCreatedBytes, g_ibCreated, g_ibCreatedBytes, g_cbDynCreated, g_cbImmCreated;
-    std::atomic<uint64_t> g_texMaps, g_vbMaps, g_vbMapBytes, g_ibMaps, g_ibMapBytes;
+    std::atomic<uint64_t> g_texMaps, g_vbMaps, g_vbMapBytes, g_ibMaps, g_ibMapBytes, g_vbWritten, g_ibWritten;
+
+    // Dynamic VB / IB maps hand the game our own write-watched memory instead of DXVK's mapping (possibly
+    // write-combined, slow to read back). At unmap only the pages it wrote go to DXVK's memory and to the DX12 ring.
+    struct Staging {
+      uint8_t* memory = nullptr;        // VirtualAlloc MEM_WRITE_WATCH, ByteWidth of the D3D11 buffer
+      uint32_t size = 0;
+      const ID3D11Buffer* buffer = nullptr;   // the buffer it was made for (a reused impl gets a new block)
+      uint8_t* mapped = nullptr;        // DXVK's pointer while the game has the buffer mapped
+    };
+
+    std::unordered_map<const void*, Staging> g_staging;   // impl -> staging, guarded by g_lock
+
+    void dropStaging(const void* impl) {   // g_lock held
+      auto it = g_staging.find(impl);
+
+      if (it == g_staging.end())
+        return;
+
+      ::VirtualFree(it->second.memory, 0, MEM_RELEASE);
+      g_staging.erase(it);
+    }
     std::atomic<uint64_t> g_cbUpdates, g_cbBytes, g_structUploads, g_structBytes, g_structBusy;
 
     void noteFrame() {
@@ -73,6 +96,7 @@ namespace nier {
 
           g_owner.erase(it);
           g_sizes.erase(impl);
+          dropStaging(impl);
         }
 
         dx12ReleaseBuffer(impl);
@@ -155,18 +179,86 @@ namespace nier {
       return g_original[CtxUnmapTex](ctx, tex, a3, a4);
     }
 
+    // vf7 / vf9 only do Map(WRITE_DISCARD) and store pData in *out (2021 0x140255970 / 0x140255A00), so swapping
+    // *out is all the game sees
+    void redirectMap(const void* impl, uint64_t out) {
+      if (!impl || !out)
+        return;
+
+      auto buffer = *static_cast<ID3D11Buffer* const*>(impl);
+      D3D11_BUFFER_DESC desc;
+      buffer->GetDesc(&desc);
+      std::lock_guard lock(g_lock);
+      auto it = g_staging.find(impl);
+
+      // The game may free an impl and reuse its address for another buffer before DXVK destroys the old one
+      if (it != g_staging.end() && (it->second.buffer != buffer || it->second.size != desc.ByteWidth))
+        dropStaging(impl);
+
+      Staging& st = g_staging[impl];
+
+      if (!st.memory) {
+        st.size = desc.ByteWidth;
+        st.buffer = buffer;
+        st.memory = static_cast<uint8_t*>(::VirtualAlloc(nullptr, st.size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+          PAGE_READWRITE));
+
+        if (!st.memory) {
+          g_staging.erase(impl);
+          return;
+        }
+      } else {
+        ::ResetWriteWatch(st.memory, st.size);
+      }
+
+      auto slot = reinterpret_cast<uint8_t**>(out);
+      st.mapped = *slot;
+      *slot = st.memory;
+    }
+
+    // Before the original unmap: written pages -> DXVK's mapping + DX12 ring. Returns the bytes copied.
+    uint64_t flushMap(const void* impl) {
+      if (!impl)
+        return 0;
+
+      std::lock_guard lock(g_lock);
+      auto it = g_staging.find(impl);
+
+      if (it == g_staging.end() || !it->second.mapped)
+        return 0;
+
+      Staging& st = it->second;
+      thread_local std::vector<ByteRange> ranges;
+      writtenRanges(st.memory, st.size, ranges);
+      uint64_t copied = 0;
+
+      for (const auto& r : ranges) {
+        std::memcpy(st.mapped + r.offset, st.memory + r.offset, r.size);
+        copied += r.size;
+      }
+
+      noteFrame();
+      dx12DynamicWriteRanges(impl, st.memory, st.size, ranges.data(), ranges.size());
+      st.mapped = nullptr;
+      return copied;
+    }
+
     int __fastcall mapVbHook(void* ctx, uint64_t out, uint64_t vb, uint64_t a4) {
       int ok = g_original[CtxMapVb](ctx, out, vb, a4);
 
       if (ok && vb) {
         g_vbMaps.fetch_add(1, std::memory_order_relaxed);
         g_vbMapBytes.fetch_add(sizeOf(field<void*>(vb, 0x20)), std::memory_order_relaxed);
+        redirectMap(field<void*>(vb, 0x20), out);
       }
 
       return ok;
     }
 
     int __fastcall unmapVbHook(void* ctx, uint64_t vb, uint64_t a3, uint64_t a4) {
+      if (vb)
+        g_vbWritten.fetch_add(flushMap(field<void*>(vb, 0x20)), std::memory_order_relaxed);
+
       return g_original[CtxUnmapVb](ctx, vb, a3, a4);
     }
 
@@ -176,12 +268,16 @@ namespace nier {
       if (ok && ib) {
         g_ibMaps.fetch_add(1, std::memory_order_relaxed);
         g_ibMapBytes.fetch_add(sizeOf(field<void*>(ib, 0x18)), std::memory_order_relaxed);
+        redirectMap(field<void*>(ib, 0x18), out);
       }
 
       return ok;
     }
 
     int __fastcall unmapIbHook(void* ctx, uint64_t ib, uint64_t a3, uint64_t a4) {
+      if (ib)
+        g_ibWritten.fetch_add(flushMap(field<void*>(ib, 0x18)), std::memory_order_relaxed);
+
       return g_original[CtxUnmapIb](ctx, ib, a3, a4);
     }
 
@@ -272,6 +368,7 @@ namespace nier {
     std::lock_guard lock(g_lock);
     g_owner.erase(impl);
     g_sizes.erase(impl);
+    dropStaging(impl);
   }
 
 
@@ -284,6 +381,7 @@ namespace nier {
     unsigned long long tm = take(g_texMaps), vm = take(g_vbMaps), vmb = take(g_vbMapBytes), im = take(g_ibMaps);
     unsigned long long imb = take(g_ibMapBytes), cu = take(g_cbUpdates), cub = take(g_cbBytes);
     unsigned long long su = take(g_structUploads), sub = take(g_structBytes), busy = take(g_structBusy);
+    unsigned long long vw = take(g_vbWritten), iw = take(g_ibWritten);
 
     if (vbc || ibc || cbd || cbi)
       log("%3us dynamic buffers created: %llu VB (%.1f MB), %llu IB (%.1f MB), %llu dynamic CB, %llu immutable CB",
@@ -291,8 +389,8 @@ namespace nier {
 
     if (tm || vm || im || cu || su)
       log("%3us dynamic writes: CB updates %llu (%.1f MB), structured uploads %llu (%.1f MB, busy %llu) | maps: VB %llu "
-        "(buffers %.1f MB), IB %llu (%.1f MB), texture %llu", seconds, cu, mb(cub), su, mb(sub), busy, vm, mb(vmb), im,
-        mb(imb), tm);
+        "(buffers %.1f MB, written %.1f MB), IB %llu (%.1f MB, written %.1f MB), texture %llu", seconds, cu, mb(cub), su,
+        mb(sub), busy, vm, mb(vmb), mb(vw), im, mb(imb), mb(iw), tm);
   }
 
 }

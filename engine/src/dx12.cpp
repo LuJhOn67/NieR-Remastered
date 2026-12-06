@@ -745,6 +745,12 @@ namespace nier {
 
 
   void dx12DynamicWrite(const void* key, const void* data, uint32_t size) {
+    ByteRange all = { 0u, size };
+    dx12DynamicWriteRanges(key, static_cast<const uint8_t*>(data), size, &all, 1u);
+  }
+
+
+  void dx12DynamicWriteRanges(const void* key, const uint8_t* data, uint32_t size, const ByteRange* ranges, size_t count) {
     if (!key || !data || !size || g_broken)
       return;
 
@@ -766,7 +772,16 @@ namespace nier {
 
     uint32_t frame = g_ringFrame.load(std::memory_order_relaxed);
     uint64_t at = uint64_t(frame % RingFrames) * RingSegment + offset;
-    std::memcpy(g_ringCpu + at, data, size);
+    uint64_t copied = 0;
+
+    for (size_t i = 0; i < count; i++) {
+      if (ranges[i].offset >= size)
+        continue;
+
+      uint32_t n = std::min(ranges[i].size, size - ranges[i].offset);
+      std::memcpy(g_ringCpu + at + ranges[i].offset, data + ranges[i].offset, n);
+      copied += n;
+    }
     {
       std::lock_guard lock(g_dynamicLock);
       g_dynamicLatest[key] = { at, size, frame };
@@ -775,7 +790,7 @@ namespace nier {
     ::QueryPerformanceCounter(&t1);
     g_dynTicks.fetch_add(uint64_t(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
     g_dynWrites.fetch_add(1, std::memory_order_relaxed);
-    g_dynBytes.fetch_add(size, std::memory_order_relaxed);
+    g_dynBytes.fetch_add(copied, std::memory_order_relaxed);
   }
 
 

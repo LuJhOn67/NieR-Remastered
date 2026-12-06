@@ -12,6 +12,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include <wrl/client.h>
+
 #include "dx12.h"
 #include "log.h"
 #include "watch.h"
@@ -19,6 +21,8 @@
 namespace nier {
 
   namespace {
+
+    using Microsoft::WRL::ComPtr;
 
     constexpr uint32_t FrameSlot = 3u;     // Device vf3 runs once per frame
 
@@ -53,9 +57,21 @@ namespace nier {
       uint64_t byKind[CatCount][size_t(BindKind::Count)] = { };
       uint64_t missing[CatCount][MissCount] = { };
       uint64_t made[CatCount] = { };                 // DX12 GPU resources created during this census
+      uint64_t read[CatCount] = { };                 // buffers with CPU-made contents read back during this census
       std::unordered_set<const void*> distinct[CatCount];
       std::unordered_map<const void*, Missing> classified;
     };
+
+    // Buffers made with data the creation hooks did not see: copied to a staging buffer during the census frame,
+    // read on the first draw of the next frame on the same (immediate) context, so the GPU waits only once
+    struct Readback {
+      ComPtr<ID3D11Buffer> buffer, staging;
+      const void*          obj;                       // what the state cache holds (the buffer, or a view of it)
+    };
+
+    std::vector<Readback>         g_reads;
+    ID3D11DeviceContext*          g_d3d = nullptr;     // the D3D11 context of the draw being counted
+    ID3D11DeviceContext*          g_readCtx = nullptr;
 
     const uint64_t*        g_frame = nullptr;
     std::atomic<bool>      g_request;
@@ -67,6 +83,61 @@ namespace nier {
 
     const char* const KindName[size_t(BindKind::Count)] = { "texture", "static", "immutable CB", "dynamic CB (ring)",
       "dynamic VB/IB", "structured (ring)", "GPU resource" };
+
+    // g_lock held. One watcher per resource: a second one on a later view would release the first, which looks like
+    // a destruction and unregisters every view of it.
+    void remember(const void* obj, ID3D11Resource* res, BindKind kind) {
+      bool first = g_byKey.find(res) == g_byKey.end();
+      g_objects[obj] = { res, kind };
+      g_byKey.emplace(res, obj);
+
+      if (first)
+        watchRelease(res, BindWatchId, [res] { dx12ReleaseBuffer(res); bindUnregisterKey(res); });
+    }
+
+    // shortcut: one copy at first sight; a DEFAULT buffer the game later rewrites with UpdateSubresource goes stale
+    // (none seen so far), hook ID3D11DeviceContext::UpdateSubresource if a pass shows old data
+    bool queueReadback(ID3D11Buffer* buffer, const D3D11_BUFFER_DESC& bd, const void* obj) {
+      if (!g_d3d || g_d3d->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE || (g_readCtx && g_readCtx != g_d3d))
+        return false;                             // Map READ needs the immediate context, on its own thread
+
+      ComPtr<ID3D11Device> device;
+      buffer->GetDevice(&device);
+      D3D11_BUFFER_DESC sd = { };
+      sd.ByteWidth = bd.ByteWidth;
+      sd.Usage = D3D11_USAGE_STAGING;
+      sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      Readback r;
+
+      if (FAILED(device->CreateBuffer(&sd, nullptr, &r.staging)))
+        return false;
+
+      g_d3d->CopyResource(r.staging.Get(), buffer);
+      r.buffer = buffer;
+      r.obj = obj;
+      g_readCtx = g_d3d;
+      g_reads.push_back(std::move(r));
+      return true;
+    }
+
+    // g_lock held, on g_readCtx's thread: contents -> static DX12 mirror keyed by the D3D11 buffer
+    void finishReadbacks() {
+      for (auto& r : g_reads) {
+        D3D11_MAPPED_SUBRESOURCE m;
+
+        if (FAILED(g_readCtx->Map(r.staging.Get(), 0, D3D11_MAP_READ, 0, &m)))
+          continue;
+
+        D3D11_BUFFER_DESC bd;
+        r.staging->GetDesc(&bd);
+        dx12MirrorBuffer(r.buffer.Get(), m.pData, bd.ByteWidth);
+        g_readCtx->Unmap(r.staging.Get(), 0);
+        remember(r.obj, r.buffer.Get(), BindKind::StaticBuffer);
+      }
+
+      g_reads.clear();
+      g_readCtx = nullptr;
+    }
 
     // What an unregistered SRV / buffer points at (asked once per object per census)
     Missing classify(const void* obj, Category cat) {
@@ -104,17 +175,27 @@ namespace nier {
           }
         }
 
-        // Render targets, depth buffers and buffers written on the GPU: make the DX12 copy now, so the next census
-        // (and the draw path) finds it; static data the creation hooks missed stays "missing"
-        if ((m == MissRenderTarget || m == MissBuffer) && dx12EnsureGpuResource(res)) {
-          // One watcher per resource: a second one on a later view would release the first, which looks
-          // like a destruction and unregisters every view of it
-          bool first = g_byKey.find(res) == g_byKey.end();
-          g_objects[obj] = { res, BindKind::GpuResource };
-          g_byKey.emplace(res, obj);
+        // Buffers not written on the GPU got their contents from the CPU at creation: read them back once
+        ComPtr<ID3D11Buffer> buffer;
 
-          if (first)
-            watchRelease(res, BindWatchId, [res] { bindUnregisterKey(res); });
+        if (m == MissBuffer && SUCCEEDED(res->QueryInterface(IID_PPV_ARGS(&buffer)))) {
+          D3D11_BUFFER_DESC bd;
+          buffer->GetDesc(&bd);
+
+          if (!(bd.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_STREAM_OUTPUT))) {
+            if (queueReadback(buffer.Get(), bd, obj))
+              g_census.read[cat]++;
+
+            res->Release();
+            g_census.classified.emplace(obj, m);
+            return m;
+          }
+        }
+
+        // Render targets, depth buffers and buffers written on the GPU: make the DX12 copy now, so the next census
+        // (and the draw path) finds it
+        if ((m == MissRenderTarget || m == MissBuffer) && dx12EnsureGpuResource(res)) {
+          remember(obj, res, BindKind::GpuResource);
           g_census.made[cat]++;
         }
 
@@ -165,7 +246,10 @@ namespace nier {
         }
 
         if (g_census.made[c])
-          snprintf(buf + n, sizeof(buf) - n, " (made %llu GPU resources)", static_cast<unsigned long long>(g_census.made[c]));
+          n += snprintf(buf + n, sizeof(buf) - n, " (made %llu GPU resources)", static_cast<unsigned long long>(g_census.made[c]));
+
+        if (g_census.read[c])
+          snprintf(buf + n, sizeof(buf) - n, " (read back %llu CPU-made buffers)", static_cast<unsigned long long>(g_census.read[c]));
 
         lines.push_back(buf);
       }
@@ -230,12 +314,23 @@ namespace nier {
       return;
 
     if (frame > g_censusFrame) {
+      std::lock_guard lock(g_lock);
+      auto d3d = field<ID3D11DeviceContext*>(ctx, 8);
+
+      if (!g_reads.empty()) {
+        if (d3d != g_readCtx)
+          return;                                 // wait for a draw on the context that made the copies
+
+        finishReadbacks();
+      }
+
       publish();
       g_armed = false;
       return;
     }
 
     std::lock_guard lock(g_lock);
+    g_d3d = field<ID3D11DeviceContext*>(ctx, 8);
     g_census.draws++;
 
     for (uint32_t i = 0; i < 8u; i++)

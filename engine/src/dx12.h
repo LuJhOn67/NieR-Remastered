@@ -46,6 +46,11 @@ namespace nier {
   // CBV) and the latest version per key (the game's buffer impl) is remembered for the draw path (stage 3).
   void dx12DynamicWrite(const void* key, const void* data, uint32_t size);
 
+  // The same for a dynamic vertex / index buffer of which the game rewrote only some byte ranges: the version keeps
+  // the whole buffer size in the ring (draw offsets stay valid) but only the ranges are copied
+  struct ByteRange { uint32_t offset, size; };
+  void dx12DynamicWriteRanges(const void* key, const uint8_t* image, uint32_t size, const ByteRange* ranges, size_t count);
+
   // Called on the first write of a new frame (Device vf3 count changed): the next segment of the ring starts
   void dx12FrameEnd();
 
