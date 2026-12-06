@@ -1,0 +1,30 @@
+name: Engine build
+
+# Builds the NieR Recomp engine (engine/, dinput8.dll) with MSVC and runs its self-check.
+on:
+  push:
+    branches: [main]
+    paths: ["engine/**", ".github/workflows/engine.yml"]
+  pull_request:
+    paths: ["engine/**", ".github/workflows/engine.yml"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S engine -B engine/build -A x64
+
+      - name: Build
+        run: cmake --build engine/build --config Release
+
+      - name: Self-check
+        run: engine/build/Release/parsers_test.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dinput8
+          path: engine/build/Release/dinput8.dll

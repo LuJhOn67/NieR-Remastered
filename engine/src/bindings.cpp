@@ -66,7 +66,7 @@ namespace nier {
     // read on the first draw of the next frame on the same (immediate) context, so the GPU waits only once
     struct Readback {
       ComPtr<ID3D11Buffer> buffer, staging;
-      const void*          obj;                       // what the state cache holds (the buffer, or a view of it)
+      std::vector<const void*> objs;                  // what the state cache holds (the buffer and / or views of it)
     };
 
     std::vector<Readback>         g_reads;
@@ -101,6 +101,13 @@ namespace nier {
       if (!g_d3d || g_d3d->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE || (g_readCtx && g_readCtx != g_d3d))
         return false;                             // Map READ needs the immediate context, on its own thread
 
+      for (auto& r : g_reads) {
+        if (r.buffer.Get() == buffer) {           // bound directly and through a view: one copy, both registered
+          r.objs.push_back(obj);
+          return false;                           // not a new read (the census count)
+        }
+      }
+
       ComPtr<ID3D11Device> device;
       buffer->GetDevice(&device);
       D3D11_BUFFER_DESC sd = { };
@@ -114,7 +121,7 @@ namespace nier {
 
       g_d3d->CopyResource(r.staging.Get(), buffer);
       r.buffer = buffer;
-      r.obj = obj;
+      r.objs.push_back(obj);
       g_readCtx = g_d3d;
       g_reads.push_back(std::move(r));
       return true;
@@ -132,7 +139,8 @@ namespace nier {
         r.staging->GetDesc(&bd);
         dx12MirrorBuffer(r.buffer.Get(), m.pData, bd.ByteWidth);
         g_readCtx->Unmap(r.staging.Get(), 0);
-        remember(r.obj, r.buffer.Get(), BindKind::StaticBuffer);
+        for (auto obj : r.objs)
+          remember(obj, r.buffer.Get(), BindKind::StaticBuffer);
       }
 
       g_reads.clear();
