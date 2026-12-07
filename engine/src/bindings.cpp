@@ -48,8 +48,11 @@ namespace nier {
     enum Category : uint32_t { CatVb, CatIb, CatCb, CatSrv, CatSampler, CatCount };
     const char* const CategoryName[CatCount] = { "VB", "IB", "CB", "SRV", "sampler" };
 
-    enum Missing : uint32_t { MissRenderTarget, MissTexture, MissBuffer, MissUnknown, MissCount };
-    const char* const MissingName[MissCount] = { "render target", "other texture", "other buffer", "unknown" };
+    enum Missing : uint32_t { MissRenderTarget, MissTexture, MissBuffer, MissUnknown, MissReadQueued, MissNotImmediate,
+      MissGpuFailed, MissCount };
+    const char* const MissingName[MissCount] = { "render target", "other texture", "other buffer", "unknown",
+      "buffer (read back next frame)", "buffer (drawn on a deferred context, not read)", "GPU buffer (copy FAILED)" };
+    constexpr uint32_t SampleLines = 6u;
 
     struct Census {
       uint64_t draws = 0;
@@ -60,6 +63,7 @@ namespace nier {
       uint64_t read[CatCount] = { };                 // buffers with CPU-made contents read back during this census
       std::unordered_set<const void*> distinct[CatCount];
       std::unordered_map<const void*, Missing> classified;
+      std::vector<std::string> samples;              // descs of buffers still missing, first SampleLines
     };
 
     // Buffers made with data the creation hooks did not see: copied to a staging buffer during the census frame,
@@ -97,14 +101,14 @@ namespace nier {
 
     // shortcut: one copy at first sight; a DEFAULT buffer the game later rewrites with UpdateSubresource goes stale
     // (none seen so far), hook ID3D11DeviceContext::UpdateSubresource if a pass shows old data
-    bool queueReadback(ID3D11Buffer* buffer, const D3D11_BUFFER_DESC& bd, const void* obj) {
+    Missing queueReadback(ID3D11Buffer* buffer, const D3D11_BUFFER_DESC& bd, const void* obj, Category cat) {
       if (!g_d3d || g_d3d->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE || (g_readCtx && g_readCtx != g_d3d))
-        return false;                             // Map READ needs the immediate context, on its own thread
+        return MissNotImmediate;                  // Map READ needs the immediate context, on its own thread
 
       for (auto& r : g_reads) {
         if (r.buffer.Get() == buffer) {           // bound directly and through a view: one copy, both registered
           r.objs.push_back(obj);
-          return false;                           // not a new read (the census count)
+          return MissReadQueued;                  // not a new read (the census count)
         }
       }
 
@@ -117,14 +121,15 @@ namespace nier {
       Readback r;
 
       if (FAILED(device->CreateBuffer(&sd, nullptr, &r.staging)))
-        return false;
+        return MissBuffer;
 
       g_d3d->CopyResource(r.staging.Get(), buffer);
       r.buffer = buffer;
       r.objs.push_back(obj);
       g_readCtx = g_d3d;
       g_reads.push_back(std::move(r));
-      return true;
+      g_census.read[cat]++;
+      return MissReadQueued;
     }
 
     // g_lock held, on g_readCtx's thread: contents -> static DX12 mirror keyed by the D3D11 buffer
@@ -145,6 +150,17 @@ namespace nier {
 
       g_reads.clear();
       g_readCtx = nullptr;
+    }
+
+    // One log line per buffer that stays missing (not the ones read back now), so the next fix knows what they are
+    void sample(Category cat, Missing m, const D3D11_BUFFER_DESC& bd) {
+      if (m == MissReadQueued || g_census.samples.size() >= SampleLines)
+        return;
+
+      char line[200];
+      snprintf(line, sizeof(line), "    missing %s: %s, %u bytes, usage %u, bind %X, cpu %X, misc %X, stride %u", CategoryName[cat],
+        MissingName[m], bd.ByteWidth, uint32_t(bd.Usage), bd.BindFlags, bd.CPUAccessFlags, bd.MiscFlags, bd.StructureByteStride);
+      g_census.samples.push_back(line);
     }
 
     // What an unregistered SRV / buffer points at (asked once per object per census)
@@ -191,9 +207,8 @@ namespace nier {
           buffer->GetDesc(&bd);
 
           if (!(bd.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_STREAM_OUTPUT))) {
-            if (queueReadback(buffer.Get(), bd, obj))
-              g_census.read[cat]++;
-
+            m = queueReadback(buffer.Get(), bd, obj, cat);
+            sample(cat, m, bd);
             res->Release();
             g_census.classified.emplace(obj, m);
             return m;
@@ -205,6 +220,11 @@ namespace nier {
         if ((m == MissRenderTarget || m == MissBuffer) && dx12EnsureGpuResource(res)) {
           remember(obj, res, BindKind::GpuResource);
           g_census.made[cat]++;
+        } else if (m == MissBuffer && buffer) {
+          m = MissGpuFailed;
+          D3D11_BUFFER_DESC bd;
+          buffer->GetDesc(&bd);
+          sample(cat, m, bd);
         }
 
         res->Release();
@@ -212,6 +232,30 @@ namespace nier {
 
       g_census.classified.emplace(obj, m);
       return m;
+    }
+
+    // g_lock held. The game makes some SRVs anew each frame: a new view of a resource we already copied (read back
+    // or GPU resource, keyed by the D3D11 resource) shares that copy instead of reading it again.
+    // shortcut: the old view pointers stay in g_objects until their resource dies; key SRVs by resource in the
+    // stage 4 draw path, so a reused view address cannot point at the wrong copy
+    std::unordered_map<const void*, Entry>::iterator adoptView(const void* obj, Category cat) {
+      if (cat != CatSrv)
+        return g_objects.end();
+
+      ComPtr<ID3D11Resource> res;
+      static_cast<ID3D11View*>(const_cast<void*>(obj))->GetResource(&res);
+      auto known = g_byKey.find(res.Get());
+
+      if (!res || known == g_byKey.end())
+        return g_objects.end();
+
+      auto entry = g_objects.find(known->second);
+
+      if (entry == g_objects.end() || entry->second.key != res.Get())
+        return g_objects.end();
+
+      remember(obj, res.Get(), entry->second.kind);
+      return g_objects.find(obj);
     }
 
     void count(Category cat, const void* obj) {
@@ -226,10 +270,21 @@ namespace nier {
 
       auto it = g_objects.find(obj);
 
+      if (it == g_objects.end())
+        it = adoptView(obj, cat);
+
+      if (it != g_objects.end()) {
+        g_census.byKind[cat][size_t(it->second.kind)]++;
+        return;
+      }
+
+      Missing m = classify(obj, cat);
+      it = g_objects.find(obj);                   // classify may have made the GPU copy just now: not missing
+
       if (it != g_objects.end())
         g_census.byKind[cat][size_t(it->second.kind)]++;
       else
-        g_census.missing[cat][classify(obj, cat)]++;
+        g_census.missing[cat][m]++;
     }
 
     void publish() {
@@ -262,6 +317,7 @@ namespace nier {
         lines.push_back(buf);
       }
 
+      lines.insert(lines.end(), g_census.samples.begin(), g_census.samples.end());
       std::lock_guard lock(g_resultLock);
       g_results = std::move(lines);
     }
