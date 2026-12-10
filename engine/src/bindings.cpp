@@ -152,9 +152,10 @@ namespace nier {
       g_readCtx = nullptr;
     }
 
-    // One log line per buffer that stays missing (not the ones read back now), so the next fix knows what they are
+    // One log line per buffer found missing, so the next fix knows what they are (misc 0x40 structured / 0x20 raw
+    // tells which Device creator made it: vf16 / vf19 / vf28)
     void sample(Category cat, Missing m, const D3D11_BUFFER_DESC& bd) {
-      if (m == MissReadQueued || g_census.samples.size() >= SampleLines)
+      if (g_census.samples.size() >= SampleLines)
         return;
 
       char line[200];
@@ -332,6 +333,19 @@ namespace nier {
     std::lock_guard lock(g_lock);
     g_objects[d3dObject] = { key, kind };
     g_byKey.emplace(key, d3dObject);
+  }
+
+
+  void bindRegisterBuffer(void* buffer, const void* view) {
+    if (!buffer)
+      return;
+
+    std::lock_guard lock(g_lock);
+    auto res = static_cast<ID3D11Resource*>(buffer);
+    remember(buffer, res, BindKind::StaticBuffer);
+
+    if (view)
+      remember(view, res, BindKind::StaticBuffer);
   }
 
 

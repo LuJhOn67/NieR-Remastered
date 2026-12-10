@@ -1,6 +1,7 @@
 #include "buffers.h"
 
 #include <windows.h>
+#include <d3d11.h>
 
 #include <atomic>
 #include <cstring>
@@ -17,10 +18,13 @@ namespace nier {
 
     constexpr uint32_t VertexSlot = 17u;
     constexpr uint32_t IndexSlot = 20u;
+    constexpr uint32_t ViewVbSlot = 16u, ViewIbSlot = 19u, StructuredSlot = 28u;   // buffers that can carry an SRV / UAV
 
     using CreateVbFn = int(__fastcall*)(void* device, uint8_t* hw, const void* data, const void* layout, uint32_t stream, int count);
     using CreateIbFn = int(__fastcall*)(void* device, uint8_t* hw, const void* data, int indexSize, int count);
     using ReleaseFn = void*(__fastcall*)(void* impl);
+    using CreateDescFn = int(__fastcall*)(void* device, uint8_t* hw, const void* desc, void* r9);   // vf16 / vf19: desc+0 = data; r9 forwarded as is
+    using CreateStructuredFn = int(__fastcall*)(void* device, uint8_t* hw, const void* data, void* heap, const int* desc);
 
     // First instructions of the impl release function in both builds: push rbx ; sub rsp, 0x30
     constexpr uint8_t ReleaseStart[] = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x30 };
@@ -28,7 +32,10 @@ namespace nier {
     CreateVbFn             g_createVb = nullptr;
     CreateIbFn             g_createIb = nullptr;
     ReleaseFn              g_release = nullptr;
-    std::atomic<uint64_t>  g_vbCount, g_vbBytes, g_ibCount, g_ibBytes, g_released;
+    CreateDescFn           g_createViewVb = nullptr;
+    CreateDescFn           g_createViewIb = nullptr;
+    CreateStructuredFn     g_createStructured = nullptr;
+    std::atomic<uint64_t>  g_vbCount, g_vbBytes, g_ibCount, g_ibBytes, g_released, g_madeCount, g_madeBytes;
 
     int __fastcall createVbHook(void* device, uint8_t* hw, const void* data, const void* layout, uint32_t stream, int count) {
       // The game returns 1 even when the D3D11 call failed; a new impl pointer tells success
@@ -65,6 +72,56 @@ namespace nier {
         }
       }
 
+      return result;
+    }
+
+    // impl+0 = ID3D11Buffer*, impl+viewAt = its SRV. Only IMMUTABLE ones: their data never changes after creation;
+    // DEFAULT ones are written on the GPU (UAV) and the census makes their DX12 copies
+    // shortcut: one committed resource per buffer (~180/s in gameplay for vf28's per-frame buffers), move them to the
+    // dynamic ring in stage 4
+    void mirrorMade(const uint8_t* hw, size_t implAt, const void* before, size_t viewAt, const void* data) {
+      void* impl = hw ? field<void*>(hw, implAt) : nullptr;
+
+      if (!impl || impl == before || !data)       // the game returns 1 even when D3D11 failed: a new impl tells success
+        return;
+
+      auto buffer = field<ID3D11Buffer*>(static_cast<const uint8_t*>(impl), 0);
+
+      if (!buffer)
+        return;
+
+      D3D11_BUFFER_DESC bd;
+      buffer->GetDesc(&bd);
+
+      if (bd.Usage != D3D11_USAGE_IMMUTABLE)
+        return;
+
+      g_madeCount.fetch_add(1, std::memory_order_relaxed);
+      g_madeBytes.fetch_add(bd.ByteWidth, std::memory_order_relaxed);
+      dx12MirrorBuffer(buffer, data, bd.ByteWidth);
+      bindRegisterBuffer(buffer, field<void*>(static_cast<const uint8_t*>(impl), viewAt));
+    }
+
+    // vf16 / vf19 / vf28 impls (from the 2021 decompile): VB hw+0x20, IB hw+0x18, structured hw+0x38;
+    // SRV at impl+0x10 (VB / IB) / impl+8 (structured)
+    int __fastcall createViewVbHook(void* device, uint8_t* hw, const void* desc, void* r9) {
+      void* before = hw ? field<void*>(hw, 0x20) : nullptr;
+      int result = g_createViewVb(device, hw, desc, r9);
+      mirrorMade(hw, 0x20, before, 0x10, desc ? field<const void*>(static_cast<const uint8_t*>(desc), 0) : nullptr);
+      return result;
+    }
+
+    int __fastcall createViewIbHook(void* device, uint8_t* hw, const void* desc, void* r9) {
+      void* before = hw ? field<void*>(hw, 0x18) : nullptr;
+      int result = g_createViewIb(device, hw, desc, r9);
+      mirrorMade(hw, 0x18, before, 0x10, desc ? field<const void*>(static_cast<const uint8_t*>(desc), 0) : nullptr);
+      return result;
+    }
+
+    int __fastcall createStructuredHook(void* device, uint8_t* hw, const void* data, void* heap, const int* desc) {
+      void* before = hw ? field<void*>(hw, 0x38) : nullptr;
+      int result = g_createStructured(device, hw, data, heap, desc);
+      mirrorMade(hw, 0x38, before, 0x8, data);
       return result;
     }
 
@@ -128,18 +185,31 @@ namespace nier {
     patchSlot(device, VertexSlot, reinterpret_cast<void*>(&createVbHook));
     patchSlot(device, IndexSlot, reinterpret_cast<void*>(&createIbHook));
     log("typed hooks: Device vf17 / vf20 (static vertex / index buffers), buffer release %p", release);
+
+    if (device.vtable.count > StructuredSlot) {
+      g_createViewVb = reinterpret_cast<CreateDescFn>(device.original[ViewVbSlot]);
+      g_createViewIb = reinterpret_cast<CreateDescFn>(device.original[ViewIbSlot]);
+      g_createStructured = reinterpret_cast<CreateStructuredFn>(device.original[StructuredSlot]);
+      patchSlot(device, ViewVbSlot, reinterpret_cast<void*>(&createViewVbHook));
+      patchSlot(device, ViewIbSlot, reinterpret_cast<void*>(&createViewIbHook));
+      patchSlot(device, StructuredSlot, reinterpret_cast<void*>(&createStructuredHook));
+      log("typed hooks: Device vf16 / vf19 / vf28 (immutable buffers with views)");
+    }
   }
 
 
   void reportBuffers(uint32_t seconds) {
     uint64_t vb = g_vbCount.exchange(0), ib = g_ibCount.exchange(0), released = g_released.exchange(0);
 
-    if (!vb && !ib && !released)
+    uint64_t made = g_madeCount.exchange(0);
+
+    if (!vb && !ib && !released && !made)
       return;
 
-    log("%3us static buffers: %llu vertex (%.1f MB), %llu index (%.1f MB), %llu released", seconds,
-      static_cast<unsigned long long>(vb), double(g_vbBytes.exchange(0)) / 1048576.0,
+    log("%3us static buffers: %llu vertex (%.1f MB), %llu index (%.1f MB), %llu with views (%.1f MB), %llu released",
+      seconds, static_cast<unsigned long long>(vb), double(g_vbBytes.exchange(0)) / 1048576.0,
       static_cast<unsigned long long>(ib), double(g_ibBytes.exchange(0)) / 1048576.0,
+      static_cast<unsigned long long>(made), double(g_madeBytes.exchange(0)) / 1048576.0,
       static_cast<unsigned long long>(released));
   }
 

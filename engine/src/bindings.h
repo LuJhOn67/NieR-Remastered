@@ -23,6 +23,10 @@ namespace nier {
   void bindRegister(const void* d3dObject, const void* key, BindKind kind);
   void bindUnregisterKey(const void* key);
 
+  // A buffer made with its data by Device vf16 / vf19 / vf28 and mirrored keyed by the ID3D11Buffer itself: registers
+  // the buffer and its SRV (may be null); copy and registration go when D3D11 destroys the buffer
+  void bindRegisterBuffer(void* buffer, const void* view);
+
   // Hw context state cache layout (ctx+0xA0): see FINDINGS "Hw layer ABI". Every 30 s one whole frame is checked:
   // each draw's bound vertex / index / constant buffers, shader resource views and samplers are looked up here, and
   // the ones nobody registered are sorted out (render targets, other textures, other buffers).
