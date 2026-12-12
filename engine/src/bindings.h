@@ -23,6 +23,9 @@ namespace nier {
   };
 
   void bindRegister(const void* d3dObject, const void* key, BindKind kind);
+
+  // What a bound D3D11 object (buffer, view) was registered as; false if nobody registered it
+  bool bindFind(const void* d3dObject, const void*& key, BindKind& kind);
   void bindUnregisterKey(const void* key);
 
   // A buffer made with its data by Device vf16 / vf19 / vf28 and mirrored keyed by the ID3D11Buffer itself: registers

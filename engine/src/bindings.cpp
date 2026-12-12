@@ -17,6 +17,7 @@
 #include "dx12.h"
 #include "dynamic.h"
 #include "log.h"
+#include "tables.h"
 #include "watch.h"
 
 namespace nier {
@@ -344,6 +345,7 @@ namespace nier {
       }
 
       lines.insert(lines.end(), g_census.samples.begin(), g_census.samples.end());
+      tablesReport(lines);
       std::lock_guard lock(g_resultLock);
       g_results = std::move(lines);
     }
@@ -358,6 +360,19 @@ namespace nier {
     std::lock_guard lock(g_lock);
     g_objects[d3dObject] = { key, kind };
     g_byKey.emplace(key, d3dObject);
+  }
+
+
+  bool bindFind(const void* d3dObject, const void*& key, BindKind& kind) {
+    std::lock_guard lock(g_lock);
+    auto it = g_objects.find(d3dObject);
+
+    if (it == g_objects.end())
+      return false;
+
+    key = it->second.key;
+    kind = it->second.kind;
+    return true;
   }
 
 
@@ -410,6 +425,7 @@ namespace nier {
       g_armed = true;
       g_censusFrame = frame + 1u;
       g_census = Census();
+      tablesBegin();
       return;
     }
 
@@ -443,14 +459,18 @@ namespace nier {
       count(CatIb, field<const void*>(impl, 0));
 
     for (uint32_t s = 0; s < 2u; s++) {
+      StageBindings b;
+
       for (uint32_t i = 0; i < 14u; i++)
-        count(CatCb, field<const void*>(ctx, ConstantBuffers[s] + 8u * i));
+        count(CatCb, b.cb[i] = field<const void*>(ctx, ConstantBuffers[s] + 8u * i));
 
       for (uint32_t i = 0; i < 32u; i++)
-        count(CatSrv, field<const void*>(ctx, ShaderResources[s] + 8u * i));
+        count(CatSrv, b.srv[i] = field<const void*>(ctx, ShaderResources[s] + 8u * i));
 
       for (uint32_t i = 0; i < 16u; i++)
-        count(CatSampler, field<const void*>(ctx, Samplers[s] + 8u * i));
+        count(CatSampler, b.sampler[i] = field<const void*>(ctx, Samplers[s] + 8u * i));
+
+      tablesDraw(s, b);   // after count: objects it just registered translate too
     }
   }
 

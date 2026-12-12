@@ -18,6 +18,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "bindings.h"
 #include "dds.h"
 #include "frame.h"
 #include "log.h"
@@ -93,6 +94,11 @@ namespace nier {
     std::atomic<uint32_t>                         g_ringFrame;
     std::mutex                                    g_dynamicLock;
     std::unordered_map<const void*, DynamicVersion> g_dynamicLatest;
+    // The last contents of each whole write up to 64 KB (constant buffers), g_dynamicLock: one the game writes once
+    // and draws with for many frames is put in the ring again when its version is older than the ring keeps
+    constexpr uint32_t                            ShadowMax = 65536u;
+    std::unordered_map<const void*, std::vector<uint8_t>> g_shadow;
+    std::atomic<uint64_t>                         g_dynRewritten;
     std::atomic<uint64_t>                         g_dynWrites, g_dynBytes, g_dynOverflow, g_dynEarly, g_dynTicks;
     std::atomic<uint64_t>                         g_dynFrames, g_dynPeak;
 
@@ -738,6 +744,7 @@ namespace nier {
     release(KindBuffer, impl);
     std::lock_guard lock(g_dynamicLock);
     g_dynamicLatest.erase(impl);
+    g_shadow.erase(impl);
   }
 
 
@@ -754,13 +761,14 @@ namespace nier {
   }
 
 
-  void dx12DynamicWrite(const void* key, const void* data, uint32_t size) {
+  void dx12DynamicWrite(const void* key, const void* data, uint32_t size, uint32_t elementAlign) {
     ByteRange all = { 0u, size };
-    dx12DynamicWriteRanges(key, static_cast<const uint8_t*>(data), size, &all, 1u);
+    dx12DynamicWriteRanges(key, static_cast<const uint8_t*>(data), size, &all, 1u, elementAlign);
   }
 
 
-  void dx12DynamicWriteRanges(const void* key, const uint8_t* data, uint32_t size, const ByteRange* ranges, size_t count) {
+  void dx12DynamicWriteRanges(const void* key, const uint8_t* data, uint32_t size, const ByteRange* ranges, size_t count,
+      uint32_t elementAlign) {
     if (!key || !data || !size || g_broken)
       return;
 
@@ -772,7 +780,8 @@ namespace nier {
 
     LARGE_INTEGER t0, t1;
     ::QueryPerformanceCounter(&t0);
-    uint64_t aligned = (uint64_t(size) + 255u) & ~uint64_t(255u);
+    // room for moving the start up to a whole element
+    uint64_t aligned = ((uint64_t(size) + 255u) & ~uint64_t(255u)) + (elementAlign > 1u ? elementAlign : 0u);
     uint64_t offset = g_ringHead.fetch_add(aligned, std::memory_order_relaxed);
 
     if (offset + aligned > RingSegment) {
@@ -783,6 +792,9 @@ namespace nier {
     uint32_t frame = g_ringFrame.load(std::memory_order_relaxed);
     uint64_t at = uint64_t(frame % RingFrames) * RingSegment + offset;
     uint64_t copied = 0;
+
+    if (elementAlign > 1u)
+      at = (at + elementAlign - 1u) / elementAlign * elementAlign;
 
     for (size_t i = 0; i < count; i++) {
       if (ranges[i].offset >= size)
@@ -795,6 +807,9 @@ namespace nier {
     {
       std::lock_guard lock(g_dynamicLock);
       g_dynamicLatest[key] = { at, size, frame };
+
+      if (count == 1u && ranges[0].offset == 0u && ranges[0].size >= size && size <= ShadowMax)
+        g_shadow[key].assign(data, data + size);
     }
 
     ::QueryPerformanceCounter(&t1);
@@ -820,6 +835,92 @@ namespace nier {
     g_ringHead.store(0, std::memory_order_relaxed);
     g_ringFrame.store(next, std::memory_order_relaxed);
     g_dynFrames.fetch_add(1, std::memory_order_relaxed);
+  }
+
+
+  ID3D12Device* dx12Device() {
+    return g_broken || !g_ringReady.load(std::memory_order_acquire) ? nullptr : g_device.Get();
+  }
+
+
+  DxFind dx12FindCopy(BindKind kind, const void* key, DxCopy& out) {
+    out = DxCopy();
+
+    switch (kind) {
+      case BindKind::Texture:
+      case BindKind::StaticBuffer:
+      case BindKind::ImmutableCB: {
+        std::lock_guard lock(g_lock);
+        auto& mirrors = g_mirrors[kind == BindKind::Texture ? KindTexture : KindBuffer];
+        auto it = mirrors.find(key);
+
+        if (it == mirrors.end() || !it->second.resource)
+          return DxFind::NoCopy;
+
+        out.resource = it->second.resource;
+        break;
+      }
+
+      case BindKind::DynamicCB:
+      case BindKind::DynamicBuffer:
+      case BindKind::Structured: {
+        if (!g_ringReady.load(std::memory_order_acquire))
+          return DxFind::NoCopy;
+
+        auto fresh = [&] {
+          auto it = g_dynamicLatest.find(key);
+
+          if (it == g_dynamicLatest.end() || g_ringFrame.load(std::memory_order_relaxed) - it->second.frame >= RingFrames)
+            return false;
+
+          out.resource = g_ring;
+          out.offset = it->second.offset;
+          out.size = it->second.size;
+          return true;
+        };
+        std::vector<uint8_t> again;
+        {
+          std::lock_guard lock(g_dynamicLock);
+
+          if (fresh())
+            return DxFind::Ok;
+
+          if (!g_dynamicLatest.count(key))
+            return DxFind::NoCopy;
+
+          auto s = g_shadow.find(key);
+
+          if (s == g_shadow.end())
+            return DxFind::Stale;
+
+          again = s->second;
+        }
+
+        dx12DynamicWrite(key, again.data(), uint32_t(again.size()));
+        g_dynRewritten.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard lock(g_dynamicLock);
+        return fresh() ? DxFind::Ok : DxFind::Stale;
+      }
+
+      case BindKind::GpuResource:
+      case BindKind::EmptyTexture: {
+        std::lock_guard lock(g_gpuLock);
+        auto it = g_gpu.find(key);
+
+        if (it == g_gpu.end() || !it->second.resource)
+          return DxFind::NoCopy;
+
+        out.resource = it->second.resource;
+        break;
+      }
+
+      default:
+        return DxFind::NoCopy;
+    }
+
+    auto rd = out.resource->GetDesc();
+    out.size = rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? rd.Width : 0;
+    return DxFind::Ok;
   }
 
 
@@ -916,7 +1017,7 @@ namespace nier {
 
     uint64_t writes = g_dynWrites.exchange(0), bytes = g_dynBytes.exchange(0), frames = g_dynFrames.exchange(0);
     uint64_t overflow = g_dynOverflow.exchange(0), early = g_dynEarly.exchange(0), ticks = g_dynTicks.exchange(0);
-    uint64_t peak = g_dynPeak.exchange(0);
+    uint64_t peak = g_dynPeak.exchange(0), rewritten = g_dynRewritten.exchange(0);
 
     if (writes || overflow || early) {
       LARGE_INTEGER freq;
@@ -927,10 +1028,11 @@ namespace nier {
         keys = g_dynamicLatest.size();
       }
       log("%3us dx12 dynamic ring: %llu writes, %.1f MB (%.2f MB / frame, peak frame %.2f MB of %llu), copy time %.2f ms, "
-        "%zu buffers, overflow %llu, before ring %llu", seconds, static_cast<unsigned long long>(writes),
+        "%zu buffers, overflow %llu, before ring %llu, old constant buffers written again %llu", seconds, static_cast<unsigned long long>(writes),
         double(bytes) / 1048576.0, frames ? double(bytes) / 1048576.0 / double(frames) : 0.0, double(peak) / 1048576.0,
         static_cast<unsigned long long>(RingSegment >> 20), double(ticks) * 1000.0 / double(freq.QuadPart), keys,
-        static_cast<unsigned long long>(overflow), static_cast<unsigned long long>(early));
+        static_cast<unsigned long long>(overflow), static_cast<unsigned long long>(early),
+        static_cast<unsigned long long>(rewritten));
     }
 
     uint64_t psoOk = g_psoOk.exchange(0), psoFailed = g_psoFailed.exchange(0);

@@ -10,6 +10,7 @@
 #include "../src/dxbc.h"
 #include "../src/writewatch.h"
 #include "../src/frame.h"
+#include "../src/srvdesc.h"
 
 #include <dxgi1_4.h>
 
@@ -67,6 +68,49 @@ int main() {
   assert(made.size() == info.dataOffset + payload(info) && made[148 + 11] == 11 && made[148 + 12] == 100);
   assert(makeDds(DXGI_FORMAT_R8G8B8A8_UNORM, 3, 2, image.data(), 8).empty());    // pitch shorter than a row
   assert(makeDds(DXGI_FORMAT_R10G10B10A2_UNORM, 3, 2, image.data(), 16).empty()); // size unknown here
+
+  // srvDescFor: D3D11 views onto our copies
+  {
+    D3D12_SHADER_RESOURCE_VIEW_DESC d;
+    const char* why = "";
+    D3D11_BUFFER_DESC noBuffer = { };
+
+    // a cube view of a 6-slice texture copied with mip 0 only: all mips -> 1 mip
+    D3D12_RESOURCE_DESC cube = { D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 64, 64, 6, 1, DXGI_FORMAT_BC1_UNORM, { 1, 0 } };
+    D3D11_SHADER_RESOURCE_VIEW_DESC cv = { };
+    cv.Format = DXGI_FORMAT_BC1_UNORM;
+    cv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+    cv.TextureCube.MipLevels = UINT(-1);
+    assert(srvDescFor(cv, cube, noBuffer, 0, 0, d, why) == SrvFit::Ok && d.TextureCube.MipLevels == 1);
+    cube.DepthOrArraySize = 1;                      // not 6 faces
+    assert(srvDescFor(cv, cube, noBuffer, 0, 0, d, why) == SrvFit::Bad);
+
+    // an sRGB view of a typed UNORM copy is viewed in the copy's format
+    D3D12_RESOURCE_DESC typedCopy = { D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 4, 4, 1, 3, DXGI_FORMAT_R8G8B8A8_UNORM, { 1, 0 } };
+    D3D11_SHADER_RESOURCE_VIEW_DESC sv = { };
+    sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sv.Texture2D.MostDetailedMip = 1;
+    sv.Texture2D.MipLevels = 5;
+    assert(srvDescFor(sv, typedCopy, noBuffer, 0, 0, d, why) == SrvFit::Format && d.Format == DXGI_FORMAT_R8G8B8A8_UNORM);
+    assert(d.Texture2D.MostDetailedMip == 1 && d.Texture2D.MipLevels == 2);   // mips 1..2 of the copy's 3
+
+    // a structured buffer (stride 48) in the ring: the start must be a whole element
+    D3D12_RESOURCE_DESC ring = { D3D12_RESOURCE_DIMENSION_BUFFER, 0, 1u << 20, 1, 1, 1, DXGI_FORMAT_UNKNOWN, { 1, 0 } };
+    ring.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    D3D11_BUFFER_DESC sb = { 4800, D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE,
+      D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 48 };
+    D3D11_SHADER_RESOURCE_VIEW_DESC bv = { };
+    bv.Format = DXGI_FORMAT_UNKNOWN;
+    bv.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+    bv.Buffer.FirstElement = 2;
+    bv.Buffer.NumElements = 98;
+    assert(srvDescFor(bv, ring, sb, 256, 4800, d, why) == SrvFit::Unaligned);
+    assert(srvDescFor(bv, ring, sb, 480, 4800, d, why) == SrvFit::Ok && d.Buffer.FirstElement == 12
+        && d.Buffer.StructureByteStride == 48 && d.Format == DXGI_FORMAT_UNKNOWN);
+    bv.Buffer.NumElements = 99;                     // one element past the 4800 bytes
+    assert(srvDescFor(bv, ring, sb, 480, 4800, d, why) == SrvFit::Bad);
+  }
 
   // DXBC: one SHEX chunk with token vs_5_0 (type 1, version 5.0)
   std::vector<uint8_t> bc(64, 0);

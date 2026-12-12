@@ -1,0 +1,356 @@
+#include "tables.h"
+
+#include <windows.h>
+#include <d3d11.h>
+#include <d3d12.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <cfloat>
+#include <cstdio>
+#include <cstring>
+#include <unordered_map>
+
+#include "bindings.h"
+#include "dx12.h"
+#include "log.h"
+#include "srvdesc.h"
+
+using Microsoft::WRL::ComPtr;
+
+namespace nier {
+
+  namespace {
+
+    constexpr UINT TableCbv = 14u, TableSrv = 32u, TableUav = 8u, TableSamplers = 16u;
+    constexpr UINT ResourceDescriptors = 1000000u;   // one census frame of tables (~5300 x 54 worst seen); D3D12 tier 2 max
+    constexpr UINT SamplerDescriptors = 2048u;       // the D3D12 limit of a shader-visible sampler heap
+
+    enum Result : uint32_t { ROk, REmpty, RUnregistered, RNoCopy, RStale, RUnaligned, RBadView, RFormat, RHeapFull,
+                             ResultCount };
+    const char* const ResultName[ResultCount] = { "ok", "empty", "not registered", "no DX12 copy", "stale ring version",
+      "ring offset not a whole element", "view does not fit the copy", "format differs (copy's format used)", "heap full" };
+
+    enum Slot : uint32_t { SlotCbv, SlotSrv, SlotSampler, SlotCount };
+    const char* const SlotName[SlotCount] = { "CBV", "SRV", "sampler" };
+
+    // Render thread, with the bindings lock held (census only): no lock of its own
+    ComPtr<ID3D12DescriptorHeap>       g_heap, g_samplerHeap;
+    UINT                               g_inc = 0, g_samplerInc = 0, g_used = 0, g_samplerTables = 0;
+    bool                               g_failed = false;
+    std::unordered_map<uint64_t, UINT> g_tables;          // content -> first descriptor (this census)
+    std::unordered_map<uint64_t, UINT> g_samplerTableOf;  // sampler descs -> table (this census)
+    uint64_t                           g_results[SlotCount][ResultCount];
+    uint64_t                           g_draws, g_built, g_reused, g_samplerBuilt;
+    char                               g_firstBad[160];   // the first view that did not fit, for the log
+    char                               g_firstFormat[160]; // the first view whose format the copy cannot take
+
+    uint64_t hashBytes(const void* data, size_t size, uint64_t h = 0xCBF29CE484222325ull) {
+      auto b = static_cast<const uint8_t*>(data);
+
+      for (size_t i = 0; i < size; i++)
+        h = (h ^ b[i]) * 0x100000001B3ull;
+
+      return h;
+    }
+
+    bool init() {
+      if (g_heap)
+        return true;
+
+      auto device = g_failed ? nullptr : dx12Device();
+
+      if (!device)
+        return false;
+
+      D3D12_DESCRIPTOR_HEAP_DESC hd = { D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, ResourceDescriptors,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+      D3D12_DESCRIPTOR_HEAP_DESC sd = { D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SamplerDescriptors,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+
+      if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_heap)))
+       || FAILED(device->CreateDescriptorHeap(&sd, IID_PPV_ARGS(&g_samplerHeap)))) {
+        log("dx12 tables: descriptor heaps FAILED, tables disabled");
+        g_heap.Reset();
+        g_failed = true;
+        return false;
+      }
+
+      g_inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+      g_samplerInc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+      log("dx12 tables: heaps of %u resource and %u sampler descriptors", ResourceDescriptors, SamplerDescriptors);
+      return true;
+    }
+
+    D3D12_CPU_DESCRIPTOR_HANDLE at(ID3D12DescriptorHeap* heap, UINT inc, UINT index) {
+      D3D12_CPU_DESCRIPTOR_HANDLE h = heap->GetCPUDescriptorHandleForHeapStart();
+      h.ptr += SIZE_T(index) * inc;
+      return h;
+    }
+
+    // A bound object and what was found for it: looked up before the table is hashed, since a ring copy's place
+    // changes with every write while the object stays the same
+    struct Found {
+      Result r = REmpty;
+      DxCopy copy;
+    };
+
+    void lookup(const void* obj, Found& f) {
+      f = Found();
+
+      if (!obj)
+        return;
+
+      const void* key = nullptr;
+      BindKind kind;
+
+      if (!bindFind(obj, key, kind)) {
+        f.r = RUnregistered;
+        return;
+      }
+
+      switch (dx12FindCopy(kind, key, f.copy)) {
+        case DxFind::Ok:    f.r = ROk; break;
+        case DxFind::Stale: f.r = RStale; break;
+        default:            f.r = RNoCopy; break;
+      }
+    }
+
+    Result writeCbv(ID3D12Device* device, const Found& f, D3D12_CPU_DESCRIPTOR_HANDLE dst) {
+      Result r = f.r == ROk && !f.copy.size ? RBadView : f.r;   // a texture where a constant buffer belongs
+
+      if (r != ROk) {
+        device->CreateConstantBufferView(nullptr, dst);
+        return r;
+      }
+
+      D3D12_CONSTANT_BUFFER_VIEW_DESC d = { };
+      d.BufferLocation = f.copy.resource->GetGPUVirtualAddress() + f.copy.offset;
+      // copies are 256-byte aligned in size (mirrors) or in the ring, so rounding up stays inside them
+      d.SizeInBytes = UINT(std::min<uint64_t>((f.copy.size + 255u) & ~uint64_t(255u), 65536u));
+      device->CreateConstantBufferView(&d, dst);
+      return ROk;
+    }
+
+    void nullSrv(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE dst) {
+      D3D12_SHADER_RESOURCE_VIEW_DESC d = { };
+      d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+      d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+      d.Texture2D.MipLevels = 1;
+      device->CreateShaderResourceView(nullptr, &d, dst);
+    }
+
+    void note(char (&line)[160], const D3D11_SHADER_RESOURCE_VIEW_DESC& vd, const D3D12_RESOURCE_DESC& rd, const char* why) {
+      if (!line[0])
+        snprintf(line, sizeof(line), "%s: view dim %u format %u, copy dim %u format %u %llux%u x%u mips %u",
+          why, uint32_t(vd.ViewDimension), uint32_t(vd.Format), uint32_t(rd.Dimension), uint32_t(rd.Format),
+          static_cast<unsigned long long>(rd.Width), rd.Height, rd.DepthOrArraySize, rd.MipLevels);
+    }
+
+    Result writeSrv(ID3D12Device* device, const void* obj, const Found& f, D3D12_CPU_DESCRIPTOR_HANDLE dst) {
+      if (f.r != ROk) {
+        nullSrv(device, dst);
+        return f.r;
+      }
+
+      auto view = static_cast<ID3D11ShaderResourceView*>(const_cast<void*>(obj));
+      D3D11_SHADER_RESOURCE_VIEW_DESC vd;
+      view->GetDesc(&vd);
+      D3D12_RESOURCE_DESC rd = f.copy.resource->GetDesc();
+      D3D11_BUFFER_DESC bd = { };
+
+      if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        ComPtr<ID3D11Resource> res;
+        ComPtr<ID3D11Buffer> buffer;
+        view->GetResource(&res);
+
+        if (res && SUCCEEDED(res.As(&buffer)))
+          buffer->GetDesc(&bd);
+      }
+
+      D3D12_SHADER_RESOURCE_VIEW_DESC d;
+      const char* why = "";
+
+      switch (srvDescFor(vd, rd, bd, f.copy.offset, f.copy.size, d, why)) {
+        case SrvFit::Ok:
+          device->CreateShaderResourceView(f.copy.resource.Get(), &d, dst);
+          return ROk;
+        case SrvFit::Format:
+          note(g_firstFormat, vd, rd, "format");
+          device->CreateShaderResourceView(f.copy.resource.Get(), &d, dst);
+          return RFormat;
+        case SrvFit::Unaligned:
+          nullSrv(device, dst);
+          return RUnaligned;
+        default:
+          note(g_firstBad, vd, rd, why);
+          nullSrv(device, dst);
+          return RBadView;
+      }
+    }
+
+    // D3D11 and D3D12 sampler descs hold the same fields with the same enum values
+    D3D12_SAMPLER_DESC samplerOf(const void* obj) {
+      D3D12_SAMPLER_DESC d = { };
+      d.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+      d.AddressU = d.AddressV = d.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+      d.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+      d.MaxLOD = FLT_MAX;
+
+      if (obj) {
+        D3D11_SAMPLER_DESC s;
+        static_cast<ID3D11SamplerState*>(const_cast<void*>(obj))->GetDesc(&s);
+        d.Filter = D3D12_FILTER(s.Filter);
+        d.AddressU = D3D12_TEXTURE_ADDRESS_MODE(s.AddressU);
+        d.AddressV = D3D12_TEXTURE_ADDRESS_MODE(s.AddressV);
+        d.AddressW = D3D12_TEXTURE_ADDRESS_MODE(s.AddressW);
+        d.MipLODBias = s.MipLODBias;
+        d.MaxAnisotropy = s.MaxAnisotropy;
+        d.ComparisonFunc = D3D12_COMPARISON_FUNC(s.ComparisonFunc);
+        std::memcpy(d.BorderColor, s.BorderColor, sizeof(d.BorderColor));
+        d.MinLOD = s.MinLOD;
+        d.MaxLOD = s.MaxLOD;
+      }
+
+      return d;
+    }
+
+    void samplerTable(ID3D12Device* device, const StageBindings& b) {
+      D3D12_SAMPLER_DESC descs[TableSamplers];
+
+      for (UINT i = 0; i < TableSamplers; i++)
+        descs[i] = samplerOf(b.sampler[i]);
+
+      uint64_t h = hashBytes(descs, sizeof(descs));
+
+      if (g_samplerTableOf.count(h))
+        return;
+
+      if ((g_samplerTables + 1u) * TableSamplers > SamplerDescriptors) {
+        for (UINT i = 0; i < TableSamplers; i++)
+          g_results[SlotSampler][b.sampler[i] ? RHeapFull : REmpty]++;
+
+        return;
+      }
+
+      UINT table = g_samplerTables++;
+      g_samplerTableOf.emplace(h, table);
+      g_samplerBuilt++;
+
+      for (UINT i = 0; i < TableSamplers; i++) {
+        device->CreateSampler(&descs[i], at(g_samplerHeap.Get(), g_samplerInc, table * TableSamplers + i));
+        g_results[SlotSampler][b.sampler[i] ? ROk : REmpty]++;
+      }
+    }
+
+  }
+
+
+  void tablesBegin() {
+    g_tables.clear();
+    g_used = 0;
+    g_draws = g_built = g_reused = g_samplerBuilt = 0;
+    std::memset(g_results, 0, sizeof(g_results));
+    g_firstBad[0] = g_firstFormat[0] = 0;
+    // shortcut: sampler tables are rebuilt every census (unique sets keep growing past the 128 tables a 2048 heap
+    // holds); the draw path needs a per-frame part of the heap behind the frame fences
+    g_samplerTableOf.clear();
+    g_samplerTables = 0;
+  }
+
+
+  void tablesDraw(uint32_t stage, const StageBindings& b) {
+    if (!init())
+      return;
+
+    auto device = dx12Device();
+
+    if (stage == 0u)
+      g_draws++;
+
+    samplerTable(device, b);
+
+    // Identical tables are built once: same objects and, for ring copies, the same version (the game rewrites a
+    // constant buffer between draws, each write lands somewhere else in the ring)
+    Found cbs[TableCbv], srvs[TableSrv];
+    uint64_t h = stage + 1u;
+
+    for (UINT i = 0; i < TableCbv; i++) {
+      lookup(b.cb[i], cbs[i]);
+      h = hashBytes(&b.cb[i], sizeof(b.cb[i]), hashBytes(&cbs[i].copy.offset, sizeof(uint64_t), h ^ cbs[i].r));
+    }
+
+    for (UINT i = 0; i < TableSrv; i++) {
+      lookup(b.srv[i], srvs[i]);
+      h = hashBytes(&b.srv[i], sizeof(b.srv[i]), hashBytes(&srvs[i].copy.offset, sizeof(uint64_t), h ^ srvs[i].r));
+    }
+
+    if (g_tables.count(h)) {
+      g_reused++;
+      return;
+    }
+
+    UINT size = TableCbv + TableSrv + (stage == 1u ? TableUav : 0u);
+
+    if (g_used + size > ResourceDescriptors) {
+      for (auto cb : b.cb)
+        g_results[SlotCbv][cb ? RHeapFull : REmpty]++;
+
+      for (auto srv : b.srv)
+        g_results[SlotSrv][srv ? RHeapFull : REmpty]++;
+
+      return;
+    }
+
+    UINT first = g_used;
+    g_used += size;
+    g_tables.emplace(h, first);
+    g_built++;
+
+    for (UINT i = 0; i < TableCbv; i++)
+      g_results[SlotCbv][writeCbv(device, cbs[i], at(g_heap.Get(), g_inc, first + i))]++;
+
+    for (UINT i = 0; i < TableSrv; i++)
+      g_results[SlotSrv][writeSrv(device, b.srv[i], srvs[i], at(g_heap.Get(), g_inc, first + TableCbv + i))]++;
+
+    // The Hw state cache keeps no pixel shader UAVs (none seen bound): null ones keep the table valid
+    for (UINT i = 0; i < (stage == 1u ? TableUav : 0u); i++) {
+      D3D12_UNORDERED_ACCESS_VIEW_DESC u = { };
+      u.Format = DXGI_FORMAT_R32_UINT;
+      u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+      device->CreateUnorderedAccessView(nullptr, nullptr, &u, at(g_heap.Get(), g_inc, first + TableCbv + TableSrv + i));
+    }
+  }
+
+
+  void tablesReport(std::vector<std::string>& lines) {
+    if (!g_heap || !g_draws)
+      return;
+
+    char buf[700];
+    snprintf(buf, sizeof(buf), "  tables: %llu draws -> %llu VS / PS tables built, %llu reused, %u of %u descriptors; "
+      "%u sampler tables (%llu new)", static_cast<unsigned long long>(g_draws), static_cast<unsigned long long>(g_built),
+      static_cast<unsigned long long>(g_reused), g_used, ResourceDescriptors, g_samplerTables,
+      static_cast<unsigned long long>(g_samplerBuilt));
+    lines.push_back(buf);
+
+    for (uint32_t s = 0; s < SlotCount; s++) {
+      int n = snprintf(buf, sizeof(buf), "    %-7s slots |", SlotName[s]);
+
+      for (uint32_t r = 0; r < ResultCount; r++) {
+        if (g_results[s][r] && n < int(sizeof(buf)))
+          n += snprintf(buf + n, sizeof(buf) - n, " %s %llu,", ResultName[r], static_cast<unsigned long long>(g_results[s][r]));
+      }
+
+      lines.push_back(buf);
+    }
+
+    if (g_firstBad[0])
+      lines.push_back(std::string("    first view that did not fit: ") + g_firstBad);
+
+    if (g_firstFormat[0])
+      lines.push_back(std::string("    first view in another format: ") + g_firstFormat);
+  }
+
+}

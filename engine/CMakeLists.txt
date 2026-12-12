@@ -25,6 +25,7 @@ add_library(dinput8 SHARED
   src/bindings.cpp
   src/dx12.cpp
   src/frame.cpp
+  src/tables.cpp
   src/dinput8.def
 )
 

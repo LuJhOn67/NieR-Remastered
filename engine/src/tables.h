@@ -1,0 +1,25 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace nier {
+
+  // Stage 3, descriptor tables: one draw's bindings of one shader stage (0 = VS, 1 = PS) from the Hw state cache
+  struct StageBindings {
+    const void* cb[14] = { };        // ID3D11Buffer*
+    const void* srv[32] = { };       // ID3D11ShaderResourceView*
+    const void* sampler[16] = { };   // ID3D11SamplerState*
+  };
+
+  // Census frame only (render thread, bindings lock held): every draw's VS / PS bindings become DX12 descriptor
+  // tables laid out like the root signature (14 CBV + 32 SRV [+ 8 UAV for PS], 16 samplers) in shader-visible heaps.
+  // Identical tables are built once. Each slot is counted by what it found, so the report says how far a real draw
+  // would get. shortcut: built on the census frame only and not bound to a command list yet; the draw path
+  // (stage 3 step 5) builds them every frame and sets them per draw.
+  void tablesBegin();
+  void tablesDraw(uint32_t stage, const StageBindings& b);
+  void tablesReport(std::vector<std::string>& lines);
+
+}

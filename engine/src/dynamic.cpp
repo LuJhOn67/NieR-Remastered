@@ -8,12 +8,16 @@
 #include <unordered_map>
 #include <vector>
 
+#include <wrl/client.h>
+
 #include "bindings.h"
 #include "dds.h"
 #include "dx12.h"
 #include "log.h"
 #include "watch.h"
 #include "writewatch.h"
+
+using Microsoft::WRL::ComPtr;
 
 namespace nier {
 
@@ -484,6 +488,22 @@ namespace nier {
       return ok;
     }
 
+    // The stride of the structured buffer behind an SRV (its ring version must start at a whole element)
+    uint32_t structuredStride(ID3D11ShaderResourceView* view) {
+      if (!view)
+        return 0;
+
+      ComPtr<ID3D11Resource> res;
+      ComPtr<ID3D11Buffer> buffer;
+      view->GetResource(&res);
+      D3D11_BUFFER_DESC bd = { };
+
+      if (res && SUCCEEDED(res.As(&buffer)))
+        buffer->GetDesc(&bd);
+
+      return (bd.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) ? bd.StructureByteStride : 0u;
+    }
+
     int __fastcall structuredHook(void* ctx, uint64_t stage, uint64_t slot, uint64_t ring) {
       // Read before the original: it clears the ready flag when it uploads
       if (ring) {
@@ -497,7 +517,8 @@ namespace nier {
 
             if (data && size) {
               noteFrame();
-              dx12DynamicWrite(reinterpret_cast<const void*>(impl), reinterpret_cast<const void*>(data), size);
+              dx12DynamicWrite(reinterpret_cast<const void*>(impl), reinterpret_cast<const void*>(data), size,
+                structuredStride(field<ID3D11ShaderResourceView*>(impl, 8)));
               bindRegister(field<void*>(impl, 8), reinterpret_cast<const void*>(impl), BindKind::Structured);
               g_structUploads.fetch_add(1, std::memory_order_relaxed);
               g_structBytes.fetch_add(size, std::memory_order_relaxed);

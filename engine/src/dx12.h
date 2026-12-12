@@ -4,9 +4,14 @@
 #include <memory>
 #include <vector>
 
+#include <d3d12.h>
+#include <wrl/client.h>
+
 #include "fixedstate.h"
 
 namespace nier {
+
+  enum class BindKind : uint8_t;
 
   // Stage 2: our own DX12 device next to the game's renderer. Every texture the game creates from a DDS is copied
   // into a DX12 texture on a worker thread (the game keeps drawing with its own D3D11 / DXVK path for now), so the
@@ -44,12 +49,15 @@ namespace nier {
   // Data the game rewrites every frame (constant buffer updates, structured buffer uploads): each write is copied
   // into the current frame's segment of one persistently mapped upload buffer (3 frames, 256-byte aligned like a
   // CBV) and the latest version per key (the game's buffer impl) is remembered for the draw path (stage 3).
-  void dx12DynamicWrite(const void* key, const void* data, uint32_t size);
+  // elementAlign: the version's place in the ring is a multiple of it (structured buffers: their stride, so an SRV
+  // can start at a whole element); constant buffers keep the 256-byte CBV alignment
+  void dx12DynamicWrite(const void* key, const void* data, uint32_t size, uint32_t elementAlign = 0);
 
   // The same for a dynamic vertex / index buffer of which the game rewrote only some byte ranges: the version keeps
   // the whole buffer size in the ring (draw offsets stay valid) but only the ranges are copied
   struct ByteRange { uint32_t offset, size; };
-  void dx12DynamicWriteRanges(const void* key, const uint8_t* image, uint32_t size, const ByteRange* ranges, size_t count);
+  void dx12DynamicWriteRanges(const void* key, const uint8_t* image, uint32_t size, const ByteRange* ranges, size_t count,
+    uint32_t elementAlign = 0);
 
   // Called on the first write of a new frame (Device vf3 count changed): the next segment of the ring starts
   void dx12FrameEnd();
@@ -58,6 +66,18 @@ namespace nier {
   // DX12 side from the D3D11 resource's own desc (same format, size, mips, samples, bind flags) the first time a
   // draw needs one. Contents come from DX12 rendering in stage 3. Returns false if it could not be made.
   bool dx12EnsureGpuResource(void* d3d11Resource);
+
+  // Stage 3 descriptor tables: the DX12 copy behind a binding registered as (kind, key) in bindings.h. Ring copies
+  // (dynamic CB, structured) are the latest version; a constant buffer written more than FrameSlots frames ago (its
+  // ring segment holds newer data) is written to the ring again from the CPU copy kept of it; Stale = no such copy.
+  enum class DxFind : uint8_t { Ok, NoCopy, Stale };
+  struct DxCopy {
+    Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+    uint64_t                               offset = 0;   // in the resource (ring copies)
+    uint64_t                               size = 0;     // bytes from offset (buffers)
+  };
+  DxFind dx12FindCopy(BindKind kind, const void* key, DxCopy& out);
+  ID3D12Device* dx12Device();   // null until the worker made it, or after it failed
 
   void dx12Report(uint32_t seconds);
 
