@@ -127,6 +127,18 @@ int main() {
   assert(dxbcVersion(bc.data(), bc.size()) == 0);
   assert(dxbcVersion(bc.data(), 20) == 0);
 
+  // Ring versions keep the ring head 256-aligned (CBVs after a structured buffer) and leave room for the stride
+  for (uint32_t stride : { 0u, 1u, 16u, 32u, 48u, 64u, 256u, 260u }) {
+    for (uint32_t size : { 1u, 4u, 255u, 256u, 300u, 4800u }) {
+      uint64_t span = ringSpan(size, stride);
+      assert(span % 256u == 0u && span >= size);
+      for (uint64_t head = 0; head < 4096u; head += 256u) {                          // any 256-aligned start
+        uint64_t at = stride > 1u ? (head + stride - 1u) / stride * stride : head;
+        assert(at + size <= head + span);                                            // moved start still fits
+      }
+    }
+  }
+
   // Dynamic VB map: only written pages come back, adjacent ones merged, the last clipped to the buffer size
   const uint32_t vbSize = 3u * 4096u + 100u;       // 4 pages, the last one partly past the buffer
   auto mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, vbSize, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE));

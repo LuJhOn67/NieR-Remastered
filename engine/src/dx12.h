@@ -53,6 +53,13 @@ namespace nier {
   // can start at a whole element); constant buffers keep the 256-byte CBV alignment
   void dx12DynamicWrite(const void* key, const void* data, uint32_t size, uint32_t elementAlign = 0);
 
+  // Bytes a ring version takes: room to move its start up to a whole element, rounded to 256 so the ring head
+  // stays 256-aligned for the CBVs after it (a stride of 48 once moved it off 256 and D3D12 removed the device)
+  inline uint64_t ringSpan(uint32_t size, uint32_t elementAlign) {
+    uint64_t pad = elementAlign > 1u ? elementAlign - 1u : 0u;
+    return (uint64_t(size) + pad + 255u) & ~uint64_t(255u);
+  }
+
   // The same for a dynamic vertex / index buffer of which the game rewrote only some byte ranges: the version keeps
   // the whole buffer size in the ring (draw offsets stay valid) but only the ranges are copied
   struct ByteRange { uint32_t offset, size; };

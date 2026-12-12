@@ -780,8 +780,7 @@ namespace nier {
 
     LARGE_INTEGER t0, t1;
     ::QueryPerformanceCounter(&t0);
-    // room for moving the start up to a whole element
-    uint64_t aligned = ((uint64_t(size) + 255u) & ~uint64_t(255u)) + (elementAlign > 1u ? elementAlign : 0u);
+    uint64_t aligned = ringSpan(size, elementAlign);
     uint64_t offset = g_ringHead.fetch_add(aligned, std::memory_order_relaxed);
 
     if (offset + aligned > RingSegment) {
