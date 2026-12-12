@@ -96,10 +96,10 @@ It is a preview for developers and **does not change the picture yet**: the game
 
 **Progress**
 
-- 🟩🟩🟩🟩⬜⬜⬜⬜⬜⬜ **41%** overall
+- 🟩🟩🟩🟩⬜⬜⬜⬜⬜⬜ **42%** overall
 - 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100% stage 0, proxy DLL
 - 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100% stage 1, hooks
-- 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟨 98% stage 2, copy to DX12 (only menu textures left)
+- 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100% stage 2, copy to DX12
 - 🟩🟩🟩⬜⬜⬜⬜⬜⬜⬜ 30% stage 3, drawing on DX12
 - ⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 0% stage 4, ray tracing
 
@@ -107,7 +107,7 @@ It is a preview for developers and **does not change the picture yet**: the game
 |---|---|---|
 | 0 | Proxy DLL that finds the game's rendering classes | 100% |
 | 1 | Every call of the rendering layer hooked and counted, nothing changed | 100% |
-| 2 | Textures, vertex / index / constant buffers (including the ones rewritten every frame), the game's own shaders and per-frame data copied to DX12. Tested in game: every buffer a gameplay frame uses has its DX12 copy. Left: textures the game fills from the CPU in menus | 98% |
+| 2 | Textures, vertex / index / constant buffers (including the ones rewritten every frame), the game's own shaders and per-frame data copied to DX12. Tested in game, in gameplay, the title screen and the pause menu: every texture and buffer a frame uses has its DX12 copy, including the textures the game fills from the CPU (menus, movies) | 100% |
 | 3 | Drawing on DX12. Real pipeline states (blend, rasterizer, depth, render target formats) build from the original shaders (303 in a gameplay session, 0 failed), every draw's bindings are found on DX12, and our own graphics queue runs one command list per frame with fences. Next: descriptor tables, per-draw translation, the first pass, comparison with the game's image | 30% |
 | 4 | Ray tracing, PBR, new HLSL Shader Model 6 shaders | 0% |
 
@@ -215,10 +215,10 @@ To try it, build it (see below) and copy `engine\build\dinput8.dll` next to `Nie
 
 **التقدم**
 
-- 🟩🟩🟩🟩⬜⬜⬜⬜⬜⬜ **41%** المشروع كله
+- 🟩🟩🟩🟩⬜⬜⬜⬜⬜⬜ **42%** المشروع كله
 - 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100% المرحلة 0، الملف الوسيط
 - 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100% المرحلة 1، المراقبة
-- 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟨 98% المرحلة 2، النسخ إلى DX12 (بقيت خامات القوائم فقط)
+- 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100% المرحلة 2، النسخ إلى DX12
 - 🟩🟩🟩⬜⬜⬜⬜⬜⬜⬜ 30% المرحلة 3، الرسم بـ DX12
 - ⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 0% المرحلة 4، تتبّع الأشعة
 
@@ -226,7 +226,7 @@ To try it, build it (see below) and copy `engine\build\dinput8.dll` next to `Nie
 |---|---|---|
 | 0 | ملف DLL وسيط يعثر على فئات الرسم في اللعبة | 100% |
 | 1 | مراقبة كل استدعاءات طبقة الرسم وعدّها، دون أي تغيير | 100% |
-| 2 | نسخ الخامات والبفرات (ومنها التي تُعاد كتابتها كل إطار) وشيدرات اللعبة الأصلية والبيانات المتغيرة كل إطار إلى DX12. جُرّبت داخل اللعبة: لكل بفر يستخدمه إطار اللعب نسخة على DX12. وبقيت الخامات التي تملؤها اللعبة من المعالج في القوائم | 98% |
+| 2 | نسخ الخامات والبفرات (ومنها التي تُعاد كتابتها كل إطار) وشيدرات اللعبة الأصلية والبيانات المتغيرة كل إطار إلى DX12. جُرّبت داخل اللعبة، في اللعب وشاشة العنوان وقائمة الإيقاف: لكل خامة وبفر يستخدمه الإطار نسخة على DX12، ومنها الخامات التي تملؤها اللعبة من المعالج (القوائم والفيديو) | 100% |
 | 3 | الرسم بـ DX12: تُبنى حالات الرسم (Pipelines) بإعدادات اللعبة الحقيقية من شيدراتها الأصلية (303 في جلسة لعب، دون أي فشل)، وكل موارد الرسم موجودة على DX12، ويعمل طابور رسم خاص بقائمة أوامر لكل إطار مع أسوار التزامن (Fences). التالي: جداول الواصفات (Descriptors)، وترجمة كل أمر رسم، وأول مرحلة رسم، ومقارنتها بصورة اللعبة | 30% |
 | 4 | تتبّع الأشعة، والإضاءة الواقعية (PBR)، وشيدرات HLSL جديدة | 0% |
 
