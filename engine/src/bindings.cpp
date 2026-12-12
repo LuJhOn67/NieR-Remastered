@@ -165,12 +165,16 @@ namespace nier {
       g_census.samples.push_back(line);
     }
 
-    void sampleTexture(Category cat, const D3D11_TEXTURE2D_DESC& td) {
+    void sampleTexture(Category cat, const D3D11_TEXTURE2D_DESC& td, D3D11_RESOURCE_DIMENSION dim) {
       if (g_census.samples.size() >= SampleLines)
         return;
 
       char line[200];
-      snprintf(line, sizeof(line), "    copied empty %s: texture %ux%u, format %u, mips %u, usage %u, bind %X, cpu %X, misc %X",
+
+      if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D)   // td is only filled for 2D textures
+        snprintf(line, sizeof(line), "    copied empty %s: texture of dimension %u (not 2D)", CategoryName[cat], uint32_t(dim));
+      else
+        snprintf(line, sizeof(line), "    copied empty %s: texture %ux%u, format %u, mips %u, usage %u, bind %X, cpu %X, misc %X",
         CategoryName[cat], td.Width, td.Height, uint32_t(td.Format), td.MipLevels, uint32_t(td.Usage), td.BindFlags,
         td.CPUAccessFlags, td.MiscFlags);
       g_census.samples.push_back(line);
@@ -241,7 +245,7 @@ namespace nier {
           g_census.made[cat]++;
 
           if (m == MissTexture)
-            sampleTexture(cat, td);
+            sampleTexture(cat, td, dim);
         } else if (m == MissBuffer && buffer) {
           m = MissGpuFailed;
           D3D11_BUFFER_DESC bd;
