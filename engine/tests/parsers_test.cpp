@@ -92,8 +92,14 @@ int main() {
     sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     sv.Texture2D.MostDetailedMip = 1;
     sv.Texture2D.MipLevels = 5;
-    assert(srvDescFor(sv, typedCopy, noBuffer, 0, 0, d, why) == SrvFit::Format && d.Format == DXGI_FORMAT_R8G8B8A8_UNORM);
+    assert(srvDescFor(sv, typedCopy, noBuffer, 0, 0, d, why) == SrvFit::Srgb && d.Format == DXGI_FORMAT_R8G8B8A8_UNORM);
     assert(d.Texture2D.MostDetailedMip == 1 && d.Texture2D.MipLevels == 2);   // mips 1..2 of the copy's 3
+
+    // a BC7 view (the HD pack's) of the game's BC1 copy: another format, viewed as the copy's
+    D3D12_RESOURCE_DESC bc1Copy = { D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 4, 4, 1, 1, DXGI_FORMAT_BC1_UNORM_SRGB, { 1, 0 } };
+    sv.Format = DXGI_FORMAT_BC7_UNORM_SRGB;
+    sv.Texture2D.MostDetailedMip = 0;
+    assert(srvDescFor(sv, bc1Copy, noBuffer, 0, 0, d, why) == SrvFit::Format && d.Format == DXGI_FORMAT_BC1_UNORM_SRGB);
 
     // a structured buffer (stride 48) in the ring: the start must be a whole element
     D3D12_RESOURCE_DESC ring = { D3D12_RESOURCE_DIMENSION_BUFFER, 0, 1u << 20, 1, 1, 1, DXGI_FORMAT_UNKNOWN, { 1, 0 } };
@@ -133,8 +139,8 @@ int main() {
       uint64_t span = ringSpan(size, stride);
       assert(span % 256u == 0u && span >= size);
       for (uint64_t head = 0; head < 4096u; head += 256u) {                          // any 256-aligned start
-        uint64_t at = stride > 1u ? (head + stride - 1u) / stride * stride : head;
-        assert(at + size <= head + span);                                            // moved start still fits
+        uint64_t start = stride > 1u ? (head + stride - 1u) / stride * stride : head;
+        assert(start + size <= head + span);                                            // moved start still fits
       }
     }
   }

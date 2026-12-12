@@ -26,10 +26,11 @@ namespace nier {
     constexpr UINT ResourceDescriptors = 1000000u;   // one census frame of tables (~5300 x 54 worst seen); D3D12 tier 2 max
     constexpr UINT SamplerDescriptors = 2048u;       // the D3D12 limit of a shader-visible sampler heap
 
-    enum Result : uint32_t { ROk, REmpty, RUnregistered, RNoCopy, RStale, RUnaligned, RBadView, RFormat, RHeapFull,
-                             ResultCount };
+    enum Result : uint32_t { ROk, REmpty, RUnregistered, RNoCopy, RStale, RUnaligned, RBadView, RFormat, RSrgb,
+                             RHeapFull, ResultCount };
     const char* const ResultName[ResultCount] = { "ok", "empty", "not registered", "no DX12 copy", "stale ring version",
-      "ring offset not a whole element", "view does not fit the copy", "format differs (copy's format used)", "heap full" };
+      "ring offset not a whole element", "view does not fit the copy", "format differs (copy's format used)",
+      "only sRGB / linear differs (copy's used)", "heap full" };
 
     enum Slot : uint32_t { SlotCbv, SlotSrv, SlotSampler, SlotCount };
     const char* const SlotName[SlotCount] = { "CBV", "SRV", "sampler" };
@@ -180,6 +181,9 @@ namespace nier {
           note(g_firstFormat, vd, rd, "format");
           device->CreateShaderResourceView(f.copy.resource.Get(), &d, dst);
           return RFormat;
+        case SrvFit::Srgb:
+          device->CreateShaderResourceView(f.copy.resource.Get(), &d, dst);
+          return RSrgb;
         case SrvFit::Unaligned:
           nullSrv(device, dst);
           return RUnaligned;

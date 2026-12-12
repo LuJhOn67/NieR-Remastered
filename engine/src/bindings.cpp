@@ -476,8 +476,9 @@ namespace nier {
 
 
   void reportBindings(uint32_t seconds) {
-    // Ask for a census every 30 s; the lines of the last finished one go to the log
-    if (seconds % 30u == 0u)
+    // A census stalls the render thread for a frame: one at 30 s, then only when nier_engine\census exists (deleted here).
+    // It also makes the DX12 copies of new render targets, so after a new area ask twice: the second one is right
+    if (seconds == 30u || (!engineDir().empty() && ::DeleteFileW((engineDir() + L"census").c_str())))
       g_request = true;
 
     std::vector<std::string> lines;

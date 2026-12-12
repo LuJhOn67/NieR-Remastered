@@ -21,6 +21,7 @@
 #include "bindings.h"
 #include "dds.h"
 #include "frame.h"
+#include "srvdesc.h"
 #include "log.h"
 #include "watch.h"
 
@@ -85,6 +86,9 @@ namespace nier {
       uint64_t offset = 0;                    // in the ring buffer
       uint32_t size = 0;
       uint32_t frame = 0;
+      // The last whole write up to ShadowMax bytes (constant buffers): one the game writes once and draws with for
+      // many frames is put in the ring again when its version is older than the ring keeps
+      std::vector<uint8_t> shadow;
     };
 
     ComPtr<ID3D12Resource>                        g_ring;
@@ -93,11 +97,8 @@ namespace nier {
     std::atomic<uint64_t>                         g_ringHead;     // bytes used in the current segment
     std::atomic<uint32_t>                         g_ringFrame;
     std::mutex                                    g_dynamicLock;
-    std::unordered_map<const void*, DynamicVersion> g_dynamicLatest;
-    // The last contents of each whole write up to 64 KB (constant buffers), g_dynamicLock: one the game writes once
-    // and draws with for many frames is put in the ring again when its version is older than the ring keeps
+    std::unordered_map<const void*, DynamicVersion> g_dynamicLatest;   // g_dynamicLock
     constexpr uint32_t                            ShadowMax = 65536u;
-    std::unordered_map<const void*, std::vector<uint8_t>> g_shadow;
     std::atomic<uint64_t>                         g_dynRewritten;
     std::atomic<uint64_t>                         g_dynWrites, g_dynBytes, g_dynOverflow, g_dynEarly, g_dynTicks;
     std::atomic<uint64_t>                         g_dynFrames, g_dynPeak;
@@ -231,18 +232,6 @@ namespace nier {
 
     uint64_t liveBytes() {
       return g_count[KindTexture].bytes.load(std::memory_order_relaxed) + g_count[KindBuffer].bytes.load(std::memory_order_relaxed);
-    }
-
-    DXGI_FORMAT srgbOf(DXGI_FORMAT f) {
-      switch (f) {
-        case DXGI_FORMAT_BC1_UNORM:      return DXGI_FORMAT_BC1_UNORM_SRGB;
-        case DXGI_FORMAT_BC2_UNORM:      return DXGI_FORMAT_BC2_UNORM_SRGB;
-        case DXGI_FORMAT_BC3_UNORM:      return DXGI_FORMAT_BC3_UNORM_SRGB;
-        case DXGI_FORMAT_BC7_UNORM:      return DXGI_FORMAT_BC7_UNORM_SRGB;
-        case DXGI_FORMAT_B8G8R8A8_UNORM: return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
-        case DXGI_FORMAT_R8G8B8A8_UNORM: return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-        default:                         return f;
-      }
     }
 
     D3D12_RESOURCE_DESC bufferDesc(uint64_t bytes) {
@@ -744,7 +733,6 @@ namespace nier {
     release(KindBuffer, impl);
     std::lock_guard lock(g_dynamicLock);
     g_dynamicLatest.erase(impl);
-    g_shadow.erase(impl);
   }
 
 
@@ -805,10 +793,13 @@ namespace nier {
     }
     {
       std::lock_guard lock(g_dynamicLock);
-      g_dynamicLatest[key] = { at, size, frame };
+      auto& v = g_dynamicLatest[key];   // one lookup per write: this runs ~2,000 times a frame
+      v.offset = at;
+      v.size = size;
+      v.frame = frame;
 
       if (count == 1u && ranges[0].offset == 0u && ranges[0].size >= size && size <= ShadowMax)
-        g_shadow[key].assign(data, data + size);
+        v.shadow.assign(data, data + size);
     }
 
     ::QueryPerformanceCounter(&t1);
@@ -884,15 +875,15 @@ namespace nier {
           if (fresh())
             return DxFind::Ok;
 
-          if (!g_dynamicLatest.count(key))
+          auto it = g_dynamicLatest.find(key);
+
+          if (it == g_dynamicLatest.end())
             return DxFind::NoCopy;
 
-          auto s = g_shadow.find(key);
-
-          if (s == g_shadow.end())
+          if (it->second.shadow.empty())
             return DxFind::Stale;
 
-          again = s->second;
+          again = it->second.shadow;
         }
 
         dx12DynamicWrite(key, again.data(), uint32_t(again.size()));

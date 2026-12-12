@@ -11,10 +11,14 @@ namespace nier {
 
   static std::mutex g_lock;
   static FILE*      g_file = nullptr;
+  static std::wstring g_dir;
+
+  const std::wstring& engineDir() { return g_dir; }
 
   void logInit(const std::wstring& gameDir) {
     std::wstring dir = gameDir + L"nier_engine";
     ::CreateDirectoryW(dir.c_str(), nullptr);
+    g_dir = dir + L"\\";
 
     std::lock_guard lock(g_lock);
     // _wfsopen: other programs may read the log while the game runs (fopen_s opens files unshared)

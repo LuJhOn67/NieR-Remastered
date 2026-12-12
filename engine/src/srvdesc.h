@@ -26,7 +26,21 @@ namespace nier {
     }
   }
 
-  enum class SrvFit : uint8_t { Ok, Format, Unaligned, Bad };
+  inline DXGI_FORMAT srgbOf(DXGI_FORMAT f) {
+    switch (f) {
+      case DXGI_FORMAT_BC1_UNORM:      return DXGI_FORMAT_BC1_UNORM_SRGB;
+      case DXGI_FORMAT_BC2_UNORM:      return DXGI_FORMAT_BC2_UNORM_SRGB;
+      case DXGI_FORMAT_BC3_UNORM:      return DXGI_FORMAT_BC3_UNORM_SRGB;
+      case DXGI_FORMAT_BC7_UNORM:      return DXGI_FORMAT_BC7_UNORM_SRGB;
+      case DXGI_FORMAT_B8G8R8A8_UNORM: return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+      case DXGI_FORMAT_R8G8B8A8_UNORM: return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+      default:                         return f;
+    }
+  }
+
+  // Format: the copy has another format (e.g. a BC1 game texture the HD pack replaced with BC7). Srgb: the same
+  // format with only sRGB / linear differing, which a typeless copy would fix (counted to see if that is needed)
+  enum class SrvFit : uint8_t { Ok, Format, Srgb, Unaligned, Bad };
 
   // A D3D11 SRV desc -> the D3D12 SRV desc of our copy (rd). Buffers: bd = the D3D11 buffer's desc, offset / size =
   // where the copy's bytes are (ring versions sit at an offset). Mips and array slices are clamped to what the copy
@@ -83,7 +97,7 @@ namespace nier {
 
     if (vd.Format != rd.Format && !typelessFormat(rd.Format)) {
       d.Format = rd.Format;
-      fit = SrvFit::Format;
+      fit = srgbOf(vd.Format) == srgbOf(rd.Format) ? SrvFit::Srgb : SrvFit::Format;
     }
 
     UINT copyMips = std::max<UINT>(rd.MipLevels, 1u), copySlices = std::max<UINT>(rd.DepthOrArraySize, 1u);
