@@ -1,8 +1,10 @@
 #include "frame.h"
 
 #include <windows.h>
+#include <tlhelp32.h>
 
 #include <atomic>
+#include <cwchar>
 #include <mutex>
 #include <vector>
 
@@ -59,6 +61,92 @@ namespace nier {
       return g_event != nullptr;
     }
 
+    // Where a stuck thread is: suspend it, unwind up to 16 frames, resume, then name the modules (after the resume, so
+    // a lock the thread holds cannot block the naming). Diagnostics for freezes inside other DLLs (ReShade, NGX)
+    void logStack(DWORD threadId) {
+      HANDLE t = ::OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, threadId);
+
+      if (!t)
+        return;
+
+      DWORD64 pcs[16];
+      int n = 0;
+
+      if (::SuspendThread(t) != DWORD(-1)) {
+        CONTEXT c = { };
+        c.ContextFlags = CONTEXT_FULL;
+
+        if (::GetThreadContext(t, &c)) {
+          for (; n < 16 && c.Rip; n++) {
+            pcs[n] = c.Rip;
+            DWORD64 base = 0;
+            auto fn = ::RtlLookupFunctionEntry(c.Rip, &base, nullptr);
+
+            if (!fn) {                            // leaf function: the return address is on top of the stack
+              c.Rip = *reinterpret_cast<const DWORD64*>(c.Rsp);
+              c.Rsp += 8;
+              continue;
+            }
+
+            void* handler = nullptr;
+            DWORD64 frame = 0;
+            ::RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, fn, &c, &handler, &frame, nullptr);
+          }
+        }
+
+        ::ResumeThread(t);
+      }
+
+      ::CloseHandle(t);
+
+      for (int i = 0; i < n; i++) {
+        HMODULE m = nullptr;
+        wchar_t path[MAX_PATH] = L"?";
+
+        if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+              reinterpret_cast<LPCWSTR>(pcs[i]), &m))
+          ::GetModuleFileNameW(m, path, MAX_PATH);
+
+        const wchar_t* name = wcsrchr(path, L'\\') ? wcsrchr(path, L'\\') + 1 : path;
+        log("    #%d %ls+0x%llX", i, name, static_cast<unsigned long long>(pcs[i] - reinterpret_cast<DWORD64>(m)));
+      }
+    }
+
+    void logOtherThreads() {
+      HANDLE snap = ::CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+
+      if (snap == INVALID_HANDLE_VALUE)
+        return;
+
+      THREADENTRY32 te = { sizeof(te) };
+      DWORD self = ::GetCurrentThreadId(), pid = ::GetCurrentProcessId();
+
+      for (BOOL ok = ::Thread32First(snap, &te); ok; ok = ::Thread32Next(snap, &te)) {
+        if (te.th32OwnerProcessID != pid || te.th32ThreadID == self || te.th32ThreadID == g_thread)
+          continue;
+
+        log("  thread %lu:", te.th32ThreadID);
+        logStack(te.th32ThreadID);
+      }
+
+      ::CloseHandle(snap);
+    }
+
+    // A minimized game stops its frames on purpose: no stack dumps then
+    bool gameMinimized() {
+      bool minimized = false;
+      ::EnumWindows([](HWND w, LPARAM out) -> BOOL {
+        DWORD pid = 0;
+        ::GetWindowThreadProcessId(w, &pid);
+
+        if (pid == ::GetCurrentProcessId() && ::IsWindowVisible(w) && ::IsIconic(w))
+          *reinterpret_cast<bool*>(out) = true;
+
+        return TRUE;
+      }, reinterpret_cast<LPARAM>(&minimized));
+      return minimized;
+    }
+
     void submit() {
       g_list->Close();
       ID3D12CommandList* lists[] = { g_list.Get() };
@@ -113,7 +201,17 @@ namespace nier {
       LARGE_INTEGER t0, t1;
       ::QueryPerformanceCounter(&t0);
       g_fence->SetEventOnCompletion(s.fence, g_event);
-      ::WaitForSingleObject(g_event, INFINITE);
+
+      // Never hang the game on our queue (a layer such as ReShade may hold it): log why and stop submitting
+      if (::WaitForSingleObject(g_event, 2000) == WAIT_TIMEOUT) {
+        HRESULT removed = device->GetDeviceRemovedReason();
+        log("dx12 frame: GPU did not reach fence %llu in 2 s (completed %llu, device removed reason %08X): graphics "
+          "queue STOPPED, frames no longer submitted", static_cast<unsigned long long>(s.fence),
+          static_cast<unsigned long long>(g_fence->GetCompletedValue()), uint32_t(removed));
+        g_failed = true;
+        return;
+      }
+
       ::QueryPerformanceCounter(&t1);
       g_waits.fetch_add(1, std::memory_order_relaxed);
       g_waitTicks.fetch_add(uint64_t(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
@@ -132,8 +230,8 @@ namespace nier {
 
 
   void frameRetire(ComPtr<ID3D12Resource> resource) {
-    if (!resource || !g_ready.load(std::memory_order_acquire))
-      return;                                   // no frame submitted yet: the GPU never saw it, it goes now
+    if (!resource || !g_ready.load(std::memory_order_acquire) || g_failed.load(std::memory_order_relaxed))
+      return;                                   // no frame submitted yet, or the queue stopped: it goes now
 
     std::lock_guard lock(g_pendingLock);
     g_pending.push_back(std::move(resource));
@@ -144,8 +242,26 @@ namespace nier {
     uint64_t frames = g_frames.exchange(0), waits = g_waits.exchange(0), ticks = g_waitTicks.exchange(0);
     uint64_t freed = g_freed.exchange(0), other = g_otherThread.exchange(0);
 
-    if (!frames)
+    static uint32_t emptyReports = 0, shown = 0;
+
+    if (frames)
+      emptyReports = 0;
+
+    if (!frames) {
+      // Frames stopped for 20 s while the queue runs and the game is not minimized: the render thread is stuck
+      // somewhere, show where (first 3 times). Suspending threads of a healthy game could deadlock it, hence the checks.
+      if (++emptyReports >= 2u && g_ready.load() && !g_failed.load() && !gameMinimized() && shown++ < 3u) {
+        log("%3us dx12 frame: NO frames in the last 20 s, render thread %lu is at:", seconds, g_thread);
+        logStack(g_thread);
+
+        // The first time also every other thread: a render thread waiting inside D3D11 waits for another one
+        // (DXVK's submit thread, ReShade, NGX), and that one shows who holds what
+        if (shown == 1u)
+          logOtherThreads();
+      }
+
       return;
+    }
 
     LARGE_INTEGER freq;
     ::QueryPerformanceFrequency(&freq);

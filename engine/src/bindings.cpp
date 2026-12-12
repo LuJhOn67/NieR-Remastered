@@ -15,6 +15,7 @@
 #include <wrl/client.h>
 
 #include "dx12.h"
+#include "dynamic.h"
 #include "log.h"
 #include "watch.h"
 
@@ -208,7 +209,12 @@ namespace nier {
           buffer->GetDesc(&bd);
 
           if (!(bd.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_STREAM_OUTPUT))) {
-            m = queueReadback(buffer.Get(), bd, obj, cat);
+            // DYNAMIC: written through D3D11 Map, so its writes go to the ring from now on (a read back registered
+            // after its first write would turn it into a stale static copy)
+            if (bd.Usage == D3D11_USAGE_DYNAMIC && watchUnhookedDynamic(g_d3d, buffer.Get()))
+              remember(obj, res, BindKind::DynamicCB);
+            else
+              m = queueReadback(buffer.Get(), bd, obj, cat);
             sample(cat, m, bd);
             res->Release();
             g_census.classified.emplace(obj, m);
@@ -218,7 +224,8 @@ namespace nier {
 
         // Render targets, depth buffers and buffers written on the GPU: make the DX12 copy now, so the next census
         // (and the draw path) finds it
-        if ((m == MissRenderTarget || m == MissBuffer) && dx12EnsureGpuResource(res)) {
+        // ...and other textures (filled by GPU copies, e.g. the pause menu's picture of the frame)
+        if ((m == MissRenderTarget || m == MissTexture || m == MissBuffer) && dx12EnsureGpuResource(res)) {
           remember(obj, res, BindKind::GpuResource);
           g_census.made[cat]++;
         } else if (m == MissBuffer && buffer) {

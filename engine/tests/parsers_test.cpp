@@ -59,6 +59,15 @@ int main() {
   bad[0] = 'X';
   assert(!parseDds(bad, info));                                                  // not a DDS
 
+  // makeDds: a mapped 3x2 RGBA image with padded rows (pitch 16) becomes a tight one-mip DDS that parses back
+  std::vector<uint8_t> image(16 * 2, 0xEE);
+  for (uint32_t i = 0; i < 12; i++) { image[i] = uint8_t(i); image[16 + i] = uint8_t(100 + i); }
+  auto made = makeDds(DXGI_FORMAT_R8G8B8A8_UNORM, 3, 2, image.data(), 16);
+  assert(parseDds(made, info) && info.width == 3 && info.height == 2 && info.mips == 1 && info.pixelBytes == 4);
+  assert(made.size() == info.dataOffset + payload(info) && made[148 + 11] == 11 && made[148 + 12] == 100);
+  assert(makeDds(DXGI_FORMAT_R8G8B8A8_UNORM, 3, 2, image.data(), 8).empty());    // pitch shorter than a row
+  assert(makeDds(DXGI_FORMAT_R10G10B10A2_UNORM, 3, 2, image.data(), 16).empty()); // size unknown here
+
   // DXBC: one SHEX chunk with token vs_5_0 (type 1, version 5.0)
   std::vector<uint8_t> bc(64, 0);
   std::memcpy(bc.data(), "DXBC", 4);

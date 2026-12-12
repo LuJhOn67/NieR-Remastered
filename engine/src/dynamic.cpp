@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "bindings.h"
+#include "dds.h"
 #include "dx12.h"
 #include "log.h"
 #include "watch.h"
@@ -61,6 +62,34 @@ namespace nier {
       g_staging.erase(it);
     }
     std::atomic<uint64_t> g_cbUpdates, g_cbBytes, g_structUploads, g_structBytes, g_structBusy;
+    std::atomic<uint64_t> g_texMirrored, g_texMirroredBytes, g_texSkipped, g_unhookedWrites;
+
+    // Texture maps (vf5 WRITE_DISCARD): the game writes into DXVK's mapping itself (swapping the pointer like VB / IB
+    // maps broke textures some callers write through another copy of it); at unmap that image goes, as a one-mip DDS,
+    // to the DX12 mirror of the texture. Reading DXVK's memory may be slow, but these maps are rare (boot, menus).
+    struct TexStaging {
+      const uint8_t* mapped = nullptr;    // DXVK's pointer
+      uint32_t       pitch = 0;
+    };
+
+    std::unordered_map<const void*, TexStaging>      g_texStaging;   // Hw texture -> mapping while mapped, g_lock
+    std::unordered_map<const void*, const void*>     g_texOwner;     // Hw texture -> its watched ID3D11Texture2D
+    struct TexRate { ULONGLONG window = 0, last = 0; uint32_t maps = 0; };
+    std::unordered_map<const void*, TexRate>         g_texRate;      // Hw texture -> how often it is mapped, g_lock
+    constexpr GUID TexWatchId = { 0x6b1f3c27, 0x8a44, 0x4e09, { 0xb2, 0x71, 0x0d, 0x5c, 0xe8, 0x39, 0x14, 0xa6 } };
+
+    // Dynamic buffers no Hw hook saw (made outside vf18 / vf21 / vf27), handed over by the census: their writes are
+    // caught on the D3D11 immediate context's Map / Unmap (vtable slots 14 / 15, patched on first use)
+    using D3dMapFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, D3D11_MAP, UINT,
+      D3D11_MAPPED_SUBRESOURCE*);
+    using D3dUnmapFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT);
+    D3dMapFn                 g_d3dMap = nullptr;
+    D3dUnmapFn               g_d3dUnmap = nullptr;
+    std::once_flag           g_d3dPatched;
+    std::atomic<uint32_t>    g_watchedCount;
+    struct Watched { const void* mapped = nullptr; uint32_t size = 0; };
+    std::unordered_map<const void*, Watched> g_watched;   // ID3D11Buffer -> pData while mapped, g_lock
+    constexpr GUID DynWatchId = { 0x3d90a6e2, 0x51c7, 0x4f3b, { 0x9e, 0x08, 0x7a, 0x2b, 0xc4, 0x6d, 0x11, 0xf5 } };
 
     void noteFrame() {
       uint64_t frame = *reinterpret_cast<const volatile uint64_t*>(g_frameCounter);
@@ -166,17 +195,159 @@ namespace nier {
       return ok;
     }
 
+    // impl at tex+0x68 = { ID3D11Texture2D*, SRV }; while mapped tex+0x20 = pData, tex+0x28 = row pitch
+    ID3D11Texture2D* textureOf(uint64_t tex, D3D11_TEXTURE2D_DESC& td) {
+      auto impl = field<const uint8_t*>(tex, 0x68);
+      auto res = impl ? field<ID3D11Resource*>(impl, 0) : nullptr;
+      D3D11_RESOURCE_DIMENSION dim;
+
+      if (!res || (res->GetType(&dim), dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D))
+        return nullptr;
+
+      auto t2d = static_cast<ID3D11Texture2D*>(res);
+      t2d->GetDesc(&td);
+      return t2d;
+    }
+
     int __fastcall mapTexHook(void* ctx, uint64_t tex, uint64_t a3, uint64_t a4) {
       int ok = g_original[CtxMapTex](ctx, tex, a3, a4);
+      D3D11_TEXTURE2D_DESC td = { };
 
-      if (ok)
-        g_texMaps.fetch_add(1, std::memory_order_relaxed);
+      if (!ok || !tex || !textureOf(tex, td) || !field<uint8_t*>(tex, 0x20))
+        return ok;
 
+      g_texMaps.fetch_add(1, std::memory_order_relaxed);
+      std::lock_guard lock(g_lock);
+      g_texStaging[reinterpret_cast<const void*>(tex)] = { field<const uint8_t*>(tex, 0x20), field<uint32_t>(tex, 0x28) };
       return ok;
     }
 
+    void watchTexture(const void* tex, ID3D11Texture2D* t2d) {   // once per texture; frees the mirror with it
+      {
+        std::lock_guard lock(g_lock);
+        auto& owner = g_texOwner[tex];
+
+        if (owner == t2d)
+          return;
+
+        owner = t2d;
+      }
+
+      watchRelease(t2d, TexWatchId, [tex, t2d] {
+        {
+          std::lock_guard lock(g_lock);
+          auto it = g_texOwner.find(tex);
+
+          if (it == g_texOwner.end() || it->second != t2d)
+            return;                               // the Hw texture address now belongs to another texture
+
+          g_texOwner.erase(it);
+          g_texRate.erase(tex);
+        }
+
+        dx12ReleaseTexture(tex);
+        bindUnregisterKey(tex);
+      });
+    }
+
     int __fastcall unmapTexHook(void* ctx, uint64_t tex, uint64_t a3, uint64_t a4) {
+      TexStaging st;
+      {
+        std::lock_guard lock(g_lock);
+        auto it = tex ? g_texStaging.find(reinterpret_cast<const void*>(tex)) : g_texStaging.end();
+
+        if (it != g_texStaging.end()) {
+          st = std::move(it->second);
+          g_texStaging.erase(it);
+        }
+      }
+
+      D3D11_TEXTURE2D_DESC td = { };
+      ID3D11Texture2D* t2d = st.mapped ? textureOf(tex, td) : nullptr;
+
+      if (t2d && !bcBlockBytes(td.Format) && !pixelBytesOf(td.Format)) {
+        if (g_texSkipped.fetch_add(1, std::memory_order_relaxed) < 4u)
+          log("dynamic: mapped texture %ux%u format %u not mirrored (size of the format unknown)", td.Width, td.Height,
+            uint32_t(td.Format));
+
+        t2d = nullptr;
+      }
+
+      // Movies map their 3 planes every frame (942 maps, 650 MB in the first 10 s): a texture mapped more than 4 times
+      // in a second is mirrored at most twice a second; the others on every map, so a menu texture written twice in a
+      // row keeps its last image. shortcut: a movie's DX12 copy lags up to 0.5 s; stage 4 draws movies from a
+      // per-frame upload
+      if (t2d) {
+        ULONGLONG now = ::GetTickCount64();
+        std::lock_guard lock(g_lock);
+        TexRate& r = g_texRate[reinterpret_cast<const void*>(tex)];
+
+        if (now - r.window >= 1000u) {
+          r.window = now;
+          r.maps = 0;
+        }
+
+        if (++r.maps > 4u && now - r.last < 500u)
+          t2d = nullptr;
+        else
+          r.last = now;
+      }
+
+      if (t2d) {
+        auto dds = makeDds(td.Format, td.Width, td.Height, st.mapped, st.pitch);
+
+        if (!dds.empty()) {
+          // shortcut: mip 0 only and a new DX12 texture per map; a texture mapped every frame (movies) should
+          // update one upload in place in stage 4
+          auto key = reinterpret_cast<const void*>(tex);
+          dx12MirrorTexture(key, dds.data(), uint32_t(dds.size()), false);
+          bindRegister(field<void*>(field<const uint8_t*>(tex, 0x68), 8), key, BindKind::Texture);
+          watchTexture(key, t2d);
+          g_texMirrored.fetch_add(1, std::memory_order_relaxed);
+          g_texMirroredBytes.fetch_add(dds.size(), std::memory_order_relaxed);
+        }
+      }
+
       return g_original[CtxUnmapTex](ctx, tex, a3, a4);
+    }
+
+    HRESULT STDMETHODCALLTYPE d3dMapHook(ID3D11DeviceContext* ctx, ID3D11Resource* res, UINT sub, D3D11_MAP type, UINT flags,
+        D3D11_MAPPED_SUBRESOURCE* out) {
+      HRESULT hr = g_d3dMap(ctx, res, sub, type, flags, out);
+
+      if (g_watchedCount.load(std::memory_order_relaxed) && SUCCEEDED(hr) && out && type != D3D11_MAP_READ) {
+        std::lock_guard lock(g_lock);
+        auto it = g_watched.find(res);
+
+        if (it != g_watched.end())
+          it->second.mapped = out->pData;
+      }
+
+      return hr;
+    }
+
+    // Each write goes to the DX12 dynamic ring like the Hw dynamic CBs (the one seen at the title is written every frame)
+    void STDMETHODCALLTYPE d3dUnmapHook(ID3D11DeviceContext* ctx, ID3D11Resource* res, UINT sub) {
+      if (g_watchedCount.load(std::memory_order_relaxed)) {
+        Watched w;
+        {
+          std::lock_guard lock(g_lock);
+          auto it = g_watched.find(res);
+
+          if (it != g_watched.end()) {
+            w = it->second;
+            it->second.mapped = nullptr;
+          }
+        }
+
+        if (w.mapped) {
+          noteFrame();
+          dx12DynamicWrite(res, w.mapped, w.size);
+          g_unhookedWrites.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+
+      g_d3dUnmap(ctx, res, sub);
     }
 
     // vf7 / vf9 only do Map(WRITE_DISCARD) and store pData in *out (2021 0x140255970 / 0x140255A00), so swapping
@@ -364,6 +535,48 @@ namespace nier {
   }
 
 
+  bool watchUnhookedDynamic(ID3D11DeviceContext* immediate, ID3D11Buffer* buffer) {
+    if (!immediate || !buffer || immediate->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+      return false;
+
+    std::call_once(g_d3dPatched, [immediate] {
+      auto vt = *reinterpret_cast<void***>(immediate);
+      DWORD old = 0;
+
+      if (!::VirtualProtect(vt + 14, 2 * sizeof(void*), PAGE_READWRITE, &old))
+        return;
+
+      g_d3dMap = reinterpret_cast<D3dMapFn>(vt[14]);
+      g_d3dUnmap = reinterpret_cast<D3dUnmapFn>(vt[15]);
+      vt[14] = reinterpret_cast<void*>(&d3dMapHook);
+      vt[15] = reinterpret_cast<void*>(&d3dUnmapHook);
+      ::VirtualProtect(vt + 14, 2 * sizeof(void*), old, &old);
+      log("dynamic: D3D11 Map / Unmap hooked for dynamic buffers made outside the Hw hooks");
+    });
+
+    if (!g_d3dUnmap)
+      return false;
+
+    D3D11_BUFFER_DESC bd;
+    buffer->GetDesc(&bd);
+    {
+      std::lock_guard lock(g_lock);
+
+      if (!g_watched.emplace(buffer, Watched{ nullptr, bd.ByteWidth }).second)
+        return true;
+    }
+
+    g_watchedCount.fetch_add(1, std::memory_order_relaxed);
+    watchRelease(buffer, DynWatchId, [buffer] {
+      std::lock_guard lock(g_lock);
+
+      if (g_watched.erase(buffer))
+        g_watchedCount.fetch_sub(1, std::memory_order_relaxed);
+    });
+    return true;
+  }
+
+
   void forgetImpl(const void* impl) {
     std::lock_guard lock(g_lock);
     g_owner.erase(impl);
@@ -382,6 +595,11 @@ namespace nier {
     unsigned long long imb = take(g_ibMapBytes), cu = take(g_cbUpdates), cub = take(g_cbBytes);
     unsigned long long su = take(g_structUploads), sub = take(g_structBytes), busy = take(g_structBusy);
     unsigned long long vw = take(g_vbWritten), iw = take(g_ibWritten);
+    unsigned long long txm = take(g_texMirrored), txb = take(g_texMirroredBytes), uw = take(g_unhookedWrites);
+
+    if (txm || uw)
+      log("%3us dynamic mirrors: %llu mapped textures (%.1f MB), %llu writes to %u buffers made outside the Hw hooks",
+        seconds, txm, mb(txb), uw, g_watchedCount.load());
 
     if (vbc || ibc || cbd || cbi)
       log("%3us dynamic buffers created: %llu VB (%.1f MB), %llu IB (%.1f MB), %llu dynamic CB, %llu immutable CB",

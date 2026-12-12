@@ -418,7 +418,14 @@ namespace nier {
 
       g_queue->Signal(g_fence.Get(), ++g_fenceValue);
       g_fence->SetEventOnCompletion(g_fenceValue, g_fenceEvent);
-      ::WaitForSingleObject(g_fenceEvent, INFINITE);
+
+      // Worker thread, so the game keeps running; the log says where a stall is
+      for (uint32_t waited = 0; ::WaitForSingleObject(g_fenceEvent, 5000) == WAIT_TIMEOUT; ) {
+        if (waited++ < 3)
+          log("dx12: copy queue waited %u s for fence %llu (completed %llu, device removed reason %08X)", 5u * waited,
+            static_cast<unsigned long long>(g_fenceValue), static_cast<unsigned long long>(g_fence->GetCompletedValue()),
+            uint32_t(g_device->GetDeviceRemovedReason()));
+      }
 
       // Keep a copy only if the game's resource still exists (it may have been released while the copy ran)
       std::lock_guard lock(g_lock);

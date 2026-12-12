@@ -38,7 +38,7 @@ namespace nier {
       case DXGI_FORMAT_B8G8R8X8_UNORM: case DXGI_FORMAT_R32_FLOAT:
         return 4u;
       case DXGI_FORMAT_R16G16B16A16_FLOAT: return 8u;
-      case DXGI_FORMAT_R8_UNORM:           return 1u;
+      case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_A8_UNORM: return 1u;
       default:                             return 0u;
     }
   }
@@ -79,6 +79,48 @@ namespace nier {
     out.blockBytes = bcBlockBytes(out.format);
     out.pixelBytes = out.blockBytes ? 0u : pixelBytesOf(out.format);
     return out.width && out.height && (out.blockBytes || out.pixelBytes);
+  }
+
+  // One-mip DX10 DDS from an image the game wrote through Map (rows `rowPitch` apart), so a CPU-filled texture can
+  // go through the same mirror path as the game's DDS files. Empty when the format's size is unknown here.
+  inline std::vector<uint8_t> makeDds(DXGI_FORMAT format, uint32_t width, uint32_t height, const uint8_t* image,
+      uint32_t rowPitch) {
+    DdsInfo info;
+    info.format = format;
+    info.width = width;
+    info.height = height;
+    info.blockBytes = bcBlockBytes(format);
+    info.pixelBytes = info.blockBytes ? 0u : pixelBytesOf(format);
+
+    if (!image || !width || !height || (!info.blockBytes && !info.pixelBytes))
+      return { };
+
+    uint32_t rowBytes = info.blockBytes ? std::max(1u, (width + 3u) / 4u) * info.blockBytes : width * info.pixelBytes;
+    uint32_t rows = info.blockBytes ? std::max(1u, (height + 3u) / 4u) : height;
+
+    if (rowPitch < rowBytes)
+      return { };
+
+    std::vector<uint8_t> d(148u + size_t(rowBytes) * rows, 0u);
+    auto put = [&](size_t off, uint32_t v) { std::memcpy(&d[off], &v, 4); };
+    std::memcpy(d.data(), "DDS ", 4);
+    put(4, 124u);                           // header size
+    put(8, 0x1007u);                        // CAPS | HEIGHT | WIDTH | PIXELFORMAT
+    put(12, height);
+    put(16, width);
+    put(28, 1u);                            // mips
+    put(76, 32u);                           // pixel format size
+    put(80, 0x4u);                          // DDPF_FOURCC
+    std::memcpy(&d[84], "DX10", 4);
+    put(108, 0x1000u);                      // DDSCAPS_TEXTURE
+    put(128, uint32_t(format));
+    put(132, 3u);                           // D3D10_RESOURCE_DIMENSION_TEXTURE2D
+    put(140, 1u);                           // array size
+
+    for (uint32_t r = 0; r < rows; r++)
+      std::memcpy(&d[148u + size_t(r) * rowBytes], image + size_t(r) * rowPitch, rowBytes);
+
+    return d;
   }
 
   // Tightly packed size of one mip as stored in the DDS file

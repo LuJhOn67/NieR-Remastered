@@ -1,5 +1,7 @@
 #pragma once
 
+#include <d3d11.h>
+
 #include "hooks.h"
 
 namespace nier {
@@ -15,11 +17,15 @@ namespace nier {
   //           vf29 UpdateBuffer(ctx, cb, data, size): Map WRITE_DISCARD + memcpy + Unmap -> DX12 dynamic ring
   //           vf30 SetStructuredBuffer(ctx, stage, slot < 32, ring): uploads ring+0x38 impl's CPU copy (impl+0x30,
   //                size ring+0x18 * ring+0x14) with UpdateSubresource when ring+0 == 1 (ready) -> DX12 dynamic ring
-  // Dynamic vertex / index buffers and texture maps are only measured for now: the game writes them straight into
-  // DXVK's mapped memory, which may be write-combined (slow to read back).
+  // Maps hand the game our own memory (DXVK's mapping may be write-combined, slow to read back): at unmap it goes to
+  // DXVK and to DX12 (VB / IB: written pages to the ring; textures: mip 0 as a one-mip DDS mirror).
   void hookDynamic(HookedClass& device, HookedClass& context);
 
   void reportDynamic(uint32_t seconds);
+
+  // The census found a DYNAMIC buffer no Hw hook registered: from now on its D3D11 Map / Unmap writes go to the DX12
+  // dynamic ring (the census registers it as a ring buffer). False when its writes cannot be caught.
+  bool watchUnhookedDynamic(ID3D11DeviceContext* immediate, ID3D11Buffer* buffer);
 
   // The game freed this buffer impl (buffers.cpp release hook): its address may be reused by any buffer now
   void forgetImpl(const void* impl);
