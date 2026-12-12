@@ -36,7 +36,8 @@ namespace nier {
   // each draw's bound vertex / index / constant buffers, shader resource views and samplers are looked up here, and
   // the ones nobody registered are sorted out (render targets, other textures, other buffers).
   void hookBindings(const HookedClass& device);
-  void bindCensusDraw(const void* ctx);
+  // pso = notePipeline's key: the census also checks whether this draw could be sent to DX12 as it is
+  void bindCensusDraw(const void* ctx, uint64_t pso);
   void reportBindings(uint32_t seconds);
 
 }

@@ -76,6 +76,9 @@ namespace nier {
     ComPtr<ID3D12RootSignature>       g_rootSignature;
 
     std::atomic<uint64_t>             g_psoOk, g_psoFailed;
+    std::mutex                        g_psoLock;
+    // null = failed. shortcut: kept for the whole run (hundreds to a few thousand); free per area if memory gets tight
+    std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> g_psos;
     std::atomic<uint32_t>             g_psoLogged;
 
     // Dynamic upload ring: RingFrames segments of RingSegment bytes, one per frame in flight
@@ -549,6 +552,11 @@ namespace nier {
       ComPtr<ID3D12PipelineState> pso;
       HRESULT hr = g_device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso));
 
+      {
+        std::lock_guard lock(g_psoLock);
+        g_psos[job.key] = SUCCEEDED(hr) ? pso : nullptr;
+      }
+
       if (SUCCEEDED(hr)) {
         g_psoOk.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -830,6 +838,20 @@ namespace nier {
 
   ID3D12Device* dx12Device() {
     return g_broken || !g_ringReady.load(std::memory_order_acquire) ? nullptr : g_device.Get();
+  }
+
+
+  DxPso dx12FindPipeline(uint64_t key, ComPtr<ID3D12PipelineState>* out) {
+    std::lock_guard lock(g_psoLock);
+    auto it = g_psos.find(key);
+
+    if (it == g_psos.end())
+      return DxPso::Pending;
+
+    if (out)
+      *out = it->second;
+
+    return it->second ? DxPso::Ok : DxPso::Failed;
   }
 
 

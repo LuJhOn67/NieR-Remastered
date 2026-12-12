@@ -51,7 +51,22 @@ namespace nier {
     std::map<uint32_t, uint32_t>               g_versions;   // DXBC version token -> shaders
 
     std::atomic<uint64_t>  g_vsCount, g_psCount, g_layoutCount, g_pipelines, g_unknown;
+    // shortcut: a shader / layout made at an address the game used before keeps the old combination's PSO (g_seen
+    // and the PSO map are keyed by address). Counted here; fix before the draw path uses the PSOs if it is not 0
+    std::atomic<uint64_t>  g_replaced;
     thread_local Triple    t_last;
+    thread_local uint64_t  t_lastKey = 0;
+
+    uint64_t keyOf(const Triple& t) {
+      uint64_t v[5] = { uint64_t(std::get<0>(t)), uint64_t(std::get<1>(t)), uint64_t(std::get<2>(t)), std::get<3>(t),
+        std::get<4>(t) };
+      uint64_t h = 0xCBF29CE484222325ull;
+
+      for (uint64_t x : v)
+        h = (h ^ x) * 0x100000001B3ull;
+
+      return h;
+    }
 
     void keepShader(std::unordered_map<const void*, Blob>& map, const void* impl, const uint8_t* bc, uint64_t size) {
       if (!impl || !bc || !size || size > (64u << 20))
@@ -60,7 +75,12 @@ namespace nier {
       auto blob = std::make_shared<std::vector<uint8_t>>(bc, bc + size);
       uint32_t version = dxbcVersion(bc, size_t(size));
       std::lock_guard lock(g_lock);
-      map[impl] = std::move(blob);
+      auto& slot = map[impl];
+
+      if (slot)
+        g_replaced.fetch_add(1, std::memory_order_relaxed);
+
+      slot = std::move(blob);
       g_versions[version]++;
     }
 
@@ -113,7 +133,12 @@ namespace nier {
 
       g_layoutCount.fetch_add(1, std::memory_order_relaxed);
       std::lock_guard lock(g_lock);
-      g_layouts[field<void*>(hw, 0x130)] = std::move(layout);
+      auto& slot = g_layouts[field<void*>(hw, 0x130)];
+
+      if (slot)
+        g_replaced.fetch_add(1, std::memory_order_relaxed);
+
+      slot = std::move(layout);
       return ok;
     }
 
@@ -176,7 +201,7 @@ namespace nier {
   }
 
 
-  void notePipeline(const void* vsImpl, const void* psImpl, const void* layoutImpl, void* ctx, uint32_t hwType) {
+  uint64_t notePipeline(const void* vsImpl, const void* psImpl, const void* layoutImpl, void* ctx, uint32_t hwType) {
     auto fixed = currentFixedState(ctx);
     auto topology = hwType == 0u ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
                   : hwType <= 2u ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
@@ -187,16 +212,17 @@ namespace nier {
 
     // Consecutive draws usually share their shaders
     if (key == t_last)
-      return;
+      return t_lastKey;
 
     t_last = key;
+    t_lastKey = keyOf(key);
 
     PipelineJob job;
     {
       std::lock_guard lock(g_lock);
 
       if (!g_seen.insert(key).second)
-        return;
+        return t_lastKey;
 
       auto vs = g_vs.find(vsImpl);
       auto ps = psImpl ? g_ps.find(psImpl) : g_ps.end();
@@ -204,7 +230,7 @@ namespace nier {
 
       if (vs == g_vs.end() || (psImpl && ps == g_ps.end()) || (layoutImpl && layout == g_layouts.end())) {
         g_unknown.fetch_add(1, std::memory_order_relaxed);
-        return;
+        return t_lastKey;
       }
 
       job.vs = vs->second;
@@ -214,9 +240,11 @@ namespace nier {
 
     job.fixed = std::move(fixed);
     job.topology = topology;
+    job.key = t_lastKey;
 
     g_pipelines.fetch_add(1, std::memory_order_relaxed);
     dx12ValidatePipeline(std::move(job));
+    return t_lastKey;
   }
 
 
@@ -241,9 +269,11 @@ namespace nier {
       }
     }
 
-    log("%3us shaders: +%llu VS, +%llu PS, +%llu layouts | new pipelines %llu (unknown shaders %llu) | totals%s", seconds,
-      static_cast<unsigned long long>(vs), static_cast<unsigned long long>(ps), static_cast<unsigned long long>(layouts),
-      static_cast<unsigned long long>(pipelines), static_cast<unsigned long long>(unknown), versions);
+    log("%3us shaders: +%llu VS, +%llu PS, +%llu layouts | new pipelines %llu (unknown shaders %llu, made at a reused "
+      "address %llu) | totals%s", seconds, static_cast<unsigned long long>(vs), static_cast<unsigned long long>(ps),
+      static_cast<unsigned long long>(layouts), static_cast<unsigned long long>(pipelines),
+      static_cast<unsigned long long>(unknown), static_cast<unsigned long long>(g_replaced.load(std::memory_order_relaxed)),
+      versions);
   }
 
 }

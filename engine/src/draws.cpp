@@ -53,8 +53,8 @@ namespace nier {
 
       if (self) {
         uint32_t type = desc && uint32_t(desc[0]) < PrimTypes ? uint32_t(desc[0]) : 3u;
-        notePipeline(cached(self, 0xA0), cached(self, 0xA8), cached(self, 0x140), self, type);
-        bindCensusDraw(self);
+        uint64_t pso = notePipeline(cached(self, 0xA0), cached(self, 0xA8), cached(self, 0x140), self, type);
+        bindCensusDraw(self, pso);
       }
 
       return g_original[Slot](self, desc, a3, a4);

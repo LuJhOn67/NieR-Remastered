@@ -56,8 +56,15 @@ namespace nier {
       "buffer (read back next frame)", "buffer (drawn on a deferred context, not read)", "GPU buffer (copy FAILED)" };
     constexpr uint32_t SampleLines = 6u;
 
+    // Why a census draw could not be sent to DX12 as it is (stage 3 step 4b: the check before the draw path)
+    enum DrawMiss : uint32_t { DmPsoPending, DmPsoFailed, DmVb, DmIb, DmTarget, DmCount };
+    const char* const DrawMissName[DmCount] = { "no PSO yet", "PSO FAILED", "vertex buffer without copy",
+      "index buffer without copy", "render target / depth without copy" };
+
     struct Census {
       uint64_t draws = 0;
+      uint64_t ready = 0;                            // draws with PSO, buffers and targets on the DX12 side
+      uint64_t drawMiss[DmCount] = { };
       uint64_t refs[CatCount] = { };
       uint64_t byKind[CatCount][size_t(BindKind::Count)] = { };
       uint64_t missing[CatCount][MissCount] = { };
@@ -314,6 +321,69 @@ namespace nier {
         g_census.missing[cat][m]++;
     }
 
+    bool hasCopy(const void* obj) {
+      const void* key;
+      BindKind kind;
+      DxCopy copy;
+      return bindFind(obj, key, kind) && dx12FindCopy(kind, key, copy) == DxFind::Ok;
+    }
+
+    // g_lock held, census frame: PSO, vertex / index buffers and render targets of this draw on the DX12 side
+    void checkDraw(const void* ctx, uint64_t pso) {
+      bool ready = true;
+      auto miss = [&](DrawMiss m) {
+        g_census.drawMiss[m]++;
+        ready = false;
+      };
+
+      switch (dx12FindPipeline(pso)) {
+        case DxPso::Ok:      break;
+        case DxPso::Pending: miss(DmPsoPending); break;
+        case DxPso::Failed:  miss(DmPsoFailed); break;
+      }
+
+      for (uint32_t i = 0; i < 8u; i++) {
+        auto vb = field<const void*>(ctx, VertexBuffers + 8u * i);
+
+        if (vb && !hasCopy(vb)) {
+          miss(DmVb);
+          break;
+        }
+      }
+
+      if (auto impl = field<const void*>(ctx, IndexBufferImpl)) {
+        auto ib = field<const void*>(impl, 0);
+
+        if (ib && !hasCopy(ib))
+          miss(DmIb);
+      }
+
+      ID3D11RenderTargetView* rtv[8] = { };
+      ID3D11DepthStencilView* dsv = nullptr;
+
+      if (g_d3d)
+        g_d3d->OMGetRenderTargets(8, rtv, &dsv);
+      bool targets = true;
+
+      for (uint32_t i = 0; i < 9u; i++) {
+        ID3D11View* view = i < 8u ? static_cast<ID3D11View*>(rtv[i]) : dsv;
+
+        if (!view)
+          continue;
+
+        ComPtr<ID3D11Resource> res;
+        view->GetResource(&res);
+        targets = targets && res && dx12EnsureGpuResource(res.Get());
+        view->Release();
+      }
+
+      if (!targets)
+        miss(DmTarget);
+
+      if (ready)
+        g_census.ready++;
+    }
+
     void publish() {
       std::vector<std::string> lines;
       char buf[700];
@@ -345,6 +415,15 @@ namespace nier {
       }
 
       lines.insert(lines.end(), g_census.samples.begin(), g_census.samples.end());
+      int n = snprintf(buf, sizeof(buf), "  draws for DX12: %llu of %llu ready |", static_cast<unsigned long long>(g_census.ready),
+        static_cast<unsigned long long>(g_census.draws));
+
+      for (uint32_t m = 0; m < DmCount; m++) {
+        if (g_census.drawMiss[m])
+          n += snprintf(buf + n, sizeof(buf) - n, " %s %llu,", DrawMissName[m], static_cast<unsigned long long>(g_census.drawMiss[m]));
+      }
+
+      lines.push_back(buf);
       tablesReport(lines);
       std::lock_guard lock(g_resultLock);
       g_results = std::move(lines);
@@ -410,7 +489,7 @@ namespace nier {
   }
 
 
-  void bindCensusDraw(const void* ctx) {
+  void bindCensusDraw(const void* ctx, uint64_t pso) {
     if (!g_frame || !ctx)
       return;
 
@@ -472,6 +551,8 @@ namespace nier {
 
       tablesDraw(s, b);   // after count: objects it just registered translate too
     }
+
+    checkDraw(ctx, pso);
   }
 
 

@@ -15,7 +15,8 @@ namespace nier {
   // Called before every draw with the context's current VS / PS / input layout impl, the Hw context (for the
   // fixed-function state, see fixedstate.h) and the Hw primitive type (0 points, 1 / 2 lines, 3 / 4 triangles,
   // 5 patches): each new combination is sent to the DX12 side, which builds the full pipeline state object.
-  void notePipeline(const void* vsImpl, const void* psImpl, const void* layoutImpl, void* ctx, uint32_t hwType);
+  // Returns the combination's key for dx12FindPipeline.
+  uint64_t notePipeline(const void* vsImpl, const void* psImpl, const void* layoutImpl, void* ctx, uint32_t hwType);
 
   void reportShaders(uint32_t seconds);
 

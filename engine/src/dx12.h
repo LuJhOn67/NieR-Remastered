@@ -42,9 +42,14 @@ namespace nier {
     std::shared_ptr<const std::vector<PipelineElement>> elements;    // may be null (no vertex input)
     std::shared_ptr<const FixedState>                   fixed;       // real blend / raster / depth / targets
     D3D12_PRIMITIVE_TOPOLOGY_TYPE                       topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    uint64_t                                            key = 0;     // notePipeline's hash of the combination
   };
 
   void dx12ValidatePipeline(PipelineJob job);
+
+  // The PSO built for a notePipeline key. Pending = not built yet (queued, or its shaders were never seen)
+  enum class DxPso : uint8_t { Ok, Pending, Failed };
+  DxPso dx12FindPipeline(uint64_t key, Microsoft::WRL::ComPtr<ID3D12PipelineState>* out = nullptr);
 
   // Data the game rewrites every frame (constant buffer updates, structured buffer uploads): each write is copied
   // into the current frame's segment of one persistently mapped upload buffer (3 frames, 256-byte aligned like a
