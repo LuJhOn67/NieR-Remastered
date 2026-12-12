@@ -87,7 +87,7 @@ namespace nier {
     std::mutex             g_resultLock;
 
     const char* const KindName[size_t(BindKind::Count)] = { "texture", "static", "immutable CB", "dynamic CB (ring)",
-      "dynamic VB/IB", "structured (ring)", "GPU resource" };
+      "dynamic VB/IB", "structured (ring)", "GPU resource", "texture copied empty" };
 
     // g_lock held. One watcher per resource: a second one on a later view would release the first, which looks like
     // a destruction and unregisters every view of it.
@@ -165,6 +165,17 @@ namespace nier {
       g_census.samples.push_back(line);
     }
 
+    void sampleTexture(Category cat, const D3D11_TEXTURE2D_DESC& td) {
+      if (g_census.samples.size() >= SampleLines)
+        return;
+
+      char line[200];
+      snprintf(line, sizeof(line), "    copied empty %s: texture %ux%u, format %u, mips %u, usage %u, bind %X, cpu %X, misc %X",
+        CategoryName[cat], td.Width, td.Height, uint32_t(td.Format), td.MipLevels, uint32_t(td.Usage), td.BindFlags,
+        td.CPUAccessFlags, td.MiscFlags);
+      g_census.samples.push_back(line);
+    }
+
     // What an unregistered SRV / buffer points at (asked once per object per census)
     Missing classify(const void* obj, Category cat) {
       auto it = g_census.classified.find(obj);
@@ -174,6 +185,7 @@ namespace nier {
 
       Missing m = MissUnknown;
       ID3D11Resource* res = nullptr;
+      D3D11_TEXTURE2D_DESC td = { };
 
       if (cat == CatSrv)
         static_cast<ID3D11View*>(const_cast<void*>(obj))->GetResource(&res);
@@ -191,7 +203,6 @@ namespace nier {
           ID3D11Texture2D* tex = nullptr;
 
           if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex)))) {
-            D3D11_TEXTURE2D_DESC td;
             tex->GetDesc(&td);
 
             if (td.BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_UNORDERED_ACCESS))
@@ -226,8 +237,11 @@ namespace nier {
         // (and the draw path) finds it
         // ...and other textures (filled by GPU copies, e.g. the pause menu's picture of the frame)
         if ((m == MissRenderTarget || m == MissTexture || m == MissBuffer) && dx12EnsureGpuResource(res)) {
-          remember(obj, res, BindKind::GpuResource);
+          remember(obj, res, m == MissTexture ? BindKind::EmptyTexture : BindKind::GpuResource);
           g_census.made[cat]++;
+
+          if (m == MissTexture)
+            sampleTexture(cat, td);
         } else if (m == MissBuffer && buffer) {
           m = MissGpuFailed;
           D3D11_BUFFER_DESC bd;

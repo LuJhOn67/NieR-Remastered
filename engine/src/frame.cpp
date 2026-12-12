@@ -76,22 +76,26 @@ namespace nier {
         CONTEXT c = { };
         c.ContextFlags = CONTEXT_FULL;
 
-        if (::GetThreadContext(t, &c)) {
-          for (; n < 16 && c.Rip; n++) {
-            pcs[n] = c.Rip;
-            DWORD64 base = 0;
-            auto fn = ::RtlLookupFunctionEntry(c.Rip, &base, nullptr);
+        __try {
+          if (::GetThreadContext(t, &c)) {
+            for (; n < 16 && c.Rip; n++) {
+              pcs[n] = c.Rip;
+              DWORD64 base = 0;
+              auto fn = ::RtlLookupFunctionEntry(c.Rip, &base, nullptr);
 
-            if (!fn) {                            // leaf function: the return address is on top of the stack
-              c.Rip = *reinterpret_cast<const DWORD64*>(c.Rsp);
-              c.Rsp += 8;
-              continue;
+              if (!fn) {                            // leaf function: the return address is on top of the stack
+                c.Rip = *reinterpret_cast<const DWORD64*>(c.Rsp);
+                c.Rsp += 8;
+                continue;
+              }
+
+              void* handler = nullptr;
+              DWORD64 frame = 0;
+              ::RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, fn, &c, &handler, &frame, nullptr);
             }
-
-            void* handler = nullptr;
-            DWORD64 frame = 0;
-            ::RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, fn, &c, &handler, &frame, nullptr);
           }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+          // pcs[0..n) are good: the stack read for frame n failed
         }
 
         ::ResumeThread(t);

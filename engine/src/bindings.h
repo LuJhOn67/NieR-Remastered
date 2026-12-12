@@ -17,6 +17,8 @@ namespace nier {
     DynamicBuffer,    // dynamic VB / IB: not on DX12 yet (copied per draw in stage 3)
     Structured,       // key = structured buffer impl (dx12DynamicWrite ring versions)
     GpuResource,      // key = ID3D11Resource* (dx12EnsureGpuResource: render targets, depth, compute buffers)
+    EmptyTexture,     // key = ID3D11Resource*: a texture outside the hooks copied empty (filled by a GPU copy, or by the
+                      // CPU through a path not hooked yet: the census keeps counting them so that stays visible)
     Count
   };
 

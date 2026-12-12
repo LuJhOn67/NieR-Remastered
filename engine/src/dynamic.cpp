@@ -89,6 +89,25 @@ namespace nier {
     std::atomic<uint32_t>    g_watchedCount;
     struct Watched { const void* mapped = nullptr; uint32_t size = 0; };
     std::unordered_map<const void*, Watched> g_watched;   // ID3D11Buffer -> pData while mapped, g_lock
+    // The game maps ~1500 times a frame: those calls check these slots without the lock (all watched buffers are in
+    // them unless more than 8 are watched, then every call takes the lock)
+    std::atomic<const void*> g_watchedFast[8];
+    std::atomic<bool>        g_watchedOverflow;
+
+    bool maybeWatched(const void* res) {
+      if (!g_watchedCount.load(std::memory_order_relaxed))
+        return false;
+
+      if (g_watchedOverflow.load(std::memory_order_relaxed))
+        return true;
+
+      for (auto& slot : g_watchedFast) {
+        if (slot.load(std::memory_order_relaxed) == res)
+          return true;
+      }
+
+      return false;
+    }
     constexpr GUID DynWatchId = { 0x3d90a6e2, 0x51c7, 0x4f3b, { 0x9e, 0x08, 0x7a, 0x2b, 0xc4, 0x6d, 0x11, 0xf5 } };
 
     void noteFrame() {
@@ -275,8 +294,8 @@ namespace nier {
 
       // Movies map their 3 planes every frame (942 maps, 650 MB in the first 10 s): a texture mapped more than 4 times
       // in a second is mirrored at most twice a second; the others on every map, so a menu texture written twice in a
-      // row keeps its last image. shortcut: a movie's DX12 copy lags up to 0.5 s; stage 4 draws movies from a
-      // per-frame upload
+      // row keeps its last image. shortcut: the DX12 copy lags up to 0.5 s, and the last image of a burst is lost when
+      // no map follows it (a UI texture written every frame for a moment, then left); stage 4 uploads these per frame
       if (t2d) {
         ULONGLONG now = ::GetTickCount64();
         std::lock_guard lock(g_lock);
@@ -315,7 +334,7 @@ namespace nier {
         D3D11_MAPPED_SUBRESOURCE* out) {
       HRESULT hr = g_d3dMap(ctx, res, sub, type, flags, out);
 
-      if (g_watchedCount.load(std::memory_order_relaxed) && SUCCEEDED(hr) && out && type != D3D11_MAP_READ) {
+      if (SUCCEEDED(hr) && out && type != D3D11_MAP_READ && maybeWatched(res)) {
         std::lock_guard lock(g_lock);
         auto it = g_watched.find(res);
 
@@ -328,7 +347,7 @@ namespace nier {
 
     // Each write goes to the DX12 dynamic ring like the Hw dynamic CBs (the one seen at the title is written every frame)
     void STDMETHODCALLTYPE d3dUnmapHook(ID3D11DeviceContext* ctx, ID3D11Resource* res, UINT sub) {
-      if (g_watchedCount.load(std::memory_order_relaxed)) {
+      if (maybeWatched(res)) {
         Watched w;
         {
           std::lock_guard lock(g_lock);
@@ -566,8 +585,27 @@ namespace nier {
         return true;
     }
 
+    bool slotted = false;
+
+    for (auto& slot : g_watchedFast) {
+      const void* empty = nullptr;
+
+      if (slot.compare_exchange_strong(empty, buffer)) {
+        slotted = true;
+        break;
+      }
+    }
+
+    if (!slotted)
+      g_watchedOverflow = true;
+
     g_watchedCount.fetch_add(1, std::memory_order_relaxed);
     watchRelease(buffer, DynWatchId, [buffer] {
+      for (auto& slot : g_watchedFast) {
+        const void* mine = buffer;
+        slot.compare_exchange_strong(mine, nullptr);
+      }
+
       std::lock_guard lock(g_lock);
 
       if (g_watched.erase(buffer))
