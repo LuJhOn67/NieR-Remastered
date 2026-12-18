@@ -96,7 +96,7 @@ It is a preview for developers and **does not change the picture yet**: the game
 
 **Progress**
 
-~~**Remaster** (our DX12 renderer under the original game)~~ ⏸ **paused** (2026-12-18): work moved to the full game recompile below. Its DX12 renderer becomes the recompile's graphics layer.
+**Remaster** (our DX12 renderer under the original game)
 
 - 🟩🟩🟩🟩🟩⬜⬜⬜⬜⬜ **47%** overall
 - 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100% stage 0, proxy DLL
@@ -108,7 +108,6 @@ It is a preview for developers and **does not change the picture yet**: the game
 **Full game recompile** (after the remaster: the whole game translated to C and rebuilt, for other platforms such as Android; you bring your own copy of the game)
 
 - 🟩⬜⬜⬜⬜⬜⬜⬜⬜⬜ **~5%** (rough estimate)
-- Step 1 done, the survey: 53,673 functions, 2.77 million instructions, 31,576 indirect calls, not packed or encrypted
 - Done: the exe decompiled, the rendering layer and the main loop mapped, the main file formats read, and the new renderer (it goes over as it is)
 - Left: every game function translated to C that builds and runs, indirect calls and vtables, the libraries inside the game (CRI video and audio, Wwise, Enlighten, Steam), and a platform layer (window, input, files, threads)
 
@@ -224,7 +223,7 @@ To try it, build it (see below) and copy `engine\build\dinput8.dll` next to `Nie
 
 **التقدم**
 
-~~**الريماستر** (محرك DX12 الخاص بنا تحت اللعبة الأصلية)~~ ⏸ **متوقف** (2026-12-18): انتقل العمل إلى إعادة ترجمة اللعبة كاملة أدناه، ويصبح محرك DX12 طبقة الرسم فيها.
+**الريماستر** (محرك DX12 الخاص بنا تحت اللعبة الأصلية)
 
 - 🟩🟩🟩🟩🟩⬜⬜⬜⬜⬜ **47%** المشروع كله
 - 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100% المرحلة 0، الملف الوسيط
@@ -236,7 +235,6 @@ To try it, build it (see below) and copy `engine\build\dinput8.dll` next to `Nie
 **إعادة ترجمة اللعبة كاملة** (بعد الريماستر: ترجمة اللعبة كلها إلى C وإعادة بنائها لمنصات أخرى مثل أندرويد، ويحتاج كل لاعب نسخته الخاصة من اللعبة)
 
 - 🟩⬜⬜⬜⬜⬜⬜⬜⬜⬜ **نحو 5%** (تقدير تقريبي)
-- أُنجزت الخطوة 1، المسح: 53,673 دالة، و2.77 مليون تعليمة، و31,576 استدعاءً غير مباشر، والملف غير مضغوط ولا مشفّر
 - المنجز: تفكيك ملف اللعبة التنفيذي، وفهم طبقة الرسم والحلقة الرئيسية، وقراءة صيغ الملفات الأساسية، والمحرك الجديد (ينتقل كما هو)
 - المتبقي: ترجمة كل دوال اللعبة إلى C قابلة للبناء والتشغيل، والاستدعاءات غير المباشرة والجداول الافتراضية (vtables)، والمكتبات المدمجة في اللعبة (CRI للفيديو والصوت، وWwise، وEnlighten، وSteam)، وطبقة المنصة (النافذة والتحكم والملفات والخيوط)
 
