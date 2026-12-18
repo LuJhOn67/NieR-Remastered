@@ -90,6 +90,7 @@ namespace nier {
     };
     std::vector<Compare> g_cmps;
     const void*          g_lastDsv = nullptr;   // depth view of the last recorded draw
+    uint32_t             g_cutoff = 0, g_censusNo = 0;   // diagnosis: compare each pass after its first K draws (0 = all)
 
     Compare* cmpOf(const void* dsv) {
       for (auto& c : g_cmps) {
@@ -538,6 +539,8 @@ namespace nier {
     std::memset(g_dispatchSkipped, 0, sizeof(g_dispatchSkipped));
     std::memset(g_skipped, 0, sizeof(g_skipped));
     g_cmps.clear();         // the last census's copies: its frame finished long ago
+    static const uint32_t cuts[4] = { 1u, 16u, 128u, 0u };
+    g_cutoff = cuts[g_censusNo++ % 4u];
     g_lastDsv = nullptr;
     g_states.clear();
     g_waiting = false;      // a result still waiting for the game's GPU is dropped
@@ -908,6 +911,11 @@ namespace nier {
       if (!cmpOf(view.Get()) && g_cmps.size() < MaxCompared)
         pickTarget(view.Get(), game.Get(), ours, clear);
     }
+
+    // shortcut: diagnosis only. A mismatch already after K = 1 or 16 draws is per-frame data (camera, jitter); one that
+    // appears later is certain draws. The cutoff cycles 1, 16, 128, all by census; remove once the depth matches.
+    if (Compare* c = view ? cmpOf(view.Get()) : nullptr; c && !c->captured && g_cutoff && c->draws >= g_cutoff)
+      capture(*c, "the draw-count cutoff", device, list, d3d);
 
     // Targets into their target states (cleared on their first use this census), then what this draw samples
     D3D12_CPU_DESCRIPTOR_HANDLE dsv = { }, rtvs[8] = { };
