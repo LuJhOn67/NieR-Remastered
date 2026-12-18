@@ -25,12 +25,15 @@ namespace nier {
     constexpr uint32_t LayoutSlot = 22u;
     constexpr uint32_t VertexSlot = 23u;
     constexpr uint32_t PixelSlot = 24u;
+    constexpr uint32_t ComputeSlot = 25u;
     constexpr uint32_t MaxElements = 16u;   // the game copies at most 16 elements (0x100 bytes)
     constexpr uint32_t FormatCount = 14u;
 
     using CreateLayoutFn = int(__fastcall*)(void* device, uint8_t* hw, const uint8_t* elements, uint32_t count, void* vs);
     using CreateVsFn = int(__fastcall*)(void* device, uint8_t* hw, const uint8_t* desc);
     using CreatePsFn = int(__fastcall*)(void* device, uint8_t* hw, const uint8_t* bytecode, uint64_t size);
+    using CreateCsFn = int(__fastcall*)(void* device, void** out, const uint8_t* bytecode, uint64_t size);
+    CreateCsFn             g_createCs = nullptr;
 
     using Blob = std::shared_ptr<const std::vector<uint8_t>>;
     using Layout = std::shared_ptr<const std::vector<PipelineElement>>;
@@ -45,12 +48,12 @@ namespace nier {
     const uint32_t*        g_formats = nullptr;
 
     std::mutex                                 g_lock;
-    std::unordered_map<const void*, Blob>      g_vs, g_ps;
+    std::unordered_map<const void*, Blob>      g_vs, g_ps, g_cs;   // g_cs: keyed by the ID3D11ComputeShader*
     std::unordered_map<const void*, Layout>    g_layouts;
     std::set<Triple>                           g_seen;
     std::map<uint32_t, uint32_t>               g_versions;   // DXBC version token -> shaders
 
-    std::atomic<uint64_t>  g_vsCount, g_psCount, g_layoutCount, g_pipelines, g_unknown;
+    std::atomic<uint64_t>  g_vsCount, g_psCount, g_csCount, g_layoutCount, g_pipelines, g_unknown;
     // shortcut: a shader / layout made at an address the game used before keeps the old combination's PSO (g_seen
     // and the PSO map are keyed by address). Counted here; fix before the draw path uses the PSOs if it is not 0
     std::atomic<uint64_t>  g_replaced;
@@ -101,6 +104,18 @@ namespace nier {
       if (ok && hw) {
         g_psCount.fetch_add(1, std::memory_order_relaxed);
         keepShader(g_ps, field<void*>(hw, 8), bytecode, size);
+      }
+
+      return ok;
+    }
+
+    int __fastcall createCsHook(void* device, void** out, const uint8_t* bytecode, uint64_t size) {
+      int ok = g_createCs(device, out, bytecode, size);
+
+      // *out = an 8-byte block {ID3D11ComputeShader*} (FINDINGS: Device vf25); the compute context binds *block
+      if (ok && out && *out) {
+        g_csCount.fetch_add(1, std::memory_order_relaxed);
+        keepShader(g_cs, *static_cast<void* const*>(*out), bytecode, size);
       }
 
       return ok;
@@ -184,7 +199,7 @@ namespace nier {
 
 
   void hookShaders(HookedClass& device) {
-    if (!device.original || device.vtable.count <= PixelSlot)
+    if (!device.original || device.vtable.count <= ComputeSlot)
       return;
 
     if (!findTables())
@@ -196,7 +211,9 @@ namespace nier {
     patchSlot(device, LayoutSlot, reinterpret_cast<void*>(&createLayoutHook));
     patchSlot(device, VertexSlot, reinterpret_cast<void*>(&createVsHook));
     patchSlot(device, PixelSlot, reinterpret_cast<void*>(&createPsHook));
-    log("typed hooks: Device vf22 / vf23 / vf24 (input layouts, vertex / pixel shaders), element tables %p / %p",
+    g_createCs = reinterpret_cast<CreateCsFn>(device.original[ComputeSlot]);
+    patchSlot(device, ComputeSlot, reinterpret_cast<void*>(&createCsHook));
+    log("typed hooks: Device vf22 / vf23 / vf24 / vf25 (input layouts, vertex / pixel / compute shaders), element tables %p / %p",
       static_cast<const void*>(g_semantics), static_cast<const void*>(g_formats));
   }
 
@@ -248,11 +265,17 @@ namespace nier {
   }
 
 
+  bool computeShaderKnown(const void* cs) {
+    std::lock_guard lock(g_lock);
+    return cs && g_cs.count(cs) != 0;
+  }
+
+
   void reportShaders(uint32_t seconds) {
-    uint64_t vs = g_vsCount.exchange(0), ps = g_psCount.exchange(0), layouts = g_layoutCount.exchange(0);
+    uint64_t vs = g_vsCount.exchange(0), ps = g_psCount.exchange(0), cs = g_csCount.exchange(0), layouts = g_layoutCount.exchange(0);
     uint64_t pipelines = g_pipelines.exchange(0), unknown = g_unknown.exchange(0);
 
-    if (!vs && !ps && !layouts && !pipelines && !unknown)
+    if (!vs && !ps && !cs && !layouts && !pipelines && !unknown)
       return;
 
     char versions[256] = { };
@@ -269,8 +292,9 @@ namespace nier {
       }
     }
 
-    log("%3us shaders: +%llu VS, +%llu PS, +%llu layouts | new pipelines %llu (unknown shaders %llu, made at a reused "
-      "address %llu) | totals%s", seconds, static_cast<unsigned long long>(vs), static_cast<unsigned long long>(ps),
+    log("%3us shaders: +%llu VS, +%llu PS, +%llu CS, +%llu layouts | new pipelines %llu (unknown shaders %llu, made at a "
+      "reused address %llu) | totals%s", seconds, static_cast<unsigned long long>(vs), static_cast<unsigned long long>(ps),
+      static_cast<unsigned long long>(cs),
       static_cast<unsigned long long>(layouts), static_cast<unsigned long long>(pipelines),
       static_cast<unsigned long long>(unknown), static_cast<unsigned long long>(g_replaced.load(std::memory_order_relaxed)),
       versions);

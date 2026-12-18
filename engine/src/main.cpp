@@ -75,6 +75,9 @@ namespace {
         nier::hookFixedState(hooked[i]);
         nier::hookBindings(hooked[0]);
       }
+
+      if (i == 2u)
+        nier::hookDispatch(hooked[i]);
     }
 
     nier::startReporter(hooked, 3);

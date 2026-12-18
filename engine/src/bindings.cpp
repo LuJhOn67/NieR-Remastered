@@ -1,4 +1,5 @@
 #include "bindings.h"
+#include "shaders.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -64,6 +65,7 @@ namespace nier {
 
     struct Census {
       uint64_t draws = 0;
+      uint64_t dispatches = 0, csUnknown = 0, uavs = 0, uavMissing = 0;
       uint64_t ready = 0;                            // draws with PSO, buffers and targets on the DX12 side
       uint64_t drawMiss[DmCount] = { };
       uint64_t refs[CatCount] = { };
@@ -394,6 +396,14 @@ namespace nier {
         static_cast<unsigned long long>(g_census.draws));
       lines.push_back(buf);
 
+      if (g_census.dispatches) {
+        snprintf(buf, sizeof(buf), "  compute: %llu dispatches (CS bytecode unknown %llu), UAV bindings %llu (without DX12 copy %llu); "
+          "their CB / SRV / sampler bindings are counted below", static_cast<unsigned long long>(g_census.dispatches),
+          static_cast<unsigned long long>(g_census.csUnknown), static_cast<unsigned long long>(g_census.uavs),
+          static_cast<unsigned long long>(g_census.uavMissing));
+        lines.push_back(buf);
+      }
+
       for (uint32_t c = 0; c < CatCount; c++) {
         int n = snprintf(buf, sizeof(buf), "  %-7s %7llu bindings, %5zu objects |", CategoryName[c],
           static_cast<unsigned long long>(g_census.refs[c]), g_census.distinct[c].size());
@@ -608,6 +618,77 @@ namespace nier {
     }
 
     drawPathCopy(field<ID3D11DeviceContext*>(ctx, 8), from.Get(), to.Get(), rect);
+  }
+
+
+  void bindCensusDispatch(const void* computeCtx) {
+    if (!g_frame || !computeCtx || !g_armed || *reinterpret_cast<const volatile uint64_t*>(g_frame) != g_censusFrame)
+      return;
+
+    // The compute context has no state cache: it binds straight to D3D11 (FINDINGS: Hw compute context), so read it back
+    auto d3d = field<ID3D11DeviceContext*>(computeCtx, 8);
+
+    if (!d3d)
+      return;
+
+    ComPtr<ID3D11ComputeShader> cs;
+    d3d->CSGetShader(&cs, nullptr, nullptr);
+    ID3D11Buffer* cbs[14] = { };
+    ID3D11ShaderResourceView* srvs[32] = { };
+    ID3D11SamplerState* samplers[16] = { };
+    ID3D11UnorderedAccessView* uavs[8] = { };
+    d3d->CSGetConstantBuffers(0, 14, cbs);
+    d3d->CSGetShaderResources(0, 32, srvs);
+    d3d->CSGetSamplers(0, 16, samplers);
+    d3d->CSGetUnorderedAccessViews(0, 8, uavs);
+    std::lock_guard lock(g_lock);
+    g_d3d = d3d;                                  // read-backs of buffers it finds go through this context
+    g_census.dispatches++;
+
+    if (!computeShaderKnown(cs.Get()))
+      g_census.csUnknown++;
+
+    for (auto& b : cbs) { count(CatCb, b); if (b) b->Release(); }
+    for (auto& v : srvs) { count(CatSrv, v); if (v) v->Release(); }
+    for (auto& s : samplers) { count(CatSampler, s); if (s) s->Release(); }
+
+    for (auto& u : uavs) {
+      if (!u)
+        continue;
+
+      ComPtr<ID3D11Resource> res;
+      u->GetResource(&res);
+      u->Release();
+      DxCopy copy;
+      g_census.uavs++;
+
+      // Like render targets: a GPU-written resource gets its DX12 copy during the census
+      if (!res || (dx12FindCopy(BindKind::GpuResource, res.Get(), copy) != DxFind::Ok && !dx12EnsureGpuResource(res.Get())))
+        g_census.uavMissing++;
+    }
+  }
+
+
+  namespace {
+    constexpr uint32_t DispatchSlot = 29u;      // Compute vf29 Dispatch(ctx, {x, y, z, ?, fence*})
+    using DispatchFn = int(__fastcall*)(void* ctx, const uint32_t* desc);
+    DispatchFn g_dispatch = nullptr;
+
+    int __fastcall dispatchHook(void* ctx, const uint32_t* desc) {
+      bindCensusDispatch(ctx);
+      return g_dispatch(ctx, desc);
+    }
+  }
+
+
+  void hookDispatch(HookedClass& compute) {
+    if (!compute.original || compute.vtable.count <= DispatchSlot)
+      return;
+
+    g_dispatch = reinterpret_cast<DispatchFn>(compute.original[DispatchSlot]);
+
+    if (patchSlot(compute, DispatchSlot, reinterpret_cast<void*>(&dispatchHook)))
+      log("typed hooks: Compute vf29 (dispatch)");
   }
 
 

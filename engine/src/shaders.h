@@ -9,6 +9,7 @@ namespace nier {
   //        game element (16 bytes): +0 u16 slot, +2 u16 offset, +4 int format index, +8 int semantic, +0xC u8 index
   //   vf23 CreateVertexShader(device, hwVS, desc {+8 bytecode, +0x10 size})  impl {ID3D11VertexShader*, ...} at hwVS+8
   //   vf24 CreatePixelShader(device, hwPS, bytecode, size)                   impl {ID3D11PixelShader*} at hwPS+8
+  //   vf25 CreateComputeShader(device, &block, bytecode, size)               block {ID3D11ComputeShader*}
   // The DXBC bytecode and the input layouts are kept, keyed by impl (what the context state cache points to).
   void hookShaders(HookedClass& device);
 
@@ -17,6 +18,9 @@ namespace nier {
   // 5 patches): each new combination is sent to the DX12 side, which builds the full pipeline state object.
   // Returns the combination's key for dx12FindPipeline.
   uint64_t notePipeline(const void* vsImpl, const void* psImpl, const void* layoutImpl, void* ctx, uint32_t hwType);
+
+  // The compute shader's DXBC was seen at creation (key: the ID3D11ComputeShader*)
+  bool computeShaderKnown(const void* cs);
 
   void reportShaders(uint32_t seconds);
 

@@ -44,6 +44,10 @@ namespace nier {
   void bindCensusClear(const void* ctx, const uint32_t* desc);
   // Render thread, Context vf18 (copy of a bound render target into another target): recorded on the census frame
   void bindCensusCopy(const void* ctx, const void* dst, int index, const int* rect);
+  // Compute context vf29 (Dispatch): on the census frame its D3D11 compute state is counted like a draw's bindings
+  void bindCensusDispatch(const void* computeCtx);
+  // Compute context dispatch hook (vf29)
+  void hookDispatch(HookedClass& compute);
   void reportBindings(uint32_t seconds);
 
 }
