@@ -61,7 +61,7 @@ namespace nier {
     // Census draws by target set (RT count, first RT format, DSV format, viewport size): where the passes are
     std::unordered_map<uint64_t, uint64_t>          g_targetSets;
     uint64_t                                        g_recorded = 0, g_skipped[SkipCount] = { };
-    uint64_t                                        g_clears = 0, g_clearsSkipped = 0, g_copies = 0, g_copiesSkipped = 0;
+    uint64_t                                        g_clears = 0, g_clearsSkipped = 0, g_copies = 0, g_copiesSkipped = 0, g_scissorEmpty = 0;
     enum DispatchSkip : uint32_t { DsNoList, DsShader, DsPso, DsTables, DsFeedback, DsCount };
     const char* const DispatchSkipName[DsCount] = { "no open command list", "CS bytecode unknown", "no compute PSO",
       "tables not built", "reads a copy it writes" };
@@ -485,6 +485,8 @@ namespace nier {
       bool isFloat = float32(c.format);
       uint64_t pixels = uint64_t(c.width) * c.height, same = 0, gameCovered = 0, oursCovered = 0;
       float maxDiff = 0.0f;
+      UINT x0 = c.width, y0 = c.height, x1 = 0, y1 = 0;
+      uint64_t oursNearer = 0;
 
       for (UINT y = 0; y < c.height; y++) {
         auto ourRow = static_cast<const uint8_t*>(p) + c.footprint.Offset + size_t(y) * c.footprint.Footprint.RowPitch;
@@ -498,6 +500,11 @@ namespace nier {
           float diff = std::fabs(da - db);
 
           same += diff <= 1e-4f;
+
+          if (diff > 1e-4f) {
+            x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y);
+            oursNearer += db < da;
+          }
           maxDiff = std::max(maxDiff, diff);
           gameCovered += da != c.clear;
           oursCovered += db != c.clear;
@@ -510,6 +517,10 @@ namespace nier {
         "ours %.2f%% (clear %.0f), copied at %s", c.width, c.height, uint32_t(c.format), c.sub, c.draws, 100.0 * double(same) / double(pixels),
         double(maxDiff), 100.0 * double(gameCovered) / double(pixels), 100.0 * double(oursCovered) / double(pixels), double(c.clear),
         c.endedBy);
+
+      if (same < pixels)   // where the differing pixels are, and which side is in front there
+        log("      differing pixels in x %u-%u, y %u-%u; ours in front in %.1f%% of them", x0, x1, y0, y1,
+          100.0 * double(oursNearer) / double(pixels - same));
     }
 
   }
@@ -522,7 +533,7 @@ namespace nier {
     g_targetSets.clear();
     g_heapsList = 0;
     g_recorded = 0;
-    g_clears = g_clearsSkipped = g_copies = g_copiesSkipped = 0;
+    g_clears = g_clearsSkipped = g_copies = g_copiesSkipped = g_scissorEmpty = 0;
     g_dispatches = 0;
     std::memset(g_dispatchSkipped, 0, sizeof(g_dispatchSkipped));
     std::memset(g_skipped, 0, sizeof(g_skipped));
@@ -957,8 +968,12 @@ namespace nier {
       n = 1;
       d3d->RSGetScissorRects(&n, &r);
 
-      if (n)
-        scissor = r;
+      if (!n) {
+        r = { };            // scissor on with no rectangle: D3D11 draws nothing, so do we
+      }
+
+      scissor = r;
+      g_scissorEmpty += r.right <= r.left || r.bottom <= r.top;
     }
 
     ComPtr<ID3D11DepthStencilState> dss;
@@ -1022,6 +1037,7 @@ namespace nier {
     addf(line, sizeof(line), len, "  draws on DX12 (every pass): %llu recorded, game clears %llu recorded / %llu skipped, "
       "target copies %llu recorded / %llu skipped", static_cast<unsigned long long>(g_recorded), static_cast<unsigned long long>(g_clears),
       static_cast<unsigned long long>(g_clearsSkipped), static_cast<unsigned long long>(g_copies), static_cast<unsigned long long>(g_copiesSkipped));
+    addf(line, sizeof(line), len, ", draws with an empty scissor %llu", static_cast<unsigned long long>(g_scissorEmpty));
 
     addf(line, sizeof(line), len, ", dispatches %llu recorded", static_cast<unsigned long long>(g_dispatches));
 
