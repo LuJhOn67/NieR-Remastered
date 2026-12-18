@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <mutex>
 
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -19,9 +20,13 @@ namespace nier {
   // Any thread: keeps `resource` alive until the GPU has finished every frame submitted so far
   void frameRetire(Microsoft::WRL::ComPtr<ID3D12Resource> resource);
 
-  // The current frame's open command list, null if none is open or this is not the render thread
-  ID3D12GraphicsCommandList* frameList();
-  uint32_t frameThread();   // the thread that opens and submits the frame lists (0 before the first frame)
+  // The current frame's open command list with its lock held (list null if none is open or the queue stopped).
+  // The game draws on a worker thread while frames change on its main thread: whoever records holds this lock.
+  struct FrameList {
+    std::unique_lock<std::mutex> lock;
+    ID3D12GraphicsCommandList*   list = nullptr;
+  };
+  FrameList frameList();
   // Render thread: the fence value the open frame signals once the GPU has run it. Any thread: frameDone(v) = it has
   uint64_t frameFence();
   bool frameDone(uint64_t value);

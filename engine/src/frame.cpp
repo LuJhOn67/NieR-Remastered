@@ -32,6 +32,7 @@ namespace nier {
     Slot                               g_slots[FrameSlots];
     uint32_t                           g_slot = 0;
     bool                               g_open = false;
+    std::mutex                         g_listLock;     // g_list and g_open: frame changes vs. recording threads
 
     std::mutex                          g_pendingLock;
     std::vector<ComPtr<ID3D12Resource>> g_pending;      // retired since the current frame began
@@ -195,6 +196,8 @@ namespace nier {
     if (::GetCurrentThreadId() != g_thread)
       g_otherThread.fetch_add(1, std::memory_order_relaxed);
 
+    std::lock_guard listLock(g_listLock);
+
     if (g_open)
       submit();
 
@@ -233,11 +236,6 @@ namespace nier {
   }
 
 
-  uint32_t frameThread() {
-    return g_thread;
-  }
-
-
   uint64_t frameFence() {
     return g_fenceValue + 1u;
   }
@@ -258,9 +256,18 @@ namespace nier {
   }
 
 
-  ID3D12GraphicsCommandList* frameList() {
-    // thread first: g_open is only safe to read on the render thread
-    return ::GetCurrentThreadId() == g_thread && g_open && !g_failed.load(std::memory_order_relaxed) ? g_list.Get() : nullptr;
+  FrameList frameList() {
+    FrameList out;
+
+    if (!g_ready.load(std::memory_order_acquire))
+      return out;
+
+    out.lock = std::unique_lock(g_listLock);
+
+    if (g_open && !g_failed.load(std::memory_order_relaxed))
+      out.list = g_list.Get();
+
+    return out;
   }
 
 

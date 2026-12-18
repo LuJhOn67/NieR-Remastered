@@ -34,8 +34,8 @@ namespace nier {
     constexpr size_t IndexBufferImpl = 0x148, IndexStart = 0x150;
     constexpr UINT   DsvSlots = 64u;
 
-    enum Skip : uint32_t { SkipNoList, SkipThread, SkipKind, SkipTables, SkipPso, SkipTarget, SkipBuffer, SkipCount };
-    const char* const SkipName[SkipCount] = { "no open command list", "drawn on another thread than the frame list's", "indirect / patch draw", "tables not built",
+    enum Skip : uint32_t { SkipNoList, SkipKind, SkipTables, SkipPso, SkipTarget, SkipBuffer, SkipCount };
+    const char* const SkipName[SkipCount] = { "no open command list", "indirect / patch draw", "tables not built",
       "no PSO", "depth target without copy", "buffer without copy" };
 
     // Render thread, census frame
@@ -360,20 +360,9 @@ namespace nier {
       return;
 
     auto device = dx12Device();
-    auto list = frameList();
+    auto frame = frameList();   // held to the end: the game's main thread may change frames meanwhile
+    auto list = frame.list;
     auto skip = [](Skip s) { g_skipped[s]++; };
-
-    if (device && !list && frameThread() && frameThread() != ::GetCurrentThreadId()) {
-      static bool told = false;
-
-      if (!told) {
-        told = true;
-        log("dx12 draw path: the game draws on thread %lu, our frame list is opened on thread %lu", ::GetCurrentThreadId(),
-          frameThread());
-      }
-
-      return skip(SkipThread);
-    }
 
     if (!device || !list)
       return skip(SkipNoList);
@@ -526,7 +515,8 @@ namespace nier {
 
   void drawPathEnd(ID3D11DeviceContext* d3d) {
     auto device = dx12Device();
-    auto list = frameList();
+    auto frame = frameList();
+    auto list = frame.list;
 
     // The pass ran to the end of the census frame: copy now (our list of that frame is still open only if no new
     // frame began; otherwise the copy lands in the next frame's list, after the census frame's draws)
