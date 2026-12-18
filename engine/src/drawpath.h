@@ -15,7 +15,9 @@ namespace nier {
   // shortcut: census frame only and shadow map draws only; the other passes and every frame come next.
   void drawPathBegin();
   // Render thread, census frame, bindings lock held. slot / desc / instances as bindCensusDraw has them
-  void drawPathDraw(const void* ctx, ID3D11DeviceContext* d3d, uint64_t pso, uint32_t slot, const int* desc,
+  // ready = the census found everything this draw needs on DX12. Every census draw comes here: one that is not
+  // recorded but draws onto the compared depth target ends the comparison before it
+  void drawPathDraw(const void* ctx, ID3D11DeviceContext* d3d, bool ready, uint64_t pso, uint32_t slot, const int* desc,
     uint32_t instances, const TableHandles tables[2]);
   // Render thread, first draw of the next frame on the census context: copies the target if its pass ran to the end
   void drawPathEnd(ID3D11DeviceContext* d3d);

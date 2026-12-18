@@ -564,8 +564,8 @@ namespace nier {
       tables[s] = tablesDraw(s, b);   // after count: objects it just registered translate too
     }
 
-    if (checkDraw(ctx, pso))
-      drawPathDraw(ctx, g_d3d, pso, slot, desc, instances, tables);
+    bool ready = checkDraw(ctx, pso);
+    drawPathDraw(ctx, g_d3d, ready, pso, slot, desc, instances, tables);
   }
 
 

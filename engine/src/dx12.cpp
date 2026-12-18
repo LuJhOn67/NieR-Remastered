@@ -97,8 +97,10 @@ namespace nier {
     ComPtr<ID3D12Resource>                        g_ring;
     uint8_t*                                      g_ringCpu = nullptr;
     std::atomic<bool>                             g_ringReady;
-    std::atomic<uint64_t>                         g_ringHead;     // bytes used in the current segment
-    std::atomic<uint32_t>                         g_ringFrame;
+    // Current frame << 32 | bytes used in its segment, one atomic: a write that races a frame change still gets a
+    // matching (segment, offset) pair. shortcut: 4 GB of writes in one frame would carry into the frame bits.
+    std::atomic<uint64_t>                         g_ringPos;
+    std::atomic<uint64_t>                         g_dynLate;      // writes that finished after their frame ended
     std::mutex                                    g_dynamicLock;
     std::unordered_map<const void*, DynamicVersion> g_dynamicLatest;   // g_dynamicLock
     constexpr uint32_t                            ShadowMax = 65536u;
@@ -777,14 +779,15 @@ namespace nier {
     LARGE_INTEGER t0, t1;
     ::QueryPerformanceCounter(&t0);
     uint64_t aligned = ringSpan(size, elementAlign);
-    uint64_t offset = g_ringHead.fetch_add(aligned, std::memory_order_relaxed);
+    uint64_t ring = g_ringPos.fetch_add(aligned, std::memory_order_relaxed);
+    uint64_t offset = ring & 0xFFFFFFFFu;
+    uint32_t frame = uint32_t(ring >> 32);
 
     if (offset + aligned > RingSegment) {
       g_dynOverflow.fetch_add(1, std::memory_order_relaxed);
       return;
     }
 
-    uint32_t frame = g_ringFrame.load(std::memory_order_relaxed);
     uint64_t at = uint64_t(frame % RingFrames) * RingSegment + offset;
     uint64_t copied = 0;
 
@@ -806,6 +809,9 @@ namespace nier {
       v.size = size;
       v.frame = frame;
 
+      if (uint32_t(g_ringPos.load(std::memory_order_relaxed) >> 32) != frame)
+        g_dynLate.fetch_add(1, std::memory_order_relaxed);   // another thread changed frames meanwhile
+
       if (count == 1u && ranges[0].offset == 0u && ranges[0].size >= size && size <= ShadowMax)
         v.shadow.assign(data, data + size);
     }
@@ -818,20 +824,20 @@ namespace nier {
 
 
   void dx12FrameEnd() {
-    uint64_t used = g_ringHead.load(std::memory_order_relaxed);
+    uint64_t ring = g_ringPos.load(std::memory_order_relaxed);
+    uint64_t used = ring & 0xFFFFFFFFu;
     uint64_t peak = g_dynPeak.load(std::memory_order_relaxed);
 
     while (used > peak && !g_dynPeak.compare_exchange_weak(peak, used)) {
     }
 
     // The next segment is written only once the GPU finished the frame that last used it
-    uint32_t next = g_ringFrame.load(std::memory_order_relaxed) + 1u;
+    uint32_t next = uint32_t(ring >> 32) + 1u;
 
     if (g_ringReady.load(std::memory_order_acquire))
       frameNext(g_device.Get(), g_rootSignature.Get(), next);
 
-    g_ringHead.store(0, std::memory_order_relaxed);
-    g_ringFrame.store(next, std::memory_order_relaxed);
+    g_ringPos.store(uint64_t(next) << 32, std::memory_order_relaxed);
     g_dynFrames.fetch_add(1, std::memory_order_relaxed);
   }
 
@@ -882,7 +888,7 @@ namespace nier {
         auto fresh = [&] {
           auto it = g_dynamicLatest.find(key);
 
-          if (it == g_dynamicLatest.end() || g_ringFrame.load(std::memory_order_relaxed) - it->second.frame >= RingFrames)
+          if (it == g_dynamicLatest.end() || uint32_t(g_ringPos.load(std::memory_order_relaxed) >> 32) - it->second.frame >= RingFrames)
             return false;
 
           out.resource = g_ring;
@@ -1029,7 +1035,7 @@ namespace nier {
 
     uint64_t writes = g_dynWrites.exchange(0), bytes = g_dynBytes.exchange(0), frames = g_dynFrames.exchange(0);
     uint64_t overflow = g_dynOverflow.exchange(0), early = g_dynEarly.exchange(0), ticks = g_dynTicks.exchange(0);
-    uint64_t peak = g_dynPeak.exchange(0), rewritten = g_dynRewritten.exchange(0);
+    uint64_t peak = g_dynPeak.exchange(0), rewritten = g_dynRewritten.exchange(0), late = g_dynLate.exchange(0);
 
     if (writes || overflow || early) {
       LARGE_INTEGER freq;
@@ -1040,11 +1046,11 @@ namespace nier {
         keys = g_dynamicLatest.size();
       }
       log("%3us dx12 dynamic ring: %llu writes, %.1f MB (%.2f MB / frame, peak frame %.2f MB of %llu), copy time %.2f ms, "
-        "%zu buffers, overflow %llu, before ring %llu, old constant buffers written again %llu", seconds, static_cast<unsigned long long>(writes),
+        "%zu buffers, overflow %llu, before ring %llu, old constant buffers written again %llu, finished after their frame ended %llu", seconds, static_cast<unsigned long long>(writes),
         double(bytes) / 1048576.0, frames ? double(bytes) / 1048576.0 / double(frames) : 0.0, double(peak) / 1048576.0,
         static_cast<unsigned long long>(RingSegment >> 20), double(ticks) * 1000.0 / double(freq.QuadPart), keys,
         static_cast<unsigned long long>(overflow), static_cast<unsigned long long>(early),
-        static_cast<unsigned long long>(rewritten));
+        static_cast<unsigned long long>(rewritten), static_cast<unsigned long long>(late));
     }
 
     uint64_t psoOk = g_psoOk.exchange(0), psoFailed = g_psoFailed.exchange(0);

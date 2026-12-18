@@ -34,8 +34,8 @@ namespace nier {
     constexpr size_t IndexBufferImpl = 0x148, IndexStart = 0x150;
     constexpr UINT   DsvSlots = 64u;
 
-    enum Skip : uint32_t { SkipNoList, SkipKind, SkipTables, SkipPso, SkipTarget, SkipBuffer, SkipCount };
-    const char* const SkipName[SkipCount] = { "no open command list", "indirect / patch draw", "tables not built",
+    enum Skip : uint32_t { SkipNotReady, SkipNoList, SkipKind, SkipTables, SkipPso, SkipTarget, SkipBuffer, SkipCount };
+    const char* const SkipName[SkipCount] = { "not ready on DX12", "no open command list", "indirect / patch draw", "tables not built",
       "no PSO", "depth target without copy", "buffer without copy" };
 
     // Render thread, census frame
@@ -61,6 +61,7 @@ namespace nier {
       ComPtr<ID3D12Resource>  readback;         // our side
       D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = { };
       uint64_t                fence = 0;        // our frame that holds the copy
+      const char*             endedBy = "the end of the census frame";
     };
     Compare g_cmp;
     std::atomic<bool> g_waiting{ false };        // drawPathEnd ran, the game's copy is not read yet
@@ -338,7 +339,7 @@ namespace nier {
   }
 
 
-  void drawPathDraw(const void* ctx, ID3D11DeviceContext* d3d, uint64_t pso, uint32_t slot, const int* desc,
+  void drawPathDraw(const void* ctx, ID3D11DeviceContext* d3d, bool ready, uint64_t pso, uint32_t slot, const int* desc,
       uint32_t instances, const TableHandles tables[2]) {
     auto fixed = currentFixedState(const_cast<void*>(ctx));
 
@@ -355,9 +356,30 @@ namespace nier {
     // Shadow map draws: a depth target and nothing else, or with one R32_FLOAT colour target (NieR's shadow maps:
     // 1024x1024 R32_FLOAT + D32_FLOAT in the boot census)
     bool colour = fixed && fixed->numRenderTargets == 1u && fixed->rtvFormats[0] == DXGI_FORMAT_R32_FLOAT;
+    bool shadow = fixed && fixed->dsvFormat && d3d && (fixed->numRenderTargets == 0u || colour);
 
-    if (!fixed || !fixed->dsvFormat || !d3d || !(fixed->numRenderTargets == 0u || colour))
+    // A draw we do not record (another pass, or not ready) onto the compared depth target: copy both sides first,
+    // or the game's copy would hold depth ours never drew
+    if ((!shadow || !ready) && g_cmp.game && !g_cmp.captured && fixed && fixed->dsvFormat && d3d) {
+      ComPtr<ID3D11DepthStencilView> v;
+      d3d->OMGetRenderTargets(0, nullptr, &v);
+
+      if (v.Get() == g_cmp.dsv) {
+        auto frame = frameList();
+        auto device = dx12Device();
+
+        if (device && frame.list) {
+          capture(device, frame.list, d3d);
+          g_cmp.endedBy = shadow ? "a shadow draw that was not ready" : "another pass drawing onto it";
+        }
+      }
+    }
+
+    if (!shadow)
       return;
+
+    if (!ready)
+      return void(g_skipped[SkipNotReady]++);
 
     auto device = dx12Device();
     auto frame = frameList();   // held to the end: the game's main thread may change frames meanwhile
@@ -437,8 +459,10 @@ namespace nier {
     // The compared target's pass ends at the first shadow map draw to another depth view
     if (!g_cmp.game)
       pickTarget(view.Get(), game.Get(), ours, clear);
-    else if (!g_cmp.captured && view.Get() != g_cmp.dsv)
+    else if (!g_cmp.captured && view.Get() != g_cmp.dsv) {
       capture(device, list, d3d);
+      g_cmp.endedBy = "a shadow draw to another depth target";
+    }
 
     D3D12_CPU_DESCRIPTOR_HANDLE dsv, rtv = { };
 
@@ -668,8 +692,9 @@ namespace nier {
     D3D12_RANGE none = { 0, 0 };
     c.readback->Unmap(0, &none);
     log("    target %ux%u format %u sub %u, %u draws: %.2f%% of pixels match (max difference %.6f); drawn on: game %.2f%%, "
-      "ours %.2f%% (clear %.0f)", c.width, c.height, uint32_t(c.format), c.sub, c.draws, 100.0 * double(same) / double(pixels),
-      double(maxDiff), 100.0 * double(gameCovered) / double(pixels), 100.0 * double(oursCovered) / double(pixels), double(c.clear));
+      "ours %.2f%% (clear %.0f), copied at %s", c.width, c.height, uint32_t(c.format), c.sub, c.draws, 100.0 * double(same) / double(pixels),
+      double(maxDiff), 100.0 * double(gameCovered) / double(pixels), 100.0 * double(oursCovered) / double(pixels), double(c.clear),
+      c.endedBy);
   }
 
 }
