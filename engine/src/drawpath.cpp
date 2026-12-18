@@ -47,7 +47,10 @@ namespace nier {
     std::unordered_map<uint64_t, uint64_t>          g_targetSets;
     uint64_t                                        g_recorded = 0, g_skipped[SkipCount] = { };
 
-    // The compared target: the first depth target drawn, copied on both sides when its pass ends
+    // A compared depth target: one of the first MaxCompared depth views drawn (scene depth, shadow cascades),
+    // copied on both sides when its pass ends
+    constexpr size_t MaxCompared = 4u;
+
     struct Compare {
       ComPtr<ID3D11Resource>  game;
       ComPtr<ID3D12Resource>  ours;
@@ -62,15 +65,26 @@ namespace nier {
       D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = { };
       uint64_t                fence = 0;        // our frame that holds the copy
       const char*             endedBy = "the end of the census frame";
+      std::vector<uint8_t>    gameBytes;        // width * 4 bytes per row, once the game's copy is read
+      bool                    read = false;
     };
-    Compare g_cmp;
+    std::vector<Compare> g_cmps;
+    const void*          g_lastDsv = nullptr;   // depth view of the last recorded draw
+
+    Compare* cmpOf(const void* dsv) {
+      for (auto& c : g_cmps) {
+        if (c.dsv == dsv)
+          return &c;
+      }
+
+      return nullptr;
+    }
     std::atomic<bool> g_waiting{ false };        // drawPathEnd ran, the game's copy is not read yet
     std::string       g_line;                    // its counts line
 
     // Handed to the reporter thread
     std::mutex             g_outLock;
-    std::vector<uint8_t>   g_gameBytes;          // width * 4 bytes per row
-    Compare                g_out;
+    std::vector<Compare>   g_out;
     LARGE_INTEGER          g_outTime = { };
     bool                   g_outReady = false;
     std::vector<char>      g_summary;            // counts line of the census that made it
@@ -209,9 +223,10 @@ namespace nier {
 
     // Copies the compared target on both sides (its pass just ended): DX12 into a readback buffer, D3D11 into a
     // staging texture read on the next frame
-    void capture(ID3D12Device* device, ID3D12GraphicsCommandList* list, ID3D11DeviceContext* d3d) {
-      Compare& c = g_cmp;
+    void capture(Compare& c, const char* endedBy, ID3D12Device* device, ID3D12GraphicsCommandList* list,
+        ID3D11DeviceContext* d3d) {
       c.captured = true;
+      c.endedBy = endedBy;
 
       if (!fourBytes(c.format))
         return;
@@ -269,9 +284,9 @@ namespace nier {
       c.stagingCtx = d3d;
     }
 
-    // The first depth target this census draws to becomes the compared one
+    // A depth target this census draws to becomes a compared one
     void pickTarget(ID3D11DepthStencilView* view, ID3D11Resource* game, const DxCopy& ours, float clear) {
-      Compare& c = g_cmp;
+      Compare c;
       ComPtr<ID3D11Texture2D> tex;
 
       if (FAILED(game->QueryInterface(IID_PPV_ARGS(&tex))))
@@ -300,6 +315,7 @@ namespace nier {
       c.height = std::max(td.Height >> mip, 1u);
       c.format = td.Format;
       c.clear = clear;
+      g_cmps.push_back(std::move(c));
     }
 
     UINT countOf(uint32_t type, int prims) {
@@ -324,6 +340,58 @@ namespace nier {
       }
     }
 
+    // One compared target: both copies are in, count the pixels that match
+    void compare(Compare& c) {
+      const auto& game = c.gameBytes;
+
+      if (!fourBytes(c.format) || game.empty() || !c.readback) {
+        log("    target %ux%u format %u, %u draws: NOT compared (format or copy failed)", c.width, c.height, uint32_t(c.format), c.draws);
+        return;
+      }
+
+      if (!frameDone(c.fence)) {
+        log("    target %ux%u: NOT compared, our frame with the copy never finished (graphics queue stopped?)", c.width, c.height);
+        return;
+      }
+
+      void* p = nullptr;
+      D3D12_RANGE all = { 0, SIZE_T(c.footprint.Footprint.RowPitch) * c.height };
+
+      if (FAILED(c.readback->Map(0, &all, &p))) {
+        log("    target %ux%u: our readback could not be mapped", c.width, c.height);
+        return;
+      }
+
+      bool isFloat = float32(c.format);
+      uint64_t pixels = uint64_t(c.width) * c.height, same = 0, gameCovered = 0, oursCovered = 0;
+      float maxDiff = 0.0f;
+
+      for (UINT y = 0; y < c.height; y++) {
+        auto ourRow = static_cast<const uint8_t*>(p) + c.footprint.Offset + size_t(y) * c.footprint.Footprint.RowPitch;
+        auto gameRow = game.data() + size_t(y) * c.width * 4u;
+
+        for (UINT x = 0; x < c.width; x++) {
+          uint32_t a, b;
+          std::memcpy(&a, gameRow + x * 4u, 4);
+          std::memcpy(&b, ourRow + x * 4u, 4);
+          float da = depthOf(a, isFloat), db = depthOf(b, isFloat);
+          float diff = std::fabs(da - db);
+
+          same += diff <= 1e-4f;
+          maxDiff = std::max(maxDiff, diff);
+          gameCovered += da != c.clear;
+          oursCovered += db != c.clear;
+        }
+      }
+
+      D3D12_RANGE none = { 0, 0 };
+      c.readback->Unmap(0, &none);
+      log("    target %ux%u format %u sub %u, %u draws: %.2f%% of pixels match (max difference %.6f); drawn on: game %.2f%%, "
+        "ours %.2f%% (clear %.0f), copied at %s", c.width, c.height, uint32_t(c.format), c.sub, c.draws, 100.0 * double(same) / double(pixels),
+        double(maxDiff), 100.0 * double(gameCovered) / double(pixels), 100.0 * double(oursCovered) / double(pixels), double(c.clear),
+        c.endedBy);
+    }
+
   }
 
 
@@ -334,7 +402,8 @@ namespace nier {
     g_heapsSet = false;
     g_recorded = 0;
     std::memset(g_skipped, 0, sizeof(g_skipped));
-    g_cmp = Compare();      // the last census's copies: its frame finished long ago
+    g_cmps.clear();         // the last census's copies: its frame finished long ago
+    g_lastDsv = nullptr;
     g_waiting = false;      // a result still waiting for the game's GPU is dropped
   }
 
@@ -360,18 +429,17 @@ namespace nier {
 
     // A draw we do not record (another pass, or not ready) onto the compared depth target: copy both sides first,
     // or the game's copy would hold depth ours never drew
-    if ((!shadow || !ready) && g_cmp.game && !g_cmp.captured && fixed && fixed->dsvFormat && d3d) {
+    if ((!shadow || !ready) && !g_cmps.empty() && fixed && fixed->dsvFormat && d3d) {
       ComPtr<ID3D11DepthStencilView> v;
       d3d->OMGetRenderTargets(0, nullptr, &v);
+      Compare* c = cmpOf(v.Get());
 
-      if (v.Get() == g_cmp.dsv) {
+      if (c && !c->captured) {
         auto frame = frameList();
         auto device = dx12Device();
 
-        if (device && frame.list) {
-          capture(device, frame.list, d3d);
-          g_cmp.endedBy = shadow ? "a shadow draw that was not ready" : "another pass drawing onto it";
-        }
+        if (device && frame.list)
+          capture(*c, shadow ? "a shadow draw that was not ready" : "another pass drawing onto it", device, frame.list, d3d);
       }
     }
 
@@ -456,12 +524,15 @@ namespace nier {
     auto func = fixed->depth.DepthFunc;
     float clear = func == D3D12_COMPARISON_FUNC_GREATER || func == D3D12_COMPARISON_FUNC_GREATER_EQUAL ? 0.0f : 1.0f;
 
-    // The compared target's pass ends at the first shadow map draw to another depth view
-    if (!g_cmp.game)
-      pickTarget(view.Get(), game.Get(), ours, clear);
-    else if (!g_cmp.captured && view.Get() != g_cmp.dsv) {
-      capture(device, list, d3d);
-      g_cmp.endedBy = "a shadow draw to another depth target";
+    // A compared target's pass ends when the recorded draws move on to another depth view
+    if (view.Get() != g_lastDsv) {
+      if (Compare* last = cmpOf(g_lastDsv); last && !last->captured)
+        capture(*last, "a draw to another depth target", device, list, d3d);
+
+      g_lastDsv = view.Get();
+
+      if (!cmpOf(view.Get()) && g_cmps.size() < MaxCompared)
+        pickTarget(view.Get(), game.Get(), ours, clear);
     }
 
     D3D12_CPU_DESCRIPTOR_HANDLE dsv, rtv = { };
@@ -532,8 +603,8 @@ namespace nier {
 
     g_recorded++;
 
-    if (view.Get() == g_cmp.dsv)
-      g_cmp.draws++;
+    if (Compare* c = cmpOf(view.Get()); c && !c->captured)
+      c->draws++;
   }
 
 
@@ -544,8 +615,10 @@ namespace nier {
 
     // The pass ran to the end of the census frame: copy now (our list of that frame is still open only if no new
     // frame began; otherwise the copy lands in the next frame's list, after the census frame's draws)
-    if (g_cmp.game && !g_cmp.captured && device && list && d3d)
-      capture(device, list, d3d);
+    for (auto& c : g_cmps) {
+      if (!c.captured && device && list && d3d)
+        capture(c, "the end of the census frame", device, list, d3d);
+    }
 
     char line[700];
     int len = snprintf(line, sizeof(line), "  first pass on DX12 (shadow map draws): %llu recorded", static_cast<unsigned long long>(g_recorded));
@@ -581,25 +654,27 @@ namespace nier {
     if (!g_waiting)
       return;
 
-    std::vector<uint8_t> bytes;
-    Compare& c = g_cmp;
+    for (auto& c : g_cmps) {
+      if (c.read || !c.staging)
+        continue;
 
-    if (c.staging) {
       if (d3d != c.stagingCtx)
         return;
 
-      // Never stall the game: the copy is read once the game's GPU is past it
+      // Never stall the game: a copy is read once the game's GPU is past it
       D3D11_MAPPED_SUBRESOURCE m;
       HRESULT hr = d3d->Map(c.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
 
       if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
         return;
 
+      c.read = true;
+
       if (SUCCEEDED(hr)) {
-        bytes.resize(size_t(c.width) * c.height * 4u);
+        c.gameBytes.resize(size_t(c.width) * c.height * 4u);
 
         for (UINT y = 0; y < c.height; y++)
-          std::memcpy(bytes.data() + size_t(y) * c.width * 4u, static_cast<const uint8_t*>(m.pData) + size_t(y) * m.RowPitch,
+          std::memcpy(c.gameBytes.data() + size_t(y) * c.width * 4u, static_cast<const uint8_t*>(m.pData) + size_t(y) * m.RowPitch,
             size_t(c.width) * 4u);
 
         d3d->Unmap(c.staging.Get(), 0);
@@ -610,16 +685,15 @@ namespace nier {
     std::lock_guard lock(g_outLock);
     g_summary.assign(g_line.begin(), g_line.end());
     g_summary.push_back('\0');
-    g_gameBytes = std::move(bytes);
-    g_out = c;
+    g_out = std::move(g_cmps);
+    g_cmps.clear();
     g_outReady = true;
     ::QueryPerformanceCounter(&g_outTime);
   }
 
 
   void drawPathReport() {
-    Compare c;
-    std::vector<uint8_t> game;
+    std::vector<Compare> cmps;
     std::vector<char> summary;
     {
       std::lock_guard lock(g_outLock);
@@ -633,68 +707,23 @@ namespace nier {
 
       bool late = now.QuadPart - g_outTime.QuadPart > 10 * freq.QuadPart;
 
-      if (g_out.readback && !frameDone(g_out.fence) && !late)
-        return;                                   // our GPU has not run the census frame yet
+      for (const auto& c : g_out) {
+        if (c.readback && !frameDone(c.fence) && !late)
+          return;                                 // our GPU has not run the census frame yet
+      }
 
       g_outReady = false;
-      c = g_out;
-      game.swap(g_gameBytes);
+      cmps.swap(g_out);
       summary.swap(g_summary);
     }
 
     log("%s", summary.data());
 
-    if (!c.game) {
+    if (cmps.empty())
       log("    no shadow map draw was recorded: nothing compared");
-      return;
-    }
 
-    if (!fourBytes(c.format) || game.empty() || !c.readback) {
-      log("    target %ux%u format %u, %u draws: NOT compared (format or copy failed)", c.width, c.height, uint32_t(c.format), c.draws);
-      return;
-    }
-
-    if (!frameDone(c.fence)) {
-      log("    target %ux%u: NOT compared, our frame with the copy never finished (graphics queue stopped?)", c.width, c.height);
-      return;
-    }
-
-    void* p = nullptr;
-    D3D12_RANGE all = { 0, SIZE_T(c.footprint.Footprint.RowPitch) * c.height };
-
-    if (FAILED(c.readback->Map(0, &all, &p))) {
-      log("    target %ux%u: our readback could not be mapped", c.width, c.height);
-      return;
-    }
-
-    bool isFloat = float32(c.format);
-    uint64_t pixels = uint64_t(c.width) * c.height, same = 0, gameCovered = 0, oursCovered = 0;
-    float maxDiff = 0.0f;
-
-    for (UINT y = 0; y < c.height; y++) {
-      auto ourRow = static_cast<const uint8_t*>(p) + c.footprint.Offset + size_t(y) * c.footprint.Footprint.RowPitch;
-      auto gameRow = game.data() + size_t(y) * c.width * 4u;
-
-      for (UINT x = 0; x < c.width; x++) {
-        uint32_t a, b;
-        std::memcpy(&a, gameRow + x * 4u, 4);
-        std::memcpy(&b, ourRow + x * 4u, 4);
-        float da = depthOf(a, isFloat), db = depthOf(b, isFloat);
-        float diff = std::fabs(da - db);
-
-        same += diff <= 1e-4f;
-        maxDiff = std::max(maxDiff, diff);
-        gameCovered += da != c.clear;
-        oursCovered += db != c.clear;
-      }
-    }
-
-    D3D12_RANGE none = { 0, 0 };
-    c.readback->Unmap(0, &none);
-    log("    target %ux%u format %u sub %u, %u draws: %.2f%% of pixels match (max difference %.6f); drawn on: game %.2f%%, "
-      "ours %.2f%% (clear %.0f), copied at %s", c.width, c.height, uint32_t(c.format), c.sub, c.draws, 100.0 * double(same) / double(pixels),
-      double(maxDiff), 100.0 * double(gameCovered) / double(pixels), 100.0 * double(oursCovered) / double(pixels), double(c.clear),
-      c.endedBy);
+    for (auto& c : cmps)
+      compare(c);
   }
 
 }
