@@ -89,6 +89,7 @@ BC7 replacements of BC1/BC3 originals are supported; the game's sRGB choice is k
 - LodMod (`xinput1_4.dll`) does not load on the October 2026 update, so its settings do nothing there.
 - With the 4K AI texture pack from Nexus, some buildings turn black. Found by testing with and without the pack (the engine, ReShade and our own upscaled textures are not the cause). The file that does it is not found yet.
 - With our own upscaled textures, the desert ground can show one flat colour with a white band moving over it. Not fixed yet.
+  - **Possible solution (untested):** take the desert ground textures of our set out of `nier_textures` (move them to another folder) and play in the desert again. If the white band goes, those files are the cause. If it stays, the cause is not a texture (maybe a shader or a shadow).
 
 ## NieR Recomp engine (in development)
 
@@ -218,6 +219,7 @@ To try it, build it (see below) and copy `engine\build\dinput8.dll` next to `Nie
 - لا يعمل LodMod (`xinput1_4.dll`) مع تحديث أكتوبر 2026، فإعداداته بلا أثر هناك.
 - مع حزمة خامات 4K بالذكاء الاصطناعي من Nexus تظهر بعض المباني سوداء. تبيّن ذلك بالتجربة مع الحزمة وبدونها (المحرك وReShade وخاماتنا المكبّرة ليست السبب). لم نجد الملف المسبّب بعد.
 - مع خاماتنا المكبّرة قد تظهر أرض الصحراء بلون واحد مسطّح ويمرّ فوقها شريط أبيض متحرك. لم تُصلح بعد.
+  - **حل ممكن (غير مُجرَّب):** أخرج خامات أرض الصحراء الخاصة بمجموعتنا من `nier_textures` (انقلها إلى مجلد آخر) ثم العب في الصحراء مجدداً. إن زال الشريط الأبيض فهذه الملفات هي السبب، وإن بقي فالسبب ليس خامة (ربما شيدر أو ظل).
 
 ### محرك NieR Recomp (قيد التطوير)
 
