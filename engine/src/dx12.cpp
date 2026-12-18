@@ -568,6 +568,33 @@ namespace nier {
         }
       }
 
+      // VS inputs the game's layout lacks read zero in D3D11; D3D12 refuses the PSO. Feed them from slot 15, which
+      // never has a vertex buffer bound, so they read zero too.
+      DxbcSigElement vsIn[32];
+      size_t nIn = dxbcSignature(job.vs->data(), job.vs->size(), "ISGN", vsIn, 32);
+      UINT dummyOffset = 0;
+
+      for (size_t i = 0; i < nIn && i < 32u; i++) {
+        bool found = vsIn[i].systemValue != 0u;
+
+        for (const auto& l : layout)
+          found = found || (!_stricmp(l.SemanticName, vsIn[i].name) && l.SemanticIndex == vsIn[i].index);
+
+        if (found || !vsIn[i].mask)
+          continue;
+
+        static const DXGI_FORMAT formats[3][4] = {
+          { DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32_UINT, DXGI_FORMAT_R32G32B32A32_UINT },
+          { DXGI_FORMAT_R32_SINT, DXGI_FORMAT_R32G32_SINT, DXGI_FORMAT_R32G32B32_SINT, DXGI_FORMAT_R32G32B32A32_SINT },
+          { DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT,
+            DXGI_FORMAT_R32G32B32A32_FLOAT } };
+        uint32_t type = vsIn[i].componentType >= 1u && vsIn[i].componentType <= 3u ? vsIn[i].componentType - 1u : 2u;
+        uint32_t count = vsIn[i].mask & 8u ? 4u : vsIn[i].mask & 4u ? 3u : vsIn[i].mask & 2u ? 2u : 1u;
+        layout.push_back({ vsIn[i].name, vsIn[i].index, formats[type][count - 1u], 15u, dummyOffset,
+          D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
+        dummyOffset += 16u;
+      }
+
       D3D12_GRAPHICS_PIPELINE_STATE_DESC d = { };
       d.pRootSignature = g_rootSignature.Get();
       d.VS = { job.vs->data(), job.vs->size() };
