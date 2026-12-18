@@ -21,6 +21,9 @@ namespace nier {
     uint32_t instances, const TableHandles tables[2]);
   // Render thread, census frame, bindings lock held: the game's clear (Context vf11) on our copies of the bound targets
   void drawPathClear(ID3D11DeviceContext* d3d, const uint32_t* desc);
+  // Same, the game's target copy (Context vf18): rect {x, y, w, h} of src's subresource 0 to dst's at 0, 0.
+  // Null resources: a copy the census cannot record, only counted
+  void drawPathCopy(ID3D11DeviceContext* d3d, ID3D11Resource* src, ID3D11Resource* dst, const int* rect);
   // Render thread, first draw of the next frame on the census context: copies the target if its pass ran to the end
   void drawPathEnd(ID3D11DeviceContext* d3d);
   // Render thread, bindings lock held, after drawPathEnd until it is done: reads the game's copy without waiting

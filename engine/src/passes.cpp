@@ -17,6 +17,7 @@ namespace nier {
 
     constexpr uint32_t Slot = 2u;
     constexpr uint32_t ClearSlot = 11u;   // Clear(ctx, {ARGB, depth, stencil, flags}) on the bound targets
+    constexpr uint32_t CopySlot = 18u;    // CopyTarget(ctx, dst target, bound target index, {x, y, w, h}, ?)
     constexpr uint32_t FrameSlot = 3u;   // Device vf3 runs once per frame
 
     using SetTargetFn = int(__fastcall*)(void* context, const uint8_t* target, void* depth);
@@ -29,6 +30,8 @@ namespace nier {
     };
 
     using ClearFn = int(__fastcall*)(void* context, const uint32_t* desc);
+    using CopyFn = int(__fastcall*)(void* context, void* dst, int index, const int* rect, uint8_t flag);
+    CopyFn                 g_copyOriginal = nullptr;
 
     SetTargetFn            g_original = nullptr;
     ClearFn                g_clearOriginal = nullptr;
@@ -82,6 +85,11 @@ namespace nier {
       return g_original(context, target, depth);
     }
 
+    int __fastcall copyHook(void* context, void* dst, int index, const int* rect, uint8_t flag) {
+      bindCensusCopy(context, dst, index, rect);
+      return g_copyOriginal(context, dst, index, rect, flag);
+    }
+
     int __fastcall clearHook(void* context, const uint32_t* desc) {
       bindCensusClear(context, desc);   // before the game's: a compared target is copied with what was drawn on it
       return g_clearOriginal(context, desc);
@@ -91,7 +99,7 @@ namespace nier {
 
 
   void hookPasses(HookedClass& context, const HookedClass& device) {
-    if (!context.original || context.vtable.count <= ClearSlot || !device.counts)
+    if (!context.original || context.vtable.count <= CopySlot || !device.counts)
       return;
 
     DWORD old = 0;
@@ -113,7 +121,15 @@ namespace nier {
       ::VirtualProtect(clear, sizeof(void*), old, &old);
     }
 
-    log("typed hooks: Context vf2 (render target), vf11 (clear)");
+    void** copy = context.vtable.slots + CopySlot;
+
+    if (::VirtualProtect(copy, sizeof(void*), PAGE_READWRITE, &old)) {
+      g_copyOriginal = reinterpret_cast<CopyFn>(context.original[CopySlot]);
+      *copy = reinterpret_cast<void*>(&copyHook);
+      ::VirtualProtect(copy, sizeof(void*), old, &old);
+    }
+
+    log("typed hooks: Context vf2 (render target), vf11 (clear), vf18 (target copy)");
   }
 
 

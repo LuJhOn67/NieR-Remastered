@@ -42,6 +42,8 @@ namespace nier {
   void bindCensusDraw(const void* ctx, uint64_t pso, uint32_t slot, const int* desc, uint32_t instances);
   // Render thread, Context vf11 (clear): recorded on the census frame
   void bindCensusClear(const void* ctx, const uint32_t* desc);
+  // Render thread, Context vf18 (copy of a bound render target into another target): recorded on the census frame
+  void bindCensusCopy(const void* ctx, const void* dst, int index, const int* rect);
   void reportBindings(uint32_t seconds);
 
 }

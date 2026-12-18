@@ -578,6 +578,39 @@ namespace nier {
   }
 
 
+  void bindCensusCopy(const void* ctx, const void* dst, int index, const int* rect) {
+    if (!g_frame || !ctx || !g_armed || *reinterpret_cast<const volatile uint64_t*>(g_frame) != g_censusFrame)
+      return;
+
+    // FINDINGS (Context clears and copies): the source is the bound target object at ctx+0x20 + index*0x10; target
+    // objects keep their impl at +0x60 {+8 resolved texture, +0x10 RTV, +0x18 multisampled}, a format id at +0x28
+    const void* src = index >= 0 && index < 4 ? field<const void*>(ctx, 0x20u + 0x10u * uint32_t(index)) : nullptr;
+    const void* srcImpl = src ? field<const void*>(src, 0x60) : nullptr;
+    const void* dstImpl = dst ? field<const void*>(dst, 0x60) : nullptr;
+    std::lock_guard lock(g_lock);
+
+    if (!srcImpl || !dstImpl || !rect || field<int32_t>(src, 0x28) != field<int32_t>(dst, 0x28)
+     || field<int32_t>(srcImpl, 0x18) != 0) {
+      drawPathCopy(nullptr, nullptr, nullptr, nullptr);   // a format conversion (a draw) or a resolve: counted, not recorded
+      return;
+    }
+
+    ComPtr<ID3D11Resource> from, to;
+
+    if (auto rtv = field<ID3D11View*>(srcImpl, 0x10))
+      rtv->GetResource(&from);
+
+    if (field<int32_t>(dstImpl, 0x18) == 0) {
+      if (auto rtv = field<ID3D11View*>(dstImpl, 0x10))
+        rtv->GetResource(&to);
+    } else {
+      to = field<ID3D11Resource*>(dstImpl, 8);
+    }
+
+    drawPathCopy(field<ID3D11DeviceContext*>(ctx, 8), from.Get(), to.Get(), rect);
+  }
+
+
   void reportBindings(uint32_t seconds) {
     // A census stalls the render thread for a frame: one at 30 s, then only when nier_engine\census exists (deleted here).
     // It also makes the DX12 copies of new render targets, so after a new area ask twice: the second one is right

@@ -60,7 +60,7 @@ namespace nier {
     // Census draws by target set (RT count, first RT format, DSV format, viewport size): where the passes are
     std::unordered_map<uint64_t, uint64_t>          g_targetSets;
     uint64_t                                        g_recorded = 0, g_skipped[SkipCount] = { };
-    uint64_t                                        g_clears = 0, g_clearsSkipped = 0;
+    uint64_t                                        g_clears = 0, g_clearsSkipped = 0, g_copies = 0, g_copiesSkipped = 0;
 
     // A compared depth target: one of the first MaxCompared depth views drawn (scene depth, shadow cascades),
     // copied on both sides when its pass ends
@@ -462,7 +462,7 @@ namespace nier {
     g_targetSets.clear();
     g_heapsSet = false;
     g_recorded = 0;
-    g_clears = g_clearsSkipped = 0;
+    g_clears = g_clearsSkipped = g_copies = g_copiesSkipped = 0;
     std::memset(g_skipped, 0, sizeof(g_skipped));
     g_cmps.clear();         // the last census's copies: its frame finished long ago
     g_lastDsv = nullptr;
@@ -561,6 +561,45 @@ namespace nier {
       list->ClearDepthStencilView(h, D3D12_CLEAR_FLAGS(flags), value, uint8_t(desc[2] & 0xFFu), 0, nullptr);
       g_clears++;
     }
+  }
+
+
+  void drawPathCopy(ID3D11DeviceContext* d3d, ID3D11Resource* src, ID3D11Resource* dst, const int* rect) {
+    auto device = dx12Device();
+    auto frame = frameList();
+    DxCopy from, to;
+
+    if (!d3d || !src || !dst || !rect || !device || !frame.list || rect[2] <= 0 || rect[3] <= 0
+     || dx12FindCopy(BindKind::GpuResource, src, from) != DxFind::Ok || !from.resource
+     || dx12FindCopy(BindKind::GpuResource, dst, to) != DxFind::Ok || !to.resource) {
+      g_copiesSkipped++;
+      return;
+    }
+
+    ID3D12GraphicsCommandList* list = frame.list;
+    ID3D12Resource* d = to.resource.Get();
+
+    // shortcut: only target copies (render / depth target flags) are tracked; a plain texture may have been promoted to a
+    // read state earlier in this list, so a copy into one is skipped until all copies are tracked
+    if (homeOf(d) == D3D12_RESOURCE_STATE_COMMON) {
+      g_copiesSkipped++;
+      return;
+    }
+
+    // The game copies onto a compared depth target? Not expected (colour targets), but its pass would end here
+    for (auto& c : g_cmps) {
+      if (c.ours.Get() == d && !c.captured && c.draws)
+        capture(c, "a target copy onto it", device, list, d3d);
+    }
+
+    moveTo(list, from.resource.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+    moveTo(list, d, D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_TEXTURE_COPY_LOCATION dl = { d, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+    D3D12_TEXTURE_COPY_LOCATION sl = { from.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+    D3D12_BOX box = { UINT(rect[0]), UINT(rect[1]), 0u, UINT(rect[0] + rect[2]), UINT(rect[1] + rect[3]), 1u };
+    list->CopyTextureRegion(&dl, 0, 0, 0, &sl, &box);
+    firstUse(d, { 0u, 0u });       // it holds the copy now: no guessed clear on its first use as a target
+    g_copies++;
   }
 
 
@@ -831,8 +870,9 @@ namespace nier {
     restoreStates(list);   // every target copy back to its own state (or just forgotten if no list is open)
 
     char line[700];
-    int len = snprintf(line, sizeof(line), "  draws on DX12 (every pass): %llu recorded, game clears %llu recorded / %llu skipped",
-      static_cast<unsigned long long>(g_recorded), static_cast<unsigned long long>(g_clears), static_cast<unsigned long long>(g_clearsSkipped));
+    int len = snprintf(line, sizeof(line), "  draws on DX12 (every pass): %llu recorded, game clears %llu recorded / %llu skipped, "
+      "target copies %llu recorded / %llu skipped", static_cast<unsigned long long>(g_recorded), static_cast<unsigned long long>(g_clears),
+      static_cast<unsigned long long>(g_clearsSkipped), static_cast<unsigned long long>(g_copies), static_cast<unsigned long long>(g_copiesSkipped));
 
     for (uint32_t s = 0; s < SkipCount; s++) {
       if (g_skipped[s])
