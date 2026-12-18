@@ -47,13 +47,20 @@ namespace nier {
     // clear goes by the part, or a second view (a read-only DSV, another RTV) would wipe what was drawn before
     std::set<std::tuple<ID3D12Resource*, UINT, UINT>> g_cleared;
 
-    bool firstUse(ID3D12Resource* r, UINT mip, UINT slice) {
-      return g_cleared.emplace(r, mip, slice).second;
+    // {mip, first slice} of a 2D / 2D array view (D3D11 RTV and DSV descs keep these at the same place)
+    template <typename Desc> std::pair<UINT, UINT> partOf(const Desc& vd, bool array) {
+      return array ? std::pair<UINT, UINT>{ vd.Texture2DArray.MipSlice, vd.Texture2DArray.FirstArraySlice }
+                   : std::pair<UINT, UINT>{ vd.Texture2D.MipSlice, 0u };
+    }
+
+    bool firstUse(ID3D12Resource* r, std::pair<UINT, UINT> part) {
+      return g_cleared.emplace(r, part.first, part.second).second;
     }
     bool                                            g_heapsSet = false;
     // Census draws by target set (RT count, first RT format, DSV format, viewport size): where the passes are
     std::unordered_map<uint64_t, uint64_t>          g_targetSets;
     uint64_t                                        g_recorded = 0, g_skipped[SkipCount] = { };
+    uint64_t                                        g_clears = 0, g_clearsSkipped = 0;
 
     // A compared depth target: one of the first MaxCompared depth views drawn (scene depth, shadow cascades),
     // copied on both sides when its pass ends
@@ -173,9 +180,8 @@ namespace nier {
         device->CreateRenderTargetView(ours, &d, h);
         it = g_rtvOf.emplace(view, UINT(g_rtvOf.size())).first;
         const float color[4] = { clear, clear, clear, clear };
-        bool array = d.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
 
-        if (firstUse(ours, array ? d.Texture2DArray.MipSlice : d.Texture2D.MipSlice, array ? d.Texture2DArray.FirstArraySlice : 0u))
+        if (firstUse(ours, partOf(vd, vd.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DARRAY)))
           list->ClearRenderTargetView(h, color, 0, nullptr);
       }
 
@@ -210,11 +216,9 @@ namespace nier {
         h.ptr += SIZE_T(g_dsvOf.size()) * g_dsvInc;
         device->CreateDepthStencilView(ours, &d, h);
         it = g_dsvOf.emplace(view, UINT(g_dsvOf.size())).first;
-        bool array = d.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
-
         // A read-only view draws no depth and cannot be cleared: the part waits for a writable view
         if (!(d.Flags & (D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL))
-         && firstUse(ours, array ? d.Texture2DArray.MipSlice : d.Texture2D.MipSlice, array ? d.Texture2DArray.FirstArraySlice : 0u))
+         && firstUse(ours, partOf(vd, vd.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DARRAY)))
           list->ClearDepthStencilView(h, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, clear, 0, 0, nullptr);
       }
 
@@ -458,11 +462,105 @@ namespace nier {
     g_targetSets.clear();
     g_heapsSet = false;
     g_recorded = 0;
+    g_clears = g_clearsSkipped = 0;
     std::memset(g_skipped, 0, sizeof(g_skipped));
     g_cmps.clear();         // the last census's copies: its frame finished long ago
     g_lastDsv = nullptr;
     g_states.clear();
     g_waiting = false;      // a result still waiting for the game's GPU is dropped
+  }
+
+
+  void drawPathClear(ID3D11DeviceContext* d3d, const uint32_t* desc) {
+    auto device = dx12Device();
+    auto frame = frameList();
+
+    if (!d3d || !desc || !device || !frame.list) {
+      g_clearsSkipped++;
+      return;
+    }
+
+    ID3D12GraphicsCommandList* list = frame.list;
+    ID3D11RenderTargetView* raw[4] = { };
+    ID3D11DepthStencilView* depth = nullptr;
+    d3d->OMGetRenderTargets(4, raw, &depth);
+    ComPtr<ID3D11DepthStencilView> view;
+    view.Attach(depth);
+    ComPtr<ID3D11RenderTargetView> rtViews[4];
+
+    for (uint32_t i = 0; i < 4u; i++)
+      rtViews[i].Attach(raw[i]);
+
+    // Hw clear desc (FINDINGS: vf11): {ARGB colour, float depth, u8 stencil, flags: 1 colour, 2 depth, 4 stencil}
+    if (desc[3] & 1u) {
+      const float color[4] = { float(desc[0] >> 16 & 0xFFu) / 255.0f, float(desc[0] >> 8 & 0xFFu) / 255.0f,
+        float(desc[0] & 0xFFu) / 255.0f, float(desc[0] >> 24) / 255.0f };
+
+      for (auto& v : rtViews) {
+        ComPtr<ID3D11Resource> game;
+        DxCopy ours;
+        D3D12_CPU_DESCRIPTOR_HANDLE h;
+
+        if (v)
+          v->GetResource(&game);
+
+        if (!v)
+          continue;
+
+        D3D11_RENDER_TARGET_VIEW_DESC vd;
+        v->GetDesc(&vd);
+
+        if (!game || dx12FindCopy(BindKind::GpuResource, game.Get(), ours) != DxFind::Ok || !ours.resource) {
+          g_clearsSkipped++;
+          continue;
+        }
+
+        firstUse(ours.resource.Get(), partOf(vd, vd.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DARRAY));   // no guessed clear
+        moveTo(list, ours.resource.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
+
+        if (!rtvFor(device, list, v.Get(), ours.resource.Get(), 0.0f, h)) {
+          g_clearsSkipped++;
+          continue;
+        }
+
+        list->ClearRenderTargetView(h, color, 0, nullptr);
+        g_clears++;
+      }
+    }
+
+    UINT flags = (desc[3] & 2u ? UINT(D3D12_CLEAR_FLAG_DEPTH) : 0u) | (desc[3] & 4u ? UINT(D3D12_CLEAR_FLAG_STENCIL) : 0u);
+
+    if (flags && view) {
+      D3D11_DEPTH_STENCIL_VIEW_DESC vd;
+      view->GetDesc(&vd);
+      ComPtr<ID3D11Resource> game;
+      view->GetResource(&game);
+      DxCopy ours;
+      D3D12_CPU_DESCRIPTOR_HANDLE h;
+
+      if ((vd.Flags & (D3D11_DSV_READ_ONLY_DEPTH | D3D11_DSV_READ_ONLY_STENCIL))
+       || !game || dx12FindCopy(BindKind::GpuResource, game.Get(), ours) != DxFind::Ok || !ours.resource) {
+        g_clearsSkipped++;
+        return;
+      }
+
+      // The compared target: a clear starts its next use, so the pass drawn so far is copied first
+      if (Compare* c = cmpOf(view.Get()); c && !c->captured && c->draws)
+        capture(*c, "a clear of it", device, list, d3d);
+
+      float value;
+      std::memcpy(&value, &desc[1], sizeof(value));
+      firstUse(ours.resource.Get(), partOf(vd, vd.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DARRAY));
+      moveTo(list, ours.resource.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE);
+
+      if (!dsvFor(device, list, view.Get(), ours.resource.Get(), value, h)) {
+        g_clearsSkipped++;
+        return;
+      }
+
+      list->ClearDepthStencilView(h, D3D12_CLEAR_FLAGS(flags), value, uint8_t(desc[2] & 0xFFu), 0, nullptr);
+      g_clears++;
+    }
   }
 
 
@@ -733,7 +831,8 @@ namespace nier {
     restoreStates(list);   // every target copy back to its own state (or just forgotten if no list is open)
 
     char line[700];
-    int len = snprintf(line, sizeof(line), "  draws on DX12 (every pass): %llu recorded", static_cast<unsigned long long>(g_recorded));
+    int len = snprintf(line, sizeof(line), "  draws on DX12 (every pass): %llu recorded, game clears %llu recorded / %llu skipped",
+      static_cast<unsigned long long>(g_recorded), static_cast<unsigned long long>(g_clears), static_cast<unsigned long long>(g_clearsSkipped));
 
     for (uint32_t s = 0; s < SkipCount; s++) {
       if (g_skipped[s])

@@ -7,6 +7,7 @@
 #include <mutex>
 #include <vector>
 
+#include "bindings.h"
 #include "draws.h"
 #include "log.h"
 
@@ -15,6 +16,7 @@ namespace nier {
   namespace {
 
     constexpr uint32_t Slot = 2u;
+    constexpr uint32_t ClearSlot = 11u;   // Clear(ctx, {ARGB, depth, stencil, flags}) on the bound targets
     constexpr uint32_t FrameSlot = 3u;   // Device vf3 runs once per frame
 
     using SetTargetFn = int(__fastcall*)(void* context, const uint8_t* target, void* depth);
@@ -26,7 +28,10 @@ namespace nier {
       uint64_t    firstDraw;
     };
 
+    using ClearFn = int(__fastcall*)(void* context, const uint32_t* desc);
+
     SetTargetFn            g_original = nullptr;
+    ClearFn                g_clearOriginal = nullptr;
     const HookedClass*     g_device = nullptr;
     std::mutex             g_lock;
     std::vector<Pass>      g_frame;
@@ -77,11 +82,16 @@ namespace nier {
       return g_original(context, target, depth);
     }
 
+    int __fastcall clearHook(void* context, const uint32_t* desc) {
+      bindCensusClear(context, desc);   // before the game's: a compared target is copied with what was drawn on it
+      return g_clearOriginal(context, desc);
+    }
+
   }
 
 
   void hookPasses(HookedClass& context, const HookedClass& device) {
-    if (!context.original || context.vtable.count <= Slot || !device.counts)
+    if (!context.original || context.vtable.count <= ClearSlot || !device.counts)
       return;
 
     DWORD old = 0;
@@ -94,7 +104,16 @@ namespace nier {
     g_original = reinterpret_cast<SetTargetFn>(context.original[Slot]);
     *slot = reinterpret_cast<void*>(&setTargetHook);
     ::VirtualProtect(slot, sizeof(void*), old, &old);
-    log("typed hooks: Context vf2 (render target)");
+
+    void** clear = context.vtable.slots + ClearSlot;
+
+    if (::VirtualProtect(clear, sizeof(void*), PAGE_READWRITE, &old)) {
+      g_clearOriginal = reinterpret_cast<ClearFn>(context.original[ClearSlot]);
+      *clear = reinterpret_cast<void*>(&clearHook);
+      ::VirtualProtect(clear, sizeof(void*), old, &old);
+    }
+
+    log("typed hooks: Context vf2 (render target), vf11 (clear)");
   }
 
 

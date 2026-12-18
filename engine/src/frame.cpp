@@ -192,7 +192,7 @@ namespace nier {
       log("dx12 frame: graphics queue ready (%u frames in flight), thread %lu", FrameSlots, g_thread);
     }
 
-    // Recording is single-threaded: a frame change from another thread is a bug to fix before draws are recorded
+    // The game changes frames on its main thread and draws on another: g_listLock keeps recording and frame changes apart
     if (::GetCurrentThreadId() != g_thread)
       g_otherThread.fetch_add(1, std::memory_order_relaxed);
 

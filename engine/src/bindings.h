@@ -40,6 +40,8 @@ namespace nier {
   // slot = Context draw slot - 45 (0 Draw, 1 DrawIndexed, 2 / 3 instanced, 4 / 5 indirect), desc = its Hw draw desc,
   // instances = the instanced slots' count
   void bindCensusDraw(const void* ctx, uint64_t pso, uint32_t slot, const int* desc, uint32_t instances);
+  // Render thread, Context vf11 (clear): recorded on the census frame
+  void bindCensusClear(const void* ctx, const uint32_t* desc);
   void reportBindings(uint32_t seconds);
 
 }

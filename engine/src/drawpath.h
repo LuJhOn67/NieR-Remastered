@@ -8,17 +8,19 @@
 
 namespace nier {
 
-  // Stage 3 step 4c, the first draws on DX12: on the census frame every shadow map draw (a depth target, alone or with
-  // one R32_FLOAT colour target) that the census found ready is recorded into our own command list with the game's
-  // shaders, buffers, tables and states. The first depth target drawn this way is copied back on both sides when its
-  // pass ends, and the report says how many pixels match.
-  // shortcut: census frame only and shadow map draws only; the other passes and every frame come next.
+  // Stage 3, draws on DX12: on the census frame every draw the census found ready (any pass: render targets, a depth
+  // target or both) and the game's clears are recorded into our own command list with the game's shaders, buffers,
+  // tables and states. Up to four depth targets are copied back on both sides when their pass ends, and the report
+  // says how many pixels match.
+  // shortcut: census frame only; vf18 copies / resolves, compute and every frame come next.
   void drawPathBegin();
   // Render thread, census frame, bindings lock held. slot / desc / instances as bindCensusDraw has them
   // ready = the census found everything this draw needs on DX12. Every census draw comes here: one that is not
   // recorded but draws onto the compared depth target ends the comparison before it
   void drawPathDraw(const void* ctx, ID3D11DeviceContext* d3d, bool ready, uint64_t pso, uint32_t slot, const int* desc,
     uint32_t instances, const TableHandles tables[2]);
+  // Render thread, census frame, bindings lock held: the game's clear (Context vf11) on our copies of the bound targets
+  void drawPathClear(ID3D11DeviceContext* d3d, const uint32_t* desc);
   // Render thread, first draw of the next frame on the census context: copies the target if its pass ran to the end
   void drawPathEnd(ID3D11DeviceContext* d3d);
   // Render thread, bindings lock held, after drawPathEnd until it is done: reads the game's copy without waiting

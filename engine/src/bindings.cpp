@@ -569,6 +569,15 @@ namespace nier {
   }
 
 
+  void bindCensusClear(const void* ctx, const uint32_t* desc) {
+    if (!g_frame || !ctx || !g_armed || *reinterpret_cast<const volatile uint64_t*>(g_frame) != g_censusFrame)
+      return;
+
+    std::lock_guard lock(g_lock);
+    drawPathClear(field<ID3D11DeviceContext*>(ctx, 8), desc);
+  }
+
+
   void reportBindings(uint32_t seconds) {
     // A census stalls the render thread for a frame: one at 30 s, then only when nier_engine\census exists (deleted here).
     // It also makes the DX12 copies of new render targets, so after a new area ask twice: the second one is right
