@@ -24,6 +24,9 @@ namespace nier {
   struct TableHandles {
     bool                        ok = false;
     D3D12_GPU_DESCRIPTOR_HANDLE table = { }, samplers = { };
+    // Render / depth target copies this stage reads: they live in target states, the draw path moves them
+    ID3D12Resource*             reads[32] = { };
+    uint32_t                    readCount = 0;
   };
 
   void tablesBegin();

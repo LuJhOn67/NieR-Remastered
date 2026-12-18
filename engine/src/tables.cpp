@@ -306,6 +306,12 @@ namespace nier {
       h = hashBytes(&b.srv[i], sizeof(b.srv[i]), hashBytes(&srvs[i].copy.offset, sizeof(uint64_t), h ^ srvs[i].r));
     }
 
+    for (UINT i = 0; i < TableSrv; i++) {
+      if (srvs[i].r == ROk && srvs[i].copy.resource
+       && (srvs[i].copy.resource->GetDesc().Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
+        out.reads[out.readCount++] = srvs[i].copy.resource.Get();
+    }
+
     if (auto it = g_tables.find(h); it != g_tables.end()) {
       g_reused++;
       out.table = gpuAt(g_heap.Get(), g_inc, it->second);

@@ -11,6 +11,7 @@
 #include <cstring>
 #include <atomic>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -32,16 +33,23 @@ namespace nier {
     // {ID3D11Buffer*, DXGI_FORMAT}; the index start the game adds to every indexed draw
     constexpr size_t VertexBuffers = 0xC0, VertexOffsets = 0x100, VertexStrides = 0x120;
     constexpr size_t IndexBufferImpl = 0x148, IndexStart = 0x150;
-    constexpr UINT   DsvSlots = 64u;
+    constexpr UINT   DsvSlots = 256u;   // target views per census, each heap
 
-    enum Skip : uint32_t { SkipNotReady, SkipNoList, SkipKind, SkipTables, SkipPso, SkipTarget, SkipBuffer, SkipCount };
+    enum Skip : uint32_t { SkipNotReady, SkipNoList, SkipKind, SkipTables, SkipPso, SkipTarget, SkipFeedback, SkipBuffer, SkipCount };
     const char* const SkipName[SkipCount] = { "not ready on DX12", "no open command list", "indirect / patch draw", "tables not built",
-      "no PSO", "depth target without copy", "buffer without copy" };
+      "no PSO", "target without copy or view", "reads a target it draws to", "buffer without copy" };
 
     // Render thread, census frame
     ComPtr<ID3D12DescriptorHeap>                    g_dsvHeap, g_rtvHeap;
     UINT                                            g_dsvInc = 0, g_rtvInc = 0;
     std::unordered_map<const void*, UINT>           g_dsvOf, g_rtvOf;   // D3D11 view -> slot (this census)
+    // Target parts already cleared this census: {copy, mip, first slice}. Views of one texture share it, so the
+    // clear goes by the part, or a second view (a read-only DSV, another RTV) would wipe what was drawn before
+    std::set<std::tuple<ID3D12Resource*, UINT, UINT>> g_cleared;
+
+    bool firstUse(ID3D12Resource* r, UINT mip, UINT slice) {
+      return g_cleared.emplace(r, mip, slice).second;
+    }
     bool                                            g_heapsSet = false;
     // Census draws by target set (RT count, first RT format, DSV format, viewport size): where the passes are
     std::unordered_map<uint64_t, uint64_t>          g_targetSets;
@@ -165,7 +173,10 @@ namespace nier {
         device->CreateRenderTargetView(ours, &d, h);
         it = g_rtvOf.emplace(view, UINT(g_rtvOf.size())).first;
         const float color[4] = { clear, clear, clear, clear };
-        list->ClearRenderTargetView(h, color, 0, nullptr);
+        bool array = d.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+
+        if (firstUse(ours, array ? d.Texture2DArray.MipSlice : d.Texture2D.MipSlice, array ? d.Texture2DArray.FirstArraySlice : 0u))
+          list->ClearRenderTargetView(h, color, 0, nullptr);
       }
 
       out = g_rtvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -199,7 +210,12 @@ namespace nier {
         h.ptr += SIZE_T(g_dsvOf.size()) * g_dsvInc;
         device->CreateDepthStencilView(ours, &d, h);
         it = g_dsvOf.emplace(view, UINT(g_dsvOf.size())).first;
-        list->ClearDepthStencilView(h, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, clear, 0, 0, nullptr);
+        bool array = d.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+
+        // A read-only view draws no depth and cannot be cleared: the part waits for a writable view
+        if (!(d.Flags & (D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL))
+         && firstUse(ours, array ? d.Texture2DArray.MipSlice : d.Texture2D.MipSlice, array ? d.Texture2DArray.FirstArraySlice : 0u))
+          list->ClearDepthStencilView(h, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, clear, 0, 0, nullptr);
       }
 
       out = g_dsvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -219,6 +235,54 @@ namespace nier {
       va = copy.resource->GetGPUVirtualAddress() + copy.offset;
       size = copy.size ? copy.size : copy.resource->GetDesc().Width - copy.offset;
       return true;
+    }
+
+    // Render / depth target copies are made in their target state (DEPTH_WRITE / RENDER_TARGET); a census frame
+    // also reads them, so their state is tracked here and every one goes back home when the census ends
+    struct Tracked {
+      ComPtr<ID3D12Resource> res;
+      D3D12_RESOURCE_STATES  now, home;
+    };
+    std::unordered_map<ID3D12Resource*, Tracked> g_states;
+
+    D3D12_RESOURCE_STATES homeOf(ID3D12Resource* r) {
+      auto f = r->GetDesc().Flags;
+      return (f & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ? D3D12_RESOURCE_STATE_DEPTH_WRITE
+           : (f & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) ? D3D12_RESOURCE_STATE_RENDER_TARGET
+           : D3D12_RESOURCE_STATE_COMMON;
+    }
+
+    void barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+      D3D12_RESOURCE_BARRIER b = { };
+      b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+      b.Transition.pResource = r;
+      b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+      b.Transition.StateBefore = from;
+      b.Transition.StateAfter = to;
+      list->ResourceBarrier(1, &b);
+    }
+
+    void moveTo(ID3D12GraphicsCommandList* list, ID3D12Resource* r, D3D12_RESOURCE_STATES to) {
+      auto it = g_states.find(r);
+
+      if (it == g_states.end()) {
+        D3D12_RESOURCE_STATES home = homeOf(r);
+        it = g_states.emplace(r, Tracked{ ComPtr<ID3D12Resource>(r), home, home }).first;
+      }
+
+      if (it->second.now != to) {
+        barrier(list, r, it->second.now, to);
+        it->second.now = to;
+      }
+    }
+
+    void restoreStates(ID3D12GraphicsCommandList* list) {
+      for (auto& [r, t] : g_states) {
+        if (list && t.now != t.home)
+          barrier(list, r, t.now, t.home);
+      }
+
+      g_states.clear();
     }
 
     // Copies the compared target on both sides (its pass just ended): DX12 into a readback buffer, D3D11 into a
@@ -248,13 +312,7 @@ namespace nier {
             IID_PPV_ARGS(&c.readback))))
         return;
 
-      D3D12_RESOURCE_BARRIER b = { };
-      b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-      b.Transition.pResource = c.ours.Get();
-      b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-      b.Transition.StateBefore = D3D12_RESOURCE_STATE_DEPTH_WRITE;
-      b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-      list->ResourceBarrier(1, &b);
+      moveTo(list, c.ours.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
 
       D3D12_TEXTURE_COPY_LOCATION dst = { c.readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
       dst.PlacedFootprint = c.footprint;
@@ -263,8 +321,6 @@ namespace nier {
       list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
       c.fence = frameFence();
 
-      std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-      list->ResourceBarrier(1, &b);
 
       ComPtr<ID3D11Device> dev;
       d3d->GetDevice(&dev);
@@ -398,12 +454,14 @@ namespace nier {
   void drawPathBegin() {
     g_dsvOf.clear();
     g_rtvOf.clear();
+    g_cleared.clear();
     g_targetSets.clear();
     g_heapsSet = false;
     g_recorded = 0;
     std::memset(g_skipped, 0, sizeof(g_skipped));
     g_cmps.clear();         // the last census's copies: its frame finished long ago
     g_lastDsv = nullptr;
+    g_states.clear();
     g_waiting = false;      // a result still waiting for the game's GPU is dropped
   }
 
@@ -422,14 +480,12 @@ namespace nier {
       g_targetSets[set]++;
     }
 
-    // Shadow map draws: a depth target and nothing else, or with one R32_FLOAT colour target (NieR's shadow maps:
-    // 1024x1024 R32_FLOAT + D32_FLOAT in the boot census)
-    bool colour = fixed && fixed->numRenderTargets == 1u && fixed->rtvFormats[0] == DXGI_FORMAT_R32_FLOAT;
-    bool shadow = fixed && fixed->dsvFormat && d3d && (fixed->numRenderTargets == 0u || colour);
+    // Every pass: a draw with render targets, a depth target or both
+    bool recordable = fixed && d3d && (fixed->numRenderTargets > 0u || fixed->dsvFormat);
 
     // A draw we do not record (another pass, or not ready) onto the compared depth target: copy both sides first,
     // or the game's copy would hold depth ours never drew
-    if ((!shadow || !ready) && !g_cmps.empty() && fixed && fixed->dsvFormat && d3d) {
+    if ((!recordable || !ready) && !g_cmps.empty() && fixed && fixed->dsvFormat && d3d) {
       ComPtr<ID3D11DepthStencilView> v;
       d3d->OMGetRenderTargets(0, nullptr, &v);
       Compare* c = cmpOf(v.Get());
@@ -439,11 +495,11 @@ namespace nier {
         auto device = dx12Device();
 
         if (device && frame.list)
-          capture(*c, shadow ? "a shadow draw that was not ready" : "another pass drawing onto it", device, frame.list, d3d);
+          capture(*c, recordable ? "a draw that was not ready" : "another pass drawing onto it", device, frame.list, d3d);
       }
     }
 
-    if (!shadow)
+    if (!recordable)
       return;
 
     if (!ready)
@@ -469,23 +525,55 @@ namespace nier {
       return skip(SkipPso);
 
     ComPtr<ID3D11DepthStencilView> view;
-    ComPtr<ID3D11RenderTargetView> rtView;
-    d3d->OMGetRenderTargets(1, &rtView, &view);
-    ComPtr<ID3D11Resource> game, gameRt;
-    DxCopy ours, oursRt;
+    ComPtr<ID3D11RenderTargetView> rtViews[8];
+    {
+      ID3D11RenderTargetView* raw[8] = { };
+      ID3D11DepthStencilView* depth = nullptr;
+      d3d->OMGetRenderTargets(8, raw, &depth);
+      view.Attach(depth);
 
-    if (view)
+      for (uint32_t i = 0; i < 8u; i++)
+        rtViews[i].Attach(raw[i]);
+    }
+
+    ComPtr<ID3D11Resource> game;
+    DxCopy ours, oursRt[8];
+    uint32_t rtCount = 0;
+
+    if (view) {
       view->GetResource(&game);
 
-    if (!game || dx12FindCopy(BindKind::GpuResource, game.Get(), ours) != DxFind::Ok || !ours.resource)
+      if (!game || dx12FindCopy(BindKind::GpuResource, game.Get(), ours) != DxFind::Ok || !ours.resource)
+        return skip(SkipTarget);
+    }
+
+    for (uint32_t i = 0; i < 8u && rtViews[i]; i++, rtCount++) {
+      ComPtr<ID3D11Resource> rt;
+      rtViews[i]->GetResource(&rt);
+
+      if (!rt || dx12FindCopy(BindKind::GpuResource, rt.Get(), oursRt[i]) != DxFind::Ok || !oursRt[i].resource)
+        return skip(SkipTarget);
+    }
+
+    for (uint32_t i = rtCount; i < 8u; i++) {
+      if (rtViews[i])
+        return skip(SkipTarget);              // a gap in the render target slots: not handled
+    }
+
+    if (!view && !rtCount)
       return skip(SkipTarget);
 
-    if (colour) {
-      if (rtView)
-        rtView->GetResource(&gameRt);
+    // A draw that samples a target it also draws to cannot be recorded with plain states
+    for (uint32_t st = 0; st < 2u; st++) {
+      for (uint32_t i = 0; i < tables[st].readCount; i++) {
+        bool same = view && tables[st].reads[i] == ours.resource.Get();
 
-      if (!gameRt || dx12FindCopy(BindKind::GpuResource, gameRt.Get(), oursRt) != DxFind::Ok || !oursRt.resource)
-        return skip(SkipTarget);
+        for (uint32_t t = 0; t < rtCount; t++)
+          same = same || tables[st].reads[i] == oursRt[t].resource.Get();
+
+        if (same)
+          return skip(SkipFeedback);
+      }
     }
 
     // Vertex / index buffers before anything is recorded: a draw is either recorded whole or skipped
@@ -525,7 +613,7 @@ namespace nier {
     float clear = func == D3D12_COMPARISON_FUNC_GREATER || func == D3D12_COMPARISON_FUNC_GREATER_EQUAL ? 0.0f : 1.0f;
 
     // A compared target's pass ends when the recorded draws move on to another depth view
-    if (view.Get() != g_lastDsv) {
+    if (view && view.Get() != g_lastDsv) {
       if (Compare* last = cmpOf(g_lastDsv); last && !last->captured)
         capture(*last, "a draw to another depth target", device, list, d3d);
 
@@ -535,11 +623,28 @@ namespace nier {
         pickTarget(view.Get(), game.Get(), ours, clear);
     }
 
-    D3D12_CPU_DESCRIPTOR_HANDLE dsv, rtv = { };
+    // Targets into their target states (cleared on their first use this census), then what this draw samples
+    D3D12_CPU_DESCRIPTOR_HANDLE dsv = { }, rtvs[8] = { };
 
-    if (!dsvFor(device, list, view.Get(), ours.resource.Get(), clear, dsv)
-     || (colour && !rtvFor(device, list, rtView.Get(), oursRt.resource.Get(), clear, rtv)))
-      return skip(SkipTarget);
+    if (view) {
+      moveTo(list, ours.resource.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE);
+
+      if (!dsvFor(device, list, view.Get(), ours.resource.Get(), clear, dsv))
+        return skip(SkipTarget);
+    }
+
+    for (uint32_t i = 0; i < rtCount; i++) {
+      moveTo(list, oursRt[i].resource.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
+      float rtClear = fixed->rtvFormats[i] == DXGI_FORMAT_R32_FLOAT ? clear : 0.0f;   // R32_FLOAT: linear depth
+
+      if (!rtvFor(device, list, rtViews[i].Get(), oursRt[i].resource.Get(), rtClear, rtvs[i]))
+        return skip(SkipTarget);
+    }
+
+    for (uint32_t st = 0; st < 2u; st++) {
+      for (uint32_t i = 0; i < tables[st].readCount; i++)
+        moveTo(list, tables[st].reads[i], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
 
     if (!g_heapsSet) {
       ID3D12DescriptorHeap* heaps[2];
@@ -585,11 +690,16 @@ namespace nier {
     ComPtr<ID3D11DepthStencilState> dss;
     UINT ref = 0;
     d3d->OMGetDepthStencilState(&dss, &ref);
+    ComPtr<ID3D11BlendState> bs;
+    FLOAT blendFactor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    UINT sampleMask = 0;
+    d3d->OMGetBlendState(&bs, blendFactor, &sampleMask);
 
     list->RSSetViewports(1, &viewport);
     list->RSSetScissorRects(1, &scissor);
     list->OMSetStencilRef(ref);
-    list->OMSetRenderTargets(colour ? 1u : 0u, colour ? &rtv : nullptr, FALSE, &dsv);
+    list->OMSetBlendFactor(blendFactor);
+    list->OMSetRenderTargets(rtCount, rtCount ? rtvs : nullptr, FALSE, view ? &dsv : nullptr);
 
     // Hw draw descs (FINDINGS: vf45-vf48): Draw {type, first vertex, prims}; DrawIndexed {type, base vertex,
     // first index (+ ctx+0x150), ?, prims}; the instanced slots take the instance count as their third argument
@@ -603,7 +713,7 @@ namespace nier {
 
     g_recorded++;
 
-    if (Compare* c = cmpOf(view.Get()); c && !c->captured)
+    if (Compare* c = view ? cmpOf(view.Get()) : nullptr; c && !c->captured)
       c->draws++;
   }
 
@@ -620,8 +730,10 @@ namespace nier {
         capture(c, "the end of the census frame", device, list, d3d);
     }
 
+    restoreStates(list);   // every target copy back to its own state (or just forgotten if no list is open)
+
     char line[700];
-    int len = snprintf(line, sizeof(line), "  first pass on DX12 (shadow map draws): %llu recorded", static_cast<unsigned long long>(g_recorded));
+    int len = snprintf(line, sizeof(line), "  draws on DX12 (every pass): %llu recorded", static_cast<unsigned long long>(g_recorded));
 
     for (uint32_t s = 0; s < SkipCount; s++) {
       if (g_skipped[s])
@@ -720,7 +832,7 @@ namespace nier {
     log("%s", summary.data());
 
     if (cmps.empty())
-      log("    no shadow map draw was recorded: nothing compared");
+      log("    no depth target was drawn: nothing compared");
 
     for (auto& c : cmps)
       compare(c);
