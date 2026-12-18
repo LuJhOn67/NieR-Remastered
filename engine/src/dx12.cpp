@@ -537,6 +537,9 @@ namespace nier {
       for (size_t i = 0; i < nPs && i < 32u; i++) {
         bool found = false, sameReg = false;
 
+        if (psIn[i].systemValue > 1u)
+          continue;                               // SV_IsFrontFace, SV_SampleIndex, ...: made by the rasterizer
+
         for (size_t o = 0; o < nOut && o < 32u; o++) {
           if (!_stricmp(vsOut[o].name, psIn[i].name) && vsOut[o].index == psIn[i].index) {
             found = true;

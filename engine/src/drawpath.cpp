@@ -734,32 +734,37 @@ namespace nier {
     // Every pass: a draw with render targets, a depth target or both
     bool recordable = fixed && d3d && (fixed->numRenderTargets > 0u || fixed->dsvFormat);
 
-    // A draw we do not record (another pass, or not ready) onto the compared depth target: copy both sides first,
-    // or the game's copy would hold depth ours never drew
-    if ((!recordable || !ready) && !g_cmps.empty() && fixed && fixed->dsvFormat && d3d) {
-      ComPtr<ID3D11DepthStencilView> v;
-      d3d->OMGetRenderTargets(0, nullptr, &v);
-      Compare* c = cmpOf(v.Get());
+    // A draw onto a compared depth target that ours will not have (another pass, not ready, or skipped below): both
+    // sides are copied first, or the game's copy would hold depth ours never drew
+    ComPtr<ID3D11DepthStencilView> hitView;
 
-      if (c && !c->captured) {
-        auto frame = frameList();
-        auto device = dx12Device();
+    if (!g_cmps.empty() && fixed && fixed->dsvFormat && d3d)
+      d3d->OMGetRenderTargets(0, nullptr, &hitView);
 
-        if (device && frame.list)
-          capture(*c, recordable ? "a draw that was not ready" : "another pass drawing onto it", device, frame.list, d3d);
+    auto endCompare = [&](ID3D12Device* dev, ID3D12GraphicsCommandList* l, const char* why) {
+      if (Compare* c = hitView ? cmpOf(hitView.Get()) : nullptr; c && !c->captured && dev && l)
+        capture(*c, why, dev, l, d3d);
+    };
+
+    if (!recordable || !ready) {
+      if (hitView) {
+        auto f = frameList();
+        endCompare(dx12Device(), f.list, recordable ? "a draw that was not ready" : "another pass drawing onto it");
       }
-    }
 
-    if (!recordable)
+      if (recordable)
+        g_skipped[SkipNotReady]++;
+
       return;
-
-    if (!ready)
-      return void(g_skipped[SkipNotReady]++);
+    }
 
     auto device = dx12Device();
     auto frame = frameList();   // held to the end: the game's main thread may change frames meanwhile
     auto list = frame.list;
-    auto skip = [](Skip s) { g_skipped[s]++; };
+    auto skip = [&](Skip s) {
+      g_skipped[s]++;
+      endCompare(device, list, SkipName[s]);
+    };
 
     if (!device || !list)
       return skip(SkipNoList);
