@@ -39,7 +39,8 @@ namespace nier {
   // pso = notePipeline's key: the census also checks whether this draw could be sent to DX12 as it is.
   // slot = Context draw slot - 45 (0 Draw, 1 DrawIndexed, 2 / 3 instanced, 4 / 5 indirect), desc = its Hw draw desc,
   // instances = the instanced slots' count
-  void bindCensusDraw(const void* ctx, uint64_t pso, uint32_t slot, const int* desc, uint32_t instances);
+  // a3 / a4: the draw's 3rd / 4th arguments (instances for vf47 / vf48; args buffer object and offset for vf49 / vf50)
+  void bindCensusDraw(const void* ctx, uint64_t pso, uint32_t slot, const int* desc, uint64_t a3, uint64_t a4);
   // Render thread, Context vf11 (clear): recorded on the census frame
   void bindCensusClear(const void* ctx, const uint32_t* desc);
   // Render thread, Context vf18 (copy of a bound render target into another target): recorded on the census frame

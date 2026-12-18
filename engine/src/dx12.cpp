@@ -1,4 +1,5 @@
 #include "dx12.h"
+#include "dxbc.h"
 
 #include <windows.h>
 #include <d3d12.h>
@@ -509,6 +510,49 @@ namespace nier {
       return true;
     }
 
+    // Why a PSO failed, from the shaders' signatures: VS inputs the layout lacks, PS inputs no VS output matches
+    // (D3D12 checks this linkage when it builds the PSO; D3D11 / DXVK let it through)
+    void logLinkage(const PipelineJob& job, const std::vector<D3D12_INPUT_ELEMENT_DESC>& layout) {
+      DxbcSigElement vsIn[32], vsOut[32], psIn[32];
+      size_t nIn = dxbcSignature(job.vs->data(), job.vs->size(), "ISGN", vsIn, 32);
+      size_t nOut = dxbcSignature(job.vs->data(), job.vs->size(), "OSGN", vsOut, 32);
+      size_t nPs = job.ps ? dxbcSignature(job.ps->data(), job.ps->size(), "ISGN", psIn, 32) : 0u;
+      char line[900];
+      int len = snprintf(line, sizeof(line), "    linkage: VS in %zu, VS out %zu, PS in %zu |", nIn, nOut, nPs);
+      auto add = [&](const char* what, const DxbcSigElement& e) {
+        if (len < int(sizeof(line)) - 64)
+          len += snprintf(line + len, sizeof(line) - len, " %s %s%u r%u m%X;", what, e.name, e.index, e.reg, e.mask);
+      };
+
+      for (size_t i = 0; i < nIn && i < 32u; i++) {
+        bool found = vsIn[i].systemValue != 0u;   // SV_VertexID / SV_InstanceID come from the input assembler itself
+
+        for (const auto& l : layout)
+          found = found || (!_stricmp(l.SemanticName, vsIn[i].name) && l.SemanticIndex == vsIn[i].index);
+
+        if (!found)
+          add("layout lacks VS input", vsIn[i]);
+      }
+
+      for (size_t i = 0; i < nPs && i < 32u; i++) {
+        bool found = false, sameReg = false;
+
+        for (size_t o = 0; o < nOut && o < 32u; o++) {
+          if (!_stricmp(vsOut[o].name, psIn[i].name) && vsOut[o].index == psIn[i].index) {
+            found = true;
+            sameReg = vsOut[o].reg == psIn[i].reg;
+          }
+        }
+
+        if (!found)
+          add("no VS output for PS input", psIn[i]);
+        else if (!sameReg)
+          add("PS input in another register than VS output", psIn[i]);
+      }
+
+      log("%s", line);
+    }
+
     // Builds a PSO from the game's own shaders with neutral fixed-function state; the real blend / raster /
     // depth states and target formats come with the draw path (stage 3). Only the result is kept for now.
     void buildPipeline(const PipelineJob& job) {
@@ -612,6 +656,7 @@ namespace nier {
 
         log("dx12 PSO FAILED hr=%08X: VS %zu bytes, PS %zu bytes, %zu elements:%s | %s", uint32_t(hr), job.vs->size(),
           job.ps ? job.ps->size() : size_t(0), layout.size(), elements, targets);
+        logLinkage(job, layout);
       }
     }
 

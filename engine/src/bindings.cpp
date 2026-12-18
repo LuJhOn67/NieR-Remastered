@@ -502,7 +502,7 @@ namespace nier {
   }
 
 
-  void bindCensusDraw(const void* ctx, uint64_t pso, uint32_t slot, const int* desc, uint32_t instances) {
+  void bindCensusDraw(const void* ctx, uint64_t pso, uint32_t slot, const int* desc, uint64_t a3, uint64_t a4) {
     if (!g_frame || !ctx)
       return;
 
@@ -575,7 +575,7 @@ namespace nier {
     }
 
     bool ready = checkDraw(ctx, pso);
-    drawPathDraw(ctx, g_d3d, ready, pso, slot, desc, instances, tables);
+    drawPathDraw(ctx, g_d3d, ready, pso, slot, desc, a3, a4, tables);
   }
 
 

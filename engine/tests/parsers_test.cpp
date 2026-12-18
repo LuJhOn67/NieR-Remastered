@@ -133,6 +133,31 @@ int main() {
   assert(dxbcVersion(bc.data(), bc.size()) == 0);
   assert(dxbcVersion(bc.data(), 20) == 0);
 
+  // DXBC signature: an ISGN chunk with POSITION0 (r0, xyz) and TEXCOORD3 (r1, xy)
+  {
+    std::vector<uint8_t> sig(32 + 4 + 8 + 8 + 2 * 24 + 32, 0);
+    auto put = [&](size_t off, uint32_t v) { std::memcpy(&sig[off], &v, 4); };
+    std::memcpy(sig.data(), "DXBC", 4);
+    put(28, 1);
+    put(32, 36);
+    std::memcpy(&sig[36], "ISGN", 4);
+    size_t data = 44, chunk = sig.size() - data;
+    put(40, uint32_t(chunk));
+    put(data, 2);
+    put(data + 4, 8);
+    size_t names = 8 + 2 * 24;
+    std::memcpy(&sig[data + names], "POSITION\0TEXCOORD", 18);
+    put(data + 8, uint32_t(names));      put(data + 12, 0); put(data + 24, 0); sig[data + 28] = 0x7;
+    put(data + 32, uint32_t(names + 9)); put(data + 36, 3); put(data + 48, 1); sig[data + 52] = 0x3;
+    DxbcSigElement el[4];
+    assert(dxbcSignature(sig.data(), sig.size(), "ISGN", el, 4) == 2);
+    assert(!std::strcmp(el[0].name, "POSITION") && el[0].reg == 0 && el[0].mask == 0x7);
+    assert(!std::strcmp(el[1].name, "TEXCOORD") && el[1].index == 3 && el[1].reg == 1 && el[1].mask == 0x3);
+    assert(dxbcSignature(sig.data(), sig.size(), "OSGN", el, 4) == 0);
+    put(data, 1000);                     // more entries than the chunk holds
+    assert(dxbcSignature(sig.data(), sig.size(), "ISGN", el, 4) == 0);
+  }
+
   // Ring versions keep the ring head 256-aligned (CBVs after a structured buffer) and leave room for the stride
   for (uint32_t stride : { 0u, 1u, 16u, 32u, 48u, 64u, 256u, 260u }) {
     for (uint32_t size : { 1u, 4u, 255u, 256u, 300u, 4800u }) {

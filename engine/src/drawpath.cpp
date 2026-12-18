@@ -251,6 +251,33 @@ namespace nier {
       return true;
     }
 
+    // ExecuteIndirect signatures for one D3D11-style draw (DrawInstanced / DrawIndexedInstanced args), made once
+    ComPtr<ID3D12CommandSignature> g_drawSig, g_indexedSig;
+
+    ID3D12CommandSignature* signatureFor(ID3D12Device* device, bool indexed) {
+      ComPtr<ID3D12CommandSignature>& sig = indexed ? g_indexedSig : g_drawSig;
+
+      if (!sig) {
+        D3D12_INDIRECT_ARGUMENT_DESC arg = { };
+        arg.Type = indexed ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+        D3D12_COMMAND_SIGNATURE_DESC d = { };
+        d.ByteStride = indexed ? sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) : sizeof(D3D12_DRAW_ARGUMENTS);
+        d.NumArgumentDescs = 1;
+        d.pArgumentDescs = &arg;
+        device->CreateCommandSignature(&d, nullptr, IID_PPV_ARGS(&sig));
+      }
+
+      return sig.Get();
+    }
+
+    // Our GPU copy of a target, made now if the census has not made it yet
+    bool copyOf(ID3D11Resource* game, DxCopy& out) {
+      if (dx12FindCopy(BindKind::GpuResource, game, out) == DxFind::Ok && out.resource)
+        return true;
+
+      return dx12EnsureGpuResource(game) && dx12FindCopy(BindKind::GpuResource, game, out) == DxFind::Ok && out.resource;
+    }
+
     // Render / depth target copies are made in their target state (DEPTH_WRITE / RENDER_TARGET); a census frame
     // also reads them, so their state is tracked here and every one goes back home when the census ends
     struct Tracked {
@@ -545,7 +572,8 @@ namespace nier {
         D3D11_RENDER_TARGET_VIEW_DESC vd;
         v->GetDesc(&vd);
 
-        if (!game || dx12FindCopy(BindKind::GpuResource, game.Get(), ours) != DxFind::Ok || !ours.resource) {
+        // A clear can come before the census's first draw onto this target: its copy is made here then
+        if (!game || !copyOf(game.Get(), ours)) {
           g_clearsSkipped++;
           continue;
         }
@@ -574,7 +602,7 @@ namespace nier {
       D3D12_CPU_DESCRIPTOR_HANDLE h;
 
       if ((vd.Flags & (D3D11_DSV_READ_ONLY_DEPTH | D3D11_DSV_READ_ONLY_STENCIL))
-       || !game || dx12FindCopy(BindKind::GpuResource, game.Get(), ours) != DxFind::Ok || !ours.resource) {
+       || !game || !copyOf(game.Get(), ours)) {
         g_clearsSkipped++;
         return;
       }
@@ -690,7 +718,7 @@ namespace nier {
 
 
   void drawPathDraw(const void* ctx, ID3D11DeviceContext* d3d, bool ready, uint64_t pso, uint32_t slot, const int* desc,
-      uint32_t instances, const TableHandles tables[2]) {
+      uint64_t a3, uint64_t a4, const TableHandles tables[2]) {
     auto fixed = currentFixedState(const_cast<void*>(ctx));
 
     if (fixed && d3d) {
@@ -736,8 +764,26 @@ namespace nier {
     if (!device || !list)
       return skip(SkipNoList);
 
-    if (slot > 3u || !desc || uint32_t(desc[0]) > 4u)
+    if (slot > 5u || !desc || uint32_t(desc[0]) > 4u)
       return skip(SkipKind);
+
+    // Indirect draws (vf49 / vf50): args buffer object a3 {+0x18 impl {ID3D11Buffer*}}, byte offset a4
+    bool indirect = slot >= 4u, indexed = slot == 1u || slot == 3u || slot == 5u;
+    DxCopy args;
+
+    if (indirect) {
+      auto argsObj = reinterpret_cast<const void*>(a3);
+      auto impl = argsObj ? field<const void*>(argsObj, 0x18) : nullptr;
+      auto buffer = impl ? field<ID3D11Resource*>(impl, 0) : nullptr;
+
+      // A registered copy first (args written by the CPU are mirrored), else the GPU copy (args written by compute)
+      const void* key;
+      BindKind kind;
+      bool found = buffer && bindFind(buffer, key, kind) && dx12FindCopy(kind, key, args) == DxFind::Ok && args.resource;
+
+      if (!buffer || (!found && !copyOf(buffer, args)) || args.offset)
+        return skip(SkipBuffer);
+    }
 
     if (!tables[0].ok || !tables[1].ok)
       return skip(SkipTables);
@@ -821,7 +867,7 @@ namespace nier {
 
     D3D12_INDEX_BUFFER_VIEW ib = { };
 
-    if (slot == 1u || slot == 3u) {
+    if (indexed) {
       auto impl = field<const void*>(ctx, IndexBufferImpl);
       auto buffer = impl ? field<const void*>(impl, 0) : nullptr;
       uint64_t size;
@@ -883,7 +929,7 @@ namespace nier {
     list->SetGraphicsRootDescriptorTable(3, tables[1].samplers);
     list->IASetVertexBuffers(0, 8, vbs);
 
-    if (slot == 1u || slot == 3u)
+    if (indexed)
       list->IASetIndexBuffer(&ib);
 
     list->IASetPrimitiveTopology(topologyOf(uint32_t(desc[0])));
@@ -927,9 +973,20 @@ namespace nier {
     // Hw draw descs (FINDINGS: vf45-vf48): Draw {type, first vertex, prims}; DrawIndexed {type, base vertex,
     // first index (+ ctx+0x150), ?, prims}; the instanced slots take the instance count as their third argument
     uint32_t type = uint32_t(desc[0]);
-    UINT inst = slot >= 2u ? instances : 1u;
+    UINT inst = slot >= 2u ? UINT(a3) : 1u;
 
-    if (slot == 0u || slot == 2u)
+    if (indirect) {
+      // The args as D3D11 reads them (no index start added); a compute-written args buffer moves like a VB
+      ID3D12CommandSignature* sig = signatureFor(device, indexed);
+
+      if (!sig)
+        return skip(SkipKind);
+
+      if (args.resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        moveTo(list, args.resource.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+
+      list->ExecuteIndirect(sig, 1, args.resource.Get(), a4, nullptr, 0);
+    } else if (!indexed)
       list->DrawInstanced(countOf(type, desc[2]), inst, UINT(desc[1]), 0);
     else
       list->DrawIndexedInstanced(countOf(type, desc[4]), inst, UINT(field<int32_t>(ctx, IndexStart) + desc[2]), desc[1], 0);
