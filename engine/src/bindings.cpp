@@ -621,8 +621,8 @@ namespace nier {
   }
 
 
-  void bindCensusDispatch(const void* computeCtx) {
-    if (!g_frame || !computeCtx || !g_armed || *reinterpret_cast<const volatile uint64_t*>(g_frame) != g_censusFrame)
+  void bindCensusDispatch(const void* computeCtx, const uint32_t* desc) {
+    if (!g_frame || !computeCtx || !desc || !g_armed || *reinterpret_cast<const volatile uint64_t*>(g_frame) != g_censusFrame)
       return;
 
     // The compute context has no state cache: it binds straight to D3D11 (FINDINGS: Hw compute context), so read it back
@@ -645,14 +645,22 @@ namespace nier {
     g_d3d = d3d;                                  // read-backs of buffers it finds go through this context
     g_census.dispatches++;
 
-    if (!computeShaderKnown(cs.Get()))
+    auto bytecode = computeShaderBytecode(cs.Get());
+
+    if (!bytecode)
       g_census.csUnknown++;
 
-    for (auto& b : cbs) { count(CatCb, b); if (b) b->Release(); }
-    for (auto& v : srvs) { count(CatSrv, v); if (v) v->Release(); }
-    for (auto& s : samplers) { count(CatSampler, s); if (s) s->Release(); }
+    // The objects stay bound while the dispatch runs: the raw pointers outlive our references
+    StageBindings b;
 
-    for (auto& u : uavs) {
+    for (uint32_t i = 0; i < 14u; i++) { count(CatCb, b.cb[i] = cbs[i]); if (cbs[i]) cbs[i]->Release(); }
+    for (uint32_t i = 0; i < 32u; i++) { count(CatSrv, b.srv[i] = srvs[i]); if (srvs[i]) srvs[i]->Release(); }
+    for (uint32_t i = 0; i < 16u; i++) { count(CatSampler, b.sampler[i] = samplers[i]); if (samplers[i]) samplers[i]->Release(); }
+
+    for (uint32_t i = 0; i < 8u; i++) {
+      auto u = uavs[i];
+      b.uav[i] = u;
+
       if (!u)
         continue;
 
@@ -666,6 +674,9 @@ namespace nier {
       if (!res || (dx12FindCopy(BindKind::GpuResource, res.Get(), copy) != DxFind::Ok && !dx12EnsureGpuResource(res.Get())))
         g_census.uavMissing++;
     }
+
+    TableHandles tables = tablesDraw(2u, b);
+    drawPathDispatch(cs.Get(), bytecode.get(), tables, desc[0], desc[1], desc[2]);
   }
 
 
@@ -675,7 +686,7 @@ namespace nier {
     DispatchFn g_dispatch = nullptr;
 
     int __fastcall dispatchHook(void* ctx, const uint32_t* desc) {
-      bindCensusDispatch(ctx);
+      bindCensusDispatch(ctx, desc);
       return g_dispatch(ctx, desc);
     }
   }

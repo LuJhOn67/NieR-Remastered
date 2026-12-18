@@ -33,8 +33,8 @@ namespace nier {
       "ring offset not a whole element", "view does not fit the copy", "format differs (copy's format used)",
       "only sRGB / linear differs (copy's used)", "heap full" };
 
-    enum Slot : uint32_t { SlotCbv, SlotSrv, SlotSampler, SlotCount };
-    const char* const SlotName[SlotCount] = { "CBV", "SRV", "sampler" };
+    enum Slot : uint32_t { SlotCbv, SlotSrv, SlotSampler, SlotUav, SlotCount };
+    const char* const SlotName[SlotCount] = { "CBV", "SRV", "sampler", "UAV" };
 
     // Render thread, with the bindings lock held (census only): no lock of its own
     ComPtr<ID3D12DescriptorHeap>       g_heap, g_samplerHeap;
@@ -201,6 +201,95 @@ namespace nier {
       }
     }
 
+    void nullUav(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE dst) {
+      D3D12_UNORDERED_ACCESS_VIEW_DESC u = { };
+      u.Format = DXGI_FORMAT_R32_UINT;
+      u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+      device->CreateUnorderedAccessView(nullptr, nullptr, &u, dst);
+    }
+
+    // A compute UAV on our GPU copy of its resource (D3D11 and D3D12 UAV descs share their dimension values and
+    // fields); append / counter buffers need a counter resource: not handled
+    Result writeUav(ID3D12Device* device, const void* obj, D3D12_CPU_DESCRIPTOR_HANDLE dst, ID3D12Resource*& written) {
+      written = nullptr;
+
+      if (!obj) {
+        nullUav(device, dst);
+        return REmpty;
+      }
+
+      auto view = static_cast<ID3D11UnorderedAccessView*>(const_cast<void*>(obj));
+      D3D11_UNORDERED_ACCESS_VIEW_DESC vd;
+      view->GetDesc(&vd);
+      ComPtr<ID3D11Resource> res;
+      view->GetResource(&res);
+      DxCopy copy;
+
+      if (!res || dx12FindCopy(BindKind::GpuResource, res.Get(), copy) != DxFind::Ok || !copy.resource) {
+        nullUav(device, dst);
+        return RNoCopy;
+      }
+
+      if (!(copy.resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) || copy.offset) {
+        nullUav(device, dst);
+        return RBadView;
+      }
+
+      D3D12_UNORDERED_ACCESS_VIEW_DESC d = { };
+      d.Format = vd.Format;
+      d.ViewDimension = D3D12_UAV_DIMENSION(vd.ViewDimension);
+
+      switch (vd.ViewDimension) {
+        case D3D11_UAV_DIMENSION_BUFFER: {
+          if (vd.Buffer.Flags & (D3D11_BUFFER_UAV_FLAG_APPEND | D3D11_BUFFER_UAV_FLAG_COUNTER)) {
+            nullUav(device, dst);
+            return RBadView;
+          }
+
+          d.Buffer.FirstElement = vd.Buffer.FirstElement;
+          d.Buffer.NumElements = vd.Buffer.NumElements;
+
+          if (vd.Buffer.Flags & D3D11_BUFFER_UAV_FLAG_RAW)
+            d.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+          else if (vd.Format == DXGI_FORMAT_UNKNOWN) {
+            ComPtr<ID3D11Buffer> buffer;
+            D3D11_BUFFER_DESC bd = { };
+
+            if (SUCCEEDED(res.As(&buffer)))
+              buffer->GetDesc(&bd);
+
+            d.Buffer.StructureByteStride = bd.StructureByteStride;
+
+            if (!bd.StructureByteStride) {
+              nullUav(device, dst);
+              return RBadView;
+            }
+          }
+          break;
+        }
+        case D3D11_UAV_DIMENSION_TEXTURE1D:      d.Texture1D.MipSlice = vd.Texture1D.MipSlice; break;
+        case D3D11_UAV_DIMENSION_TEXTURE1DARRAY:
+          d.Texture1DArray = { vd.Texture1DArray.MipSlice, vd.Texture1DArray.FirstArraySlice, vd.Texture1DArray.ArraySize };
+          break;
+        case D3D11_UAV_DIMENSION_TEXTURE2D:      d.Texture2D.MipSlice = vd.Texture2D.MipSlice; break;
+        case D3D11_UAV_DIMENSION_TEXTURE2DARRAY:
+          d.Texture2DArray.MipSlice = vd.Texture2DArray.MipSlice;
+          d.Texture2DArray.FirstArraySlice = vd.Texture2DArray.FirstArraySlice;
+          d.Texture2DArray.ArraySize = vd.Texture2DArray.ArraySize;
+          break;
+        case D3D11_UAV_DIMENSION_TEXTURE3D:
+          d.Texture3D = { vd.Texture3D.MipSlice, vd.Texture3D.FirstWSlice, vd.Texture3D.WSize };
+          break;
+        default:
+          nullUav(device, dst);
+          return RBadView;
+      }
+
+      device->CreateUnorderedAccessView(copy.resource.Get(), nullptr, &d, dst);
+      written = copy.resource.Get();
+      return ROk;
+    }
+
     // D3D11 and D3D12 sampler descs hold the same fields with the same enum values
     D3D12_SAMPLER_DESC samplerOf(const void* obj) {
       D3D12_SAMPLER_DESC d = { };
@@ -306,20 +395,29 @@ namespace nier {
       h = hashBytes(&b.srv[i], sizeof(b.srv[i]), hashBytes(&srvs[i].copy.offset, sizeof(uint64_t), h ^ srvs[i].r));
     }
 
+    // Target and UAV copies change state during a census: the draw path moves the ones this stage reads
     for (UINT i = 0; i < TableSrv; i++) {
       if (srvs[i].r == ROk && srvs[i].copy.resource
-       && (srvs[i].copy.resource->GetDesc().Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
+       && (srvs[i].copy.resource->GetDesc().Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+                                                    | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
         out.reads[out.readCount++] = srvs[i].copy.resource.Get();
     }
 
-    if (auto it = g_tables.find(h); it != g_tables.end()) {
+    if (stage == 2u) {
+      for (UINT i = 0; i < TableUav; i++)
+        h = hashBytes(&b.uav[i], sizeof(b.uav[i]), h);
+    }
+
+    if (auto it = g_tables.find(h); it != g_tables.end() && stage != 2u) {
       g_reused++;
       out.table = gpuAt(g_heap.Get(), g_inc, it->second);
       out.ok = samplersOk;
       return out;
     }
 
-    UINT size = TableCbv + TableSrv + (stage == 1u ? TableUav : 0u);
+    // shortcut: compute tables are never reused (their written copies are found while writing the UAVs); dispatches
+    // are a few hundred per frame
+    UINT size = TableCbv + TableSrv + (stage >= 1u ? TableUav : 0u);
 
     if (g_used + size > ResourceDescriptors) {
       for (auto cb : b.cb)
@@ -333,7 +431,10 @@ namespace nier {
 
     UINT first = g_used;
     g_used += size;
-    g_tables.emplace(h, first);
+
+    if (stage != 2u)
+      g_tables.emplace(h, first);
+
     g_built++;
 
     for (UINT i = 0; i < TableCbv; i++)
@@ -343,11 +444,15 @@ namespace nier {
       g_results[SlotSrv][writeSrv(device, b.srv[i], srvs[i], at(g_heap.Get(), g_inc, first + TableCbv + i))]++;
 
     // The Hw state cache keeps no pixel shader UAVs (none seen bound): null ones keep the table valid
-    for (UINT i = 0; i < (stage == 1u ? TableUav : 0u); i++) {
-      D3D12_UNORDERED_ACCESS_VIEW_DESC u = { };
-      u.Format = DXGI_FORMAT_R32_UINT;
-      u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-      device->CreateUnorderedAccessView(nullptr, nullptr, &u, at(g_heap.Get(), g_inc, first + TableCbv + TableSrv + i));
+    for (UINT i = 0; i < (stage == 1u ? TableUav : 0u); i++)
+      nullUav(device, at(g_heap.Get(), g_inc, first + TableCbv + TableSrv + i));
+
+    for (UINT i = 0; i < (stage == 2u ? TableUav : 0u); i++) {
+      ID3D12Resource* written = nullptr;
+      g_results[SlotUav][writeUav(device, b.uav[i], at(g_heap.Get(), g_inc, first + TableCbv + TableSrv + i), written)]++;
+
+      if (written)
+        out.writes[out.writeCount++] = written;
     }
 
     out.table = gpuAt(g_heap.Get(), g_inc, first);

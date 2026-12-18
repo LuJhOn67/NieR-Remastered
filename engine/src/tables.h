@@ -8,11 +8,13 @@
 
 namespace nier {
 
-  // Stage 3, descriptor tables: one draw's bindings of one shader stage (0 = VS, 1 = PS) from the Hw state cache
+  // Stage 3, descriptor tables: one draw's bindings of one shader stage (0 = VS, 1 = PS) from the Hw state cache,
+  // or a dispatch's (2 = CS) read back from the D3D11 compute state
   struct StageBindings {
     const void* cb[14] = { };        // ID3D11Buffer*
     const void* srv[32] = { };       // ID3D11ShaderResourceView*
     const void* sampler[16] = { };   // ID3D11SamplerState*
+    const void* uav[8] = { };        // ID3D11UnorderedAccessView* (CS only)
   };
 
   // Census frame only (render thread, bindings lock held): every draw's VS / PS bindings become DX12 descriptor
@@ -27,6 +29,9 @@ namespace nier {
     // Render / depth target copies this stage reads: they live in target states, the draw path moves them
     ID3D12Resource*             reads[32] = { };
     uint32_t                    readCount = 0;
+    // Copies this stage writes through UAVs (CS)
+    ID3D12Resource*             writes[8] = { };
+    uint32_t                    writeCount = 0;
   };
 
   void tablesBegin();

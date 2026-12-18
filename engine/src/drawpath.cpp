@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <atomic>
@@ -56,11 +57,15 @@ namespace nier {
     bool firstUse(ID3D12Resource* r, std::pair<UINT, UINT> part) {
       return g_cleared.emplace(r, part.first, part.second).second;
     }
-    bool                                            g_heapsSet = false;
+    uint64_t                                        g_heapsList = 0;   // the list id our heaps were set on
     // Census draws by target set (RT count, first RT format, DSV format, viewport size): where the passes are
     std::unordered_map<uint64_t, uint64_t>          g_targetSets;
     uint64_t                                        g_recorded = 0, g_skipped[SkipCount] = { };
     uint64_t                                        g_clears = 0, g_clearsSkipped = 0, g_copies = 0, g_copiesSkipped = 0;
+    enum DispatchSkip : uint32_t { DsNoList, DsShader, DsPso, DsTables, DsFeedback, DsCount };
+    const char* const DispatchSkipName[DsCount] = { "no open command list", "CS bytecode unknown", "no compute PSO",
+      "tables not built", "reads a copy it writes" };
+    uint64_t                                        g_dispatches = 0, g_dispatchSkipped[DsCount] = { };
 
     // A compared depth target: one of the first MaxCompared depth views drawn (scene depth, shadow cascades),
     // copied on both sides when its pass ends
@@ -228,7 +233,8 @@ namespace nier {
     }
 
     // Our copy of a bound buffer: GPU address of byte 0 of the game's buffer, bytes from there
-    bool bufferAt(const void* d3dBuffer, D3D12_GPU_VIRTUAL_ADDRESS& va, uint64_t& size) {
+    // written = the copy when compute writes it (UAV flag): its state is tracked, the draw moves it
+    bool bufferAt(const void* d3dBuffer, D3D12_GPU_VIRTUAL_ADDRESS& va, uint64_t& size, ID3D12Resource** written = nullptr) {
       const void* key;
       BindKind kind;
       DxCopy copy;
@@ -238,6 +244,10 @@ namespace nier {
 
       va = copy.resource->GetGPUVirtualAddress() + copy.offset;
       size = copy.size ? copy.size : copy.resource->GetDesc().Width - copy.offset;
+
+      if (written)
+        *written = (copy.resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ? copy.resource.Get() : nullptr;
+
       return true;
     }
 
@@ -287,6 +297,29 @@ namespace nier {
       }
 
       g_states.clear();
+    }
+
+    // snprintf onto a line that stops growing at its end (len never passes cap - 1)
+    void addf(char* buf, size_t cap, int& len, const char* fmt, ...) {
+      if (len < 0 || size_t(len) + 1u >= cap)
+        return;
+
+      va_list args;
+      va_start(args, fmt);
+      int n = vsnprintf(buf + len, cap - size_t(len), fmt, args);
+      va_end(args);
+      len = n < 0 ? len : int(std::min<size_t>(size_t(len) + size_t(n), cap - 1u));
+    }
+
+    // The shader-visible heaps go on every list we record into: a frame change mid-census opens a new one
+    void setHeaps(ID3D12GraphicsCommandList* list, uint64_t id) {
+      if (id == g_heapsList)
+        return;
+
+      ID3D12DescriptorHeap* heaps[2];
+      tablesHeaps(heaps[0], heaps[1]);
+      list->SetDescriptorHeaps(2, heaps);
+      g_heapsList = id;
     }
 
     // Copies the compared target on both sides (its pass just ended): DX12 into a readback buffer, D3D11 into a
@@ -460,9 +493,11 @@ namespace nier {
     g_rtvOf.clear();
     g_cleared.clear();
     g_targetSets.clear();
-    g_heapsSet = false;
+    g_heapsList = 0;
     g_recorded = 0;
     g_clears = g_clearsSkipped = g_copies = g_copiesSkipped = 0;
+    g_dispatches = 0;
+    std::memset(g_dispatchSkipped, 0, sizeof(g_dispatchSkipped));
     std::memset(g_skipped, 0, sizeof(g_skipped));
     g_cmps.clear();         // the last census's copies: its frame finished long ago
     g_lastDsv = nullptr;
@@ -603,6 +638,57 @@ namespace nier {
   }
 
 
+  void drawPathDispatch(const void* cs, const std::vector<uint8_t>* bytecode, const TableHandles& tables, UINT x, UINT y, UINT z) {
+    if (!bytecode)
+      return void(g_dispatchSkipped[DsShader]++);
+
+    // Before the list lock: a first use compiles the PSO, and the game's main thread waits on that lock to change frames
+    ID3D12PipelineState* pso = dx12ComputePipeline(cs, bytecode);
+    ID3D12RootSignature* root = dx12ComputeRootSignature();
+
+    if (!pso || !root)
+      return void(g_dispatchSkipped[DsPso]++);
+
+    auto device = dx12Device();
+    auto frame = frameList();
+    ID3D12GraphicsCommandList* list = frame.list;
+
+    if (!device || !list)
+      return void(g_dispatchSkipped[DsNoList]++);
+
+    if (!tables.ok)
+      return void(g_dispatchSkipped[DsTables]++);
+
+    for (uint32_t w = 0; w < tables.writeCount; w++) {
+      for (uint32_t r = 0; r < tables.readCount; r++) {
+        if (tables.writes[w] == tables.reads[r])
+          return void(g_dispatchSkipped[DsFeedback]++);
+      }
+    }
+
+    for (uint32_t r = 0; r < tables.readCount; r++)
+      moveTo(list, tables.reads[r], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+    for (uint32_t w = 0; w < tables.writeCount; w++)
+      moveTo(list, tables.writes[w], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    // D3D11 orders UAV writes between dispatches by itself; D3D12 needs a UAV barrier
+    if (tables.writeCount) {
+      D3D12_RESOURCE_BARRIER b = { };
+      b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+      list->ResourceBarrier(1, &b);
+    }
+
+    setHeaps(list, frame.id);
+    list->SetComputeRootSignature(root);
+    list->SetPipelineState(pso);
+    list->SetComputeRootDescriptorTable(0, tables.table);
+    list->SetComputeRootDescriptorTable(1, tables.samplers);
+    list->Dispatch(x, y, z);
+    g_dispatches++;
+  }
+
+
   void drawPathDraw(const void* ctx, ID3D11DeviceContext* d3d, bool ready, uint64_t pso, uint32_t slot, const int* desc,
       uint32_t instances, const TableHandles tables[2]) {
     auto fixed = currentFixedState(const_cast<void*>(ctx));
@@ -715,6 +801,7 @@ namespace nier {
 
     // Vertex / index buffers before anything is recorded: a draw is either recorded whole or skipped
     D3D12_VERTEX_BUFFER_VIEW vbs[8] = { };
+    ID3D12Resource* computeWritten[9] = { };   // VB / IB copies compute writes
 
     for (uint32_t i = 0; i < 8u; i++) {
       auto vb = field<const void*>(ctx, VertexBuffers + 8u * i);
@@ -726,7 +813,7 @@ namespace nier {
       D3D12_GPU_VIRTUAL_ADDRESS va;
       uint64_t size;
 
-      if (!bufferAt(vb, va, size) || offset >= size)
+      if (!bufferAt(vb, va, size, &computeWritten[i]) || offset >= size)
         return skip(SkipBuffer);
 
       vbs[i] = { va + offset, UINT(size - offset), field<uint32_t>(ctx, VertexStrides + 4u * i) };
@@ -739,7 +826,7 @@ namespace nier {
       auto buffer = impl ? field<const void*>(impl, 0) : nullptr;
       uint64_t size;
 
-      if (!buffer || !bufferAt(buffer, ib.BufferLocation, size))
+      if (!buffer || !bufferAt(buffer, ib.BufferLocation, size, &computeWritten[8]))
         return skip(SkipBuffer);
 
       ib.SizeInBytes = UINT(size);
@@ -783,13 +870,12 @@ namespace nier {
         moveTo(list, tables[st].reads[i], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
 
-    if (!g_heapsSet) {
-      ID3D12DescriptorHeap* heaps[2];
-      tablesHeaps(heaps[0], heaps[1]);
-      list->SetDescriptorHeaps(2, heaps);
-      g_heapsSet = true;
+    for (auto b : computeWritten) {
+      if (b)
+        moveTo(list, b, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER);
     }
 
+    setHeaps(list, frame.id);
     list->SetPipelineState(state.Get());
     list->SetGraphicsRootDescriptorTable(0, tables[0].table);
     list->SetGraphicsRootDescriptorTable(1, tables[0].samplers);
@@ -869,24 +955,33 @@ namespace nier {
 
     restoreStates(list);   // every target copy back to its own state (or just forgotten if no list is open)
 
-    char line[700];
-    int len = snprintf(line, sizeof(line), "  draws on DX12 (every pass): %llu recorded, game clears %llu recorded / %llu skipped, "
+    char line[2048];
+    int len = 0;
+    addf(line, sizeof(line), len, "  draws on DX12 (every pass): %llu recorded, game clears %llu recorded / %llu skipped, "
       "target copies %llu recorded / %llu skipped", static_cast<unsigned long long>(g_recorded), static_cast<unsigned long long>(g_clears),
       static_cast<unsigned long long>(g_clearsSkipped), static_cast<unsigned long long>(g_copies), static_cast<unsigned long long>(g_copiesSkipped));
 
+    addf(line, sizeof(line), len, ", dispatches %llu recorded", static_cast<unsigned long long>(g_dispatches));
+
+    for (uint32_t d = 0; d < DsCount; d++) {
+      if (g_dispatchSkipped[d])
+        addf(line, sizeof(line), len, ", dispatch skipped (%s) %llu", DispatchSkipName[d],
+          static_cast<unsigned long long>(g_dispatchSkipped[d]));
+    }
+
     for (uint32_t s = 0; s < SkipCount; s++) {
       if (g_skipped[s])
-        len += snprintf(line + len, sizeof(line) - len, ", skipped %llu (%s)", static_cast<unsigned long long>(g_skipped[s]), SkipName[s]);
+        addf(line, sizeof(line), len, ", skipped %llu (%s)", static_cast<unsigned long long>(g_skipped[s]), SkipName[s]);
     }
 
     // The 6 biggest target sets
     std::vector<std::pair<uint64_t, uint64_t>> sets(g_targetSets.begin(), g_targetSets.end());
     std::sort(sets.begin(), sets.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
-    len += snprintf(line + len, sizeof(line) - len, " | draws by targets (RTs, RT0 fmt, DSV fmt, viewport):");
+    addf(line, sizeof(line), len, " | draws by targets (RTs, RT0 fmt, DSV fmt, viewport):");
 
     for (size_t i = 0; i < sets.size() && i < 6u && len < int(sizeof(line)) - 48; i++) {
       uint64_t s = sets[i].first;
-      len += snprintf(line + len, sizeof(line) - len, " %llu x [%llu, %llu, %llu, %llux%llu]", static_cast<unsigned long long>(sets[i].second),
+      addf(line, sizeof(line), len, " %llu x [%llu, %llu, %llu, %llux%llu]", static_cast<unsigned long long>(sets[i].second),
         s & 0xFu, (s >> 4) & 0xFFu, (s >> 12) & 0xFFu, (s >> 20) & 0xFFFFu, (s >> 36) & 0xFFFFu);
     }
 

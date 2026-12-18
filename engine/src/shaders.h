@@ -1,5 +1,9 @@
 #pragma once
 
+#include <cstdint>
+#include <memory>
+#include <vector>
+
 #include "hooks.h"
 
 namespace nier {
@@ -19,8 +23,8 @@ namespace nier {
   // Returns the combination's key for dx12FindPipeline.
   uint64_t notePipeline(const void* vsImpl, const void* psImpl, const void* layoutImpl, void* ctx, uint32_t hwType);
 
-  // The compute shader's DXBC was seen at creation (key: the ID3D11ComputeShader*)
-  bool computeShaderKnown(const void* cs);
+  // The compute shader's DXBC seen at creation (key: the ID3D11ComputeShader*), null if not seen
+  std::shared_ptr<const std::vector<uint8_t>> computeShaderBytecode(const void* cs);
 
   void reportShaders(uint32_t seconds);
 

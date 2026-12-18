@@ -265,9 +265,10 @@ namespace nier {
   }
 
 
-  bool computeShaderKnown(const void* cs) {
+  std::shared_ptr<const std::vector<uint8_t>> computeShaderBytecode(const void* cs) {
     std::lock_guard lock(g_lock);
-    return cs && g_cs.count(cs) != 0;
+    auto it = cs ? g_cs.find(cs) : g_cs.end();
+    return it == g_cs.end() ? nullptr : it->second;
   }
 
 

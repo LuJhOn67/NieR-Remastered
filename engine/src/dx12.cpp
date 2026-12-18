@@ -73,7 +73,11 @@ namespace nier {
     ComPtr<ID3D12Fence>               g_fence;
     HANDLE                            g_fenceEvent = nullptr;
     uint64_t                          g_fenceValue = 0;
-    ComPtr<ID3D12RootSignature>       g_rootSignature;
+    ComPtr<ID3D12RootSignature>       g_rootSignature, g_computeRoot;
+    std::atomic<bool>                 g_computeRootReady{ false };
+    std::mutex                        g_csLock;
+    std::unordered_map<const void*, ComPtr<ID3D12PipelineState>> g_csPsos;   // ID3D11ComputeShader* -> PSO (null = failed)
+    std::atomic<uint64_t>             g_csOk, g_csFailed;
 
     std::atomic<uint64_t>             g_psoOk, g_psoFailed;
     std::mutex                        g_psoLock;
@@ -486,6 +490,22 @@ namespace nier {
         return false;
       }
 
+      // Compute: one CBV / SRV / UAV table (14 + 32 + 8, like the PS table) and a sampler table
+      D3D12_ROOT_PARAMETER cs[2] = { };
+      table(cs[0], psRanges, 3, D3D12_SHADER_VISIBILITY_ALL);
+      table(cs[1], samplers, 1, D3D12_SHADER_VISIBILITY_ALL);
+      desc.NumParameters = 2;
+      desc.pParameters = cs;
+      desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+      blob.Reset();
+      error.Reset();
+
+      if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error))
+       || FAILED(g_device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&g_computeRoot))))
+        log("dx12: compute root signature FAILED%s%s", error ? ": " : "", error ? static_cast<const char*>(error->GetBufferPointer()) : "");
+      else
+        g_computeRootReady = true;
+
       return true;
     }
 
@@ -842,6 +862,42 @@ namespace nier {
   }
 
 
+  ID3D12RootSignature* dx12ComputeRootSignature() {
+    return g_computeRootReady.load(std::memory_order_acquire) ? g_computeRoot.Get() : nullptr;
+  }
+
+
+  ID3D12PipelineState* dx12ComputePipeline(const void* cs, const std::vector<uint8_t>* bytecode) {
+    ID3D12RootSignature* root = dx12ComputeRootSignature();
+
+    if (!cs || !root || !g_device || g_broken)
+      return nullptr;
+
+    std::lock_guard lock(g_csLock);
+    auto it = g_csPsos.find(cs);
+
+    if (it == g_csPsos.end()) {
+      // Made on first use (census only, render thread): the game's DXBC as it is, D3D12 takes it like D3D11
+      ComPtr<ID3D12PipelineState> pso;
+
+      if (bytecode && !bytecode->empty()) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC d = { };
+        d.pRootSignature = root;
+        d.CS = { bytecode->data(), bytecode->size() };
+        HRESULT hr = g_device->CreateComputePipelineState(&d, IID_PPV_ARGS(&pso));
+
+        if (FAILED(hr) && g_csFailed.load(std::memory_order_relaxed) < 8u)
+          log("dx12: compute PSO FAILED hr=%08X (%zu bytes of DXBC)", uint32_t(hr), bytecode->size());
+      }
+
+      (pso ? g_csOk : g_csFailed).fetch_add(1, std::memory_order_relaxed);
+      it = g_csPsos.emplace(cs, std::move(pso)).first;
+    }
+
+    return it->second.Get();
+  }
+
+
   ID3D12Device* dx12Device() {
     return g_broken || !g_ringReady.load(std::memory_order_acquire) ? nullptr : g_device.Get();
   }
@@ -1058,6 +1114,12 @@ namespace nier {
     if (psoOk || psoFailed)
       log("%3us dx12 pipelines from the game's shaders: %llu built, %llu FAILED", seconds,
         static_cast<unsigned long long>(psoOk), static_cast<unsigned long long>(psoFailed));
+
+    uint64_t csOk = g_csOk.exchange(0), csFailed = g_csFailed.exchange(0);
+
+    if (csOk || csFailed)
+      log("%3us dx12 compute pipelines: %llu built, %llu FAILED", seconds, static_cast<unsigned long long>(csOk),
+        static_cast<unsigned long long>(csFailed));
 
     for (uint32_t k = 0; k < KindCount; k++) {
       Counters& c = g_count[k];

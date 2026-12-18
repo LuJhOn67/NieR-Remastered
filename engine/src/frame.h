@@ -25,6 +25,7 @@ namespace nier {
   struct FrameList {
     std::unique_lock<std::mutex> lock;
     ID3D12GraphicsCommandList*   list = nullptr;
+    uint64_t                     id = 0;          // changes with every list opened: per-list state (heaps) is set again
   };
   FrameList frameList();
   // Render thread: the fence value the open frame signals once the GPU has run it. Any thread: frameDone(v) = it has

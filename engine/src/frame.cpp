@@ -33,6 +33,7 @@ namespace nier {
     uint32_t                           g_slot = 0;
     bool                               g_open = false;
     std::mutex                         g_listLock;     // g_list and g_open: frame changes vs. recording threads
+    uint64_t                           g_listId = 0;   // under g_listLock
 
     std::mutex                          g_pendingLock;
     std::vector<ComPtr<ID3D12Resource>> g_pending;      // retired since the current frame began
@@ -233,6 +234,7 @@ namespace nier {
       g_list->SetGraphicsRootSignature(root);
 
     g_open = true;
+    g_listId++;
   }
 
 
@@ -264,8 +266,10 @@ namespace nier {
 
     out.lock = std::unique_lock(g_listLock);
 
-    if (g_open && !g_failed.load(std::memory_order_relaxed))
+    if (g_open && !g_failed.load(std::memory_order_relaxed)) {
       out.list = g_list.Get();
+      out.id = g_listId;
+    }
 
     return out;
   }
