@@ -96,19 +96,27 @@ It is a preview for developers and **does not change the picture yet**: the game
 
 **Progress**
 
-- 🟩🟩🟩🟩⬜⬜⬜⬜⬜⬜ **42%** overall
+**Remaster** (our DX12 renderer under the original game)
+
+- 🟩🟩🟩🟩🟩⬜⬜⬜⬜⬜ **47%** overall
 - 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100% stage 0, proxy DLL
 - 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100% stage 1, hooks
 - 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100% stage 2, copy to DX12
-- 🟩🟩🟩⬜⬜⬜⬜⬜⬜⬜ 30% stage 3, drawing on DX12
+- 🟩🟩🟩🟩🟩⬜⬜⬜⬜⬜ 55% stage 3, drawing on DX12
 - ⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 0% stage 4, ray tracing
+
+**Full game recompile** (after the remaster: the whole game translated to C and rebuilt, for other platforms such as Android; you bring your own copy of the game)
+
+- 🟩⬜⬜⬜⬜⬜⬜⬜⬜⬜ **~5%** (rough estimate)
+- Done: the exe decompiled, the rendering layer and the main loop mapped, the main file formats read, and the new renderer (it goes over as it is)
+- Left: every game function translated to C that builds and runs, indirect calls and vtables, the libraries inside the game (CRI video and audio, Wwise, Enlighten, Steam), and a platform layer (window, input, files, threads)
 
 | Stage | What | Status |
 |---|---|---|
 | 0 | Proxy DLL that finds the game's rendering classes | 100% |
 | 1 | Every call of the rendering layer hooked and counted, nothing changed | 100% |
 | 2 | Textures, vertex / index / constant buffers (including the ones rewritten every frame), the game's own shaders and per-frame data copied to DX12. Tested in game, in gameplay, the title screen and the pause menu: every texture and buffer a frame uses has its DX12 copy, including the textures the game fills from the CPU (menus, movies) | 100% |
-| 3 | Drawing on DX12. Real pipeline states (blend, rasterizer, depth, render target formats) build from the original shaders (303 in a gameplay session, 0 failed), every draw's bindings are found on DX12, and our own graphics queue runs one command list per frame with fences. Next: descriptor tables, per-draw translation, the first pass, comparison with the game's image | 30% |
+| 3 | Drawing on DX12. Real pipeline states (blend, rasterizer, depth, render target formats) build from the original shaders (303 in a gameplay session, 0 failed), every draw's bindings are found on DX12, and our own graphics queue runs one command list per frame with fences. Descriptor tables are built for every draw. First draws on DX12: on a test frame our engine draws the game's depth passes itself (1000 to 2000 draws) and its depth image matches the game's on 99.4 to 100% of pixels. Next: every pass, every frame, then the picture on screen from DX12 | 55% |
 | 4 | Ray tracing, PBR, new HLSL Shader Model 6 shaders | 0% |
 
 Also planned: an **unlocked frame rate** (the game clamps its speed to 1..2 for 60 fps; the engine will lower the clamp and set the frame limiter) and **native DLSS Frame Generation** (it needs motion vectors the game does not make, starting with camera vectors from depth).
@@ -215,19 +223,27 @@ To try it, build it (see below) and copy `engine\build\dinput8.dll` next to `Nie
 
 **التقدم**
 
-- 🟩🟩🟩🟩⬜⬜⬜⬜⬜⬜ **42%** المشروع كله
+**الريماستر** (محرك DX12 الخاص بنا تحت اللعبة الأصلية)
+
+- 🟩🟩🟩🟩🟩⬜⬜⬜⬜⬜ **47%** المشروع كله
 - 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100% المرحلة 0، الملف الوسيط
 - 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100% المرحلة 1، المراقبة
 - 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100% المرحلة 2، النسخ إلى DX12
-- 🟩🟩🟩⬜⬜⬜⬜⬜⬜⬜ 30% المرحلة 3، الرسم بـ DX12
+- 🟩🟩🟩🟩🟩⬜⬜⬜⬜⬜ 55% المرحلة 3، الرسم بـ DX12
 - ⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 0% المرحلة 4، تتبّع الأشعة
+
+**إعادة ترجمة اللعبة كاملة** (بعد الريماستر: ترجمة اللعبة كلها إلى C وإعادة بنائها لمنصات أخرى مثل أندرويد، ويحتاج كل لاعب نسخته الخاصة من اللعبة)
+
+- 🟩⬜⬜⬜⬜⬜⬜⬜⬜⬜ **نحو 5%** (تقدير تقريبي)
+- المنجز: تفكيك ملف اللعبة التنفيذي، وفهم طبقة الرسم والحلقة الرئيسية، وقراءة صيغ الملفات الأساسية، والمحرك الجديد (ينتقل كما هو)
+- المتبقي: ترجمة كل دوال اللعبة إلى C قابلة للبناء والتشغيل، والاستدعاءات غير المباشرة والجداول الافتراضية (vtables)، والمكتبات المدمجة في اللعبة (CRI للفيديو والصوت، وWwise، وEnlighten، وSteam)، وطبقة المنصة (النافذة والتحكم والملفات والخيوط)
 
 | المرحلة | العمل | الحالة |
 |---|---|---|
 | 0 | ملف DLL وسيط يعثر على فئات الرسم في اللعبة | 100% |
 | 1 | مراقبة كل استدعاءات طبقة الرسم وعدّها، دون أي تغيير | 100% |
 | 2 | نسخ الخامات والبفرات (ومنها التي تُعاد كتابتها كل إطار) وشيدرات اللعبة الأصلية والبيانات المتغيرة كل إطار إلى DX12. جُرّبت داخل اللعبة، في اللعب وشاشة العنوان وقائمة الإيقاف: لكل خامة وبفر يستخدمه الإطار نسخة على DX12، ومنها الخامات التي تملؤها اللعبة من المعالج (القوائم والفيديو) | 100% |
-| 3 | الرسم بـ DX12: تُبنى حالات الرسم (Pipelines) بإعدادات اللعبة الحقيقية من شيدراتها الأصلية (303 في جلسة لعب، دون أي فشل)، وكل موارد الرسم موجودة على DX12، ويعمل طابور رسم خاص بقائمة أوامر لكل إطار مع أسوار التزامن (Fences). التالي: جداول الواصفات (Descriptors)، وترجمة كل أمر رسم، وأول مرحلة رسم، ومقارنتها بصورة اللعبة | 30% |
+| 3 | الرسم بـ DX12: تُبنى حالات الرسم (Pipelines) بإعدادات اللعبة الحقيقية من شيدراتها الأصلية (303 في جلسة لعب، دون أي فشل)، وكل موارد الرسم موجودة على DX12، ويعمل طابور رسم خاص بقائمة أوامر لكل إطار مع أسوار التزامن (Fences). وتُبنى جداول الواصفات (Descriptors) لكل أمر رسم. وأول رسم على DX12: في إطار اختبار يرسم محركنا مراحل العمق في اللعبة بنفسه (من 1000 إلى 2000 أمر رسم)، وتطابق صورة العمق صورة اللعبة في 99.4% إلى 100% من البكسلات. التالي: كل المراحل، وكل إطار، ثم عرض الصورة على الشاشة من DX12 | 55% |
 | 4 | تتبّع الأشعة، والإضاءة الواقعية (PBR)، وشيدرات HLSL جديدة | 0% |
 
 ومخطط أيضاً: **فتح الإطارات** (تحصر اللعبة سرعتها بين 1 و2 على أساس 60 إطاراً، وسيخفض المحرك هذا الحد ويضبط محدد الإطارات)، و**توليد إطارات أصلي من DLSS** (يحتاج متجهات حركة لا تنتجها اللعبة، والبداية بحركة الكاميرا من عمق المشهد).
