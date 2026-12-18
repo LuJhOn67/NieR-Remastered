@@ -76,6 +76,7 @@ namespace nier {
       ComPtr<ID3D12Resource>  ours;
       const void*             dsv = nullptr;   // the view its draws used
       UINT                    sub = 0, width = 0, height = 0, draws = 0;
+      UINT                    bySlot[6] = { };  // the draws by kind: Draw, DrawIndexed, 2 instanced, 2 indirect
       DXGI_FORMAT             format = DXGI_FORMAT_UNKNOWN;
       float                   clear = 1.0f;
       bool                    captured = false;
@@ -524,6 +525,9 @@ namespace nier {
         double(maxDiff), 100.0 * double(gameCovered) / double(pixels), 100.0 * double(oursCovered) / double(pixels), double(c.clear),
         c.endedBy);
 
+      log("      draws by kind: Draw %u, DrawIndexed %u, Instanced %u, IndexedInstanced %u, Indirect %u, IndexedIndirect %u",
+        c.bySlot[0], c.bySlot[1], c.bySlot[2], c.bySlot[3], c.bySlot[4], c.bySlot[5]);
+
       if (same < pixels)   // where the differing pixels are, and which side is in front there
         log("      of the %llu pixels either side drew, %.2f%% match; differing pixels in x %u-%u, y %u-%u; ours in front in %.1f%% of them",
           static_cast<unsigned long long>(drawnEither), 100.0 * double(drawnSame) / double(std::max<uint64_t>(drawnEither, 1u)),
@@ -545,7 +549,7 @@ namespace nier {
     std::memset(g_dispatchSkipped, 0, sizeof(g_dispatchSkipped));
     std::memset(g_skipped, 0, sizeof(g_skipped));
     g_cmps.clear();         // the last census's copies: its frame finished long ago
-    static const uint32_t cuts[4] = { 1u, 16u, 128u, 0u };
+    static const uint32_t cuts[4] = { 256u, 512u, 1024u, 0u };   // 1, 16, 128 matched the shadow maps exactly
     g_cutoff = cuts[g_censusNo++ % 4u];
     g_lastDsv = nullptr;
     g_states.clear();
@@ -1028,7 +1032,7 @@ namespace nier {
     g_recorded++;
 
     if (Compare* c = view ? cmpOf(view.Get()) : nullptr; c && !c->captured)
-      c->draws++;
+      c->draws++, c->bySlot[std::min(slot, 5u)]++;
   }
 
 
