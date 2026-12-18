@@ -487,7 +487,7 @@ namespace nier {
       uint64_t pixels = uint64_t(c.width) * c.height, same = 0, gameCovered = 0, oursCovered = 0;
       float maxDiff = 0.0f;
       UINT x0 = c.width, y0 = c.height, x1 = 0, y1 = 0;
-      uint64_t oursNearer = 0;
+      uint64_t oursNearer = 0, drawnEither = 0, drawnSame = 0;   // pixels either side drew, and how many of them match
 
       for (UINT y = 0; y < c.height; y++) {
         auto ourRow = static_cast<const uint8_t*>(p) + c.footprint.Offset + size_t(y) * c.footprint.Footprint.RowPitch;
@@ -501,6 +501,11 @@ namespace nier {
           float diff = std::fabs(da - db);
 
           same += diff <= 1e-4f;
+
+          if (da != c.clear || db != c.clear) {
+            drawnEither++;
+            drawnSame += diff <= 1e-4f;
+          }
 
           if (diff > 1e-4f) {
             x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y);
@@ -520,8 +525,9 @@ namespace nier {
         c.endedBy);
 
       if (same < pixels)   // where the differing pixels are, and which side is in front there
-        log("      differing pixels in x %u-%u, y %u-%u; ours in front in %.1f%% of them", x0, x1, y0, y1,
-          100.0 * double(oursNearer) / double(pixels - same));
+        log("      of the %llu pixels either side drew, %.2f%% match; differing pixels in x %u-%u, y %u-%u; ours in front in %.1f%% of them",
+          static_cast<unsigned long long>(drawnEither), 100.0 * double(drawnSame) / double(std::max<uint64_t>(drawnEither, 1u)),
+          x0, x1, y0, y1, 100.0 * double(oursNearer) / double(pixels - same));
     }
 
   }
