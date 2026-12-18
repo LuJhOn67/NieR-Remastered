@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+#include <d3d12.h>
+
 namespace nier {
 
   // Stage 3, descriptor tables: one draw's bindings of one shader stage (0 = VS, 1 = PS) from the Hw state cache
@@ -18,8 +20,16 @@ namespace nier {
   // Identical tables are built once. Each slot is counted by what it found, so the report says how far a real draw
   // would get. shortcut: built on the census frame only and not bound to a command list yet; the draw path
   // (stage 3 step 5) builds them every frame and sets them per draw.
+  // Where a stage's tables are in the shader-visible heaps (ok = both built, heap not full)
+  struct TableHandles {
+    bool                        ok = false;
+    D3D12_GPU_DESCRIPTOR_HANDLE table = { }, samplers = { };
+  };
+
   void tablesBegin();
-  void tablesDraw(uint32_t stage, const StageBindings& b);
+  TableHandles tablesDraw(uint32_t stage, const StageBindings& b);
   void tablesReport(std::vector<std::string>& lines);
+  // The two shader-visible heaps (null before the first census)
+  void tablesHeaps(ID3D12DescriptorHeap*& resources, ID3D12DescriptorHeap*& samplers);
 
 }

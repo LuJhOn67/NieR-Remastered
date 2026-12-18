@@ -19,6 +19,13 @@ namespace nier {
   // Any thread: keeps `resource` alive until the GPU has finished every frame submitted so far
   void frameRetire(Microsoft::WRL::ComPtr<ID3D12Resource> resource);
 
+  // The current frame's open command list, null if none is open or this is not the render thread
+  ID3D12GraphicsCommandList* frameList();
+  uint32_t frameThread();   // the thread that opens and submits the frame lists (0 before the first frame)
+  // Render thread: the fence value the open frame signals once the GPU has run it. Any thread: frameDone(v) = it has
+  uint64_t frameFence();
+  bool frameDone(uint64_t value);
+
   void frameReport(uint32_t seconds);
 
 }

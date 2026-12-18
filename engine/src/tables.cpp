@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <unordered_map>
@@ -81,6 +82,12 @@ namespace nier {
       g_samplerInc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
       log("dx12 tables: heaps of %u resource and %u sampler descriptors", ResourceDescriptors, SamplerDescriptors);
       return true;
+    }
+
+    D3D12_GPU_DESCRIPTOR_HANDLE gpuAt(ID3D12DescriptorHeap* heap, UINT inc, UINT index) {
+      D3D12_GPU_DESCRIPTOR_HANDLE h = heap->GetGPUDescriptorHandleForHeapStart();
+      h.ptr += UINT64(index) * inc;
+      return h;
     }
 
     D3D12_CPU_DESCRIPTOR_HANDLE at(ID3D12DescriptorHeap* heap, UINT inc, UINT index) {
@@ -220,7 +227,8 @@ namespace nier {
       return d;
     }
 
-    void samplerTable(ID3D12Device* device, const StageBindings& b) {
+    // The sampler table's first descriptor, UINT_MAX when the heap is full
+    UINT samplerTable(ID3D12Device* device, const StageBindings& b) {
       D3D12_SAMPLER_DESC descs[TableSamplers];
 
       for (UINT i = 0; i < TableSamplers; i++)
@@ -228,14 +236,14 @@ namespace nier {
 
       uint64_t h = hashBytes(descs, sizeof(descs));
 
-      if (g_samplerTableOf.count(h))
-        return;
+      if (auto it = g_samplerTableOf.find(h); it != g_samplerTableOf.end())
+        return it->second * TableSamplers;
 
       if ((g_samplerTables + 1u) * TableSamplers > SamplerDescriptors) {
         for (UINT i = 0; i < TableSamplers; i++)
           g_results[SlotSampler][b.sampler[i] ? RHeapFull : REmpty]++;
 
-        return;
+        return UINT_MAX;
       }
 
       UINT table = g_samplerTables++;
@@ -246,6 +254,8 @@ namespace nier {
         device->CreateSampler(&descs[i], at(g_samplerHeap.Get(), g_samplerInc, table * TableSamplers + i));
         g_results[SlotSampler][b.sampler[i] ? ROk : REmpty]++;
       }
+
+      return table * TableSamplers;
     }
 
   }
@@ -264,16 +274,22 @@ namespace nier {
   }
 
 
-  void tablesDraw(uint32_t stage, const StageBindings& b) {
+  TableHandles tablesDraw(uint32_t stage, const StageBindings& b) {
+    TableHandles out;
+
     if (!init())
-      return;
+      return out;
 
     auto device = dx12Device();
 
     if (stage == 0u)
       g_draws++;
 
-    samplerTable(device, b);
+    UINT samplers = samplerTable(device, b);
+    bool samplersOk = samplers != UINT_MAX;
+
+    if (samplersOk)
+      out.samplers = gpuAt(g_samplerHeap.Get(), g_samplerInc, samplers);
 
     // Identical tables are built once: same objects and, for ring copies, the same version (the game rewrites a
     // constant buffer between draws, each write lands somewhere else in the ring)
@@ -290,9 +306,11 @@ namespace nier {
       h = hashBytes(&b.srv[i], sizeof(b.srv[i]), hashBytes(&srvs[i].copy.offset, sizeof(uint64_t), h ^ srvs[i].r));
     }
 
-    if (g_tables.count(h)) {
+    if (auto it = g_tables.find(h); it != g_tables.end()) {
       g_reused++;
-      return;
+      out.table = gpuAt(g_heap.Get(), g_inc, it->second);
+      out.ok = samplersOk;
+      return out;
     }
 
     UINT size = TableCbv + TableSrv + (stage == 1u ? TableUav : 0u);
@@ -304,7 +322,7 @@ namespace nier {
       for (auto srv : b.srv)
         g_results[SlotSrv][srv ? RHeapFull : REmpty]++;
 
-      return;
+      return out;
     }
 
     UINT first = g_used;
@@ -325,6 +343,16 @@ namespace nier {
       u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
       device->CreateUnorderedAccessView(nullptr, nullptr, &u, at(g_heap.Get(), g_inc, first + TableCbv + TableSrv + i));
     }
+
+    out.table = gpuAt(g_heap.Get(), g_inc, first);
+    out.ok = samplersOk;
+    return out;
+  }
+
+
+  void tablesHeaps(ID3D12DescriptorHeap*& resources, ID3D12DescriptorHeap*& samplers) {
+    resources = g_heap.Get();
+    samplers = g_samplerHeap.Get();
   }
 
 

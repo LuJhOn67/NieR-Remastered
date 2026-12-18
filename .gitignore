@@ -7,3 +7,4 @@ catalog.json
 __pycache__/
 *.zip
 engine/build/
+engine/backup/

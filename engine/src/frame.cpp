@@ -233,12 +233,34 @@ namespace nier {
   }
 
 
+  uint32_t frameThread() {
+    return g_thread;
+  }
+
+
+  uint64_t frameFence() {
+    return g_fenceValue + 1u;
+  }
+
+
+  bool frameDone(uint64_t value) {
+    return g_ready.load(std::memory_order_acquire) && !g_failed.load(std::memory_order_relaxed)
+        && g_fence->GetCompletedValue() >= value;
+  }
+
+
   void frameRetire(ComPtr<ID3D12Resource> resource) {
     if (!resource || !g_ready.load(std::memory_order_acquire) || g_failed.load(std::memory_order_relaxed))
       return;                                   // no frame submitted yet, or the queue stopped: it goes now
 
     std::lock_guard lock(g_pendingLock);
     g_pending.push_back(std::move(resource));
+  }
+
+
+  ID3D12GraphicsCommandList* frameList() {
+    // thread first: g_open is only safe to read on the render thread
+    return ::GetCurrentThreadId() == g_thread && g_open && !g_failed.load(std::memory_order_relaxed) ? g_list.Get() : nullptr;
   }
 
 

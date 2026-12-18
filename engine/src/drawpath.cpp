@@ -1,0 +1,685 @@
+#include "drawpath.h"
+
+#include <windows.h>
+#include <d3d11.h>
+#include <d3d12.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "bindings.h"
+#include "dx12.h"
+#include "fixedstate.h"
+#include "frame.h"
+#include "hooks.h"
+#include "log.h"
+
+namespace nier {
+
+  namespace {
+
+    using Microsoft::WRL::ComPtr;
+
+    // Hw context offsets (FINDINGS "Hw layer ABI"): state cache VB table, offsets, strides; index buffer impl
+    // {ID3D11Buffer*, DXGI_FORMAT}; the index start the game adds to every indexed draw
+    constexpr size_t VertexBuffers = 0xC0, VertexOffsets = 0x100, VertexStrides = 0x120;
+    constexpr size_t IndexBufferImpl = 0x148, IndexStart = 0x150;
+    constexpr UINT   DsvSlots = 64u;
+
+    enum Skip : uint32_t { SkipNoList, SkipThread, SkipKind, SkipTables, SkipPso, SkipTarget, SkipBuffer, SkipCount };
+    const char* const SkipName[SkipCount] = { "no open command list", "drawn on another thread than the frame list's", "indirect / patch draw", "tables not built",
+      "no PSO", "depth target without copy", "buffer without copy" };
+
+    // Render thread, census frame
+    ComPtr<ID3D12DescriptorHeap>                    g_dsvHeap, g_rtvHeap;
+    UINT                                            g_dsvInc = 0, g_rtvInc = 0;
+    std::unordered_map<const void*, UINT>           g_dsvOf, g_rtvOf;   // D3D11 view -> slot (this census)
+    bool                                            g_heapsSet = false;
+    // Census draws by target set (RT count, first RT format, DSV format, viewport size): where the passes are
+    std::unordered_map<uint64_t, uint64_t>          g_targetSets;
+    uint64_t                                        g_recorded = 0, g_skipped[SkipCount] = { };
+
+    // The compared target: the first depth target drawn, copied on both sides when its pass ends
+    struct Compare {
+      ComPtr<ID3D11Resource>  game;
+      ComPtr<ID3D12Resource>  ours;
+      const void*             dsv = nullptr;   // the view its draws used
+      UINT                    sub = 0, width = 0, height = 0, draws = 0;
+      DXGI_FORMAT             format = DXGI_FORMAT_UNKNOWN;
+      float                   clear = 1.0f;
+      bool                    captured = false;
+      ComPtr<ID3D11Texture2D> staging;          // game side
+      ID3D11DeviceContext*    stagingCtx = nullptr;
+      ComPtr<ID3D12Resource>  readback;         // our side
+      D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = { };
+      uint64_t                fence = 0;        // our frame that holds the copy
+    };
+    Compare g_cmp;
+    std::atomic<bool> g_waiting{ false };        // drawPathEnd ran, the game's copy is not read yet
+    std::string       g_line;                    // its counts line
+
+    // Handed to the reporter thread
+    std::mutex             g_outLock;
+    std::vector<uint8_t>   g_gameBytes;          // width * 4 bytes per row
+    Compare                g_out;
+    LARGE_INTEGER          g_outTime = { };
+    bool                   g_outReady = false;
+    std::vector<char>      g_summary;            // counts line of the census that made it
+
+    bool fourBytes(DXGI_FORMAT f) {
+      switch (f) {
+        case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_D32_FLOAT: case DXGI_FORMAT_R32_FLOAT:
+        case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_D24_UNORM_S8_UINT: case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+          return true;
+        default:
+          return false;
+      }
+    }
+
+    bool float32(DXGI_FORMAT f) {
+      return f == DXGI_FORMAT_R32_TYPELESS || f == DXGI_FORMAT_D32_FLOAT || f == DXGI_FORMAT_R32_FLOAT;
+    }
+
+    float depthOf(uint32_t texel, bool isFloat) {
+      if (isFloat) {
+        float v;
+        std::memcpy(&v, &texel, sizeof(v));
+        return v;
+      }
+
+      return float(texel & 0xFFFFFFu) / 16777215.0f;
+    }
+
+    bool dsvHeap(ID3D12Device* device) {
+      if (g_dsvHeap)
+        return true;
+
+      D3D12_DESCRIPTOR_HEAP_DESC hd = { D3D12_DESCRIPTOR_HEAP_TYPE_DSV, DsvSlots, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+      D3D12_DESCRIPTOR_HEAP_DESC rd = { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, DsvSlots, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 };
+
+      if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_dsvHeap)))
+       || FAILED(device->CreateDescriptorHeap(&rd, IID_PPV_ARGS(&g_rtvHeap)))) {
+        g_dsvHeap.Reset();
+        return false;
+      }
+
+      g_dsvInc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+      g_rtvInc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+      return true;
+    }
+
+    // The DX12 RTV for the game's view (2D and 2D array views only), cleared like the depth target on first use
+    bool rtvFor(ID3D12Device* device, ID3D12GraphicsCommandList* list, ID3D11RenderTargetView* view,
+        ID3D12Resource* ours, float clear, D3D12_CPU_DESCRIPTOR_HANDLE& out) {
+      if (!dsvHeap(device))
+        return false;
+
+      auto it = g_rtvOf.find(view);
+
+      if (it == g_rtvOf.end()) {
+        if (g_rtvOf.size() >= DsvSlots)
+          return false;
+
+        D3D11_RENDER_TARGET_VIEW_DESC vd;
+        view->GetDesc(&vd);
+        D3D12_RENDER_TARGET_VIEW_DESC d = { };
+        d.Format = vd.Format;
+
+        if (vd.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D) {
+          d.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+          d.Texture2D.MipSlice = vd.Texture2D.MipSlice;
+        } else if (vd.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DARRAY) {
+          d.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+          d.Texture2DArray.MipSlice = vd.Texture2DArray.MipSlice;
+          d.Texture2DArray.FirstArraySlice = vd.Texture2DArray.FirstArraySlice;
+          d.Texture2DArray.ArraySize = vd.Texture2DArray.ArraySize;
+        } else {
+          return false;
+        }
+
+        D3D12_CPU_DESCRIPTOR_HANDLE h = g_rtvHeap->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += SIZE_T(g_rtvOf.size()) * g_rtvInc;
+        device->CreateRenderTargetView(ours, &d, h);
+        it = g_rtvOf.emplace(view, UINT(g_rtvOf.size())).first;
+        const float color[4] = { clear, clear, clear, clear };
+        list->ClearRenderTargetView(h, color, 0, nullptr);
+      }
+
+      out = g_rtvHeap->GetCPUDescriptorHandleForHeapStart();
+      out.ptr += SIZE_T(it->second) * g_rtvInc;
+      return true;
+    }
+
+    // The DX12 DSV for the game's view (D3D11 and D3D12 DSV descs share their fields and enum values); cleared the
+    // first time this census uses it, since the game's own clear is not recorded
+    bool dsvFor(ID3D12Device* device, ID3D12GraphicsCommandList* list, ID3D11DepthStencilView* view,
+        ID3D12Resource* ours, float clear, D3D12_CPU_DESCRIPTOR_HANDLE& out) {
+      if (!dsvHeap(device))
+        return false;
+
+      auto it = g_dsvOf.find(view);
+
+      if (it == g_dsvOf.end()) {
+        if (g_dsvOf.size() >= DsvSlots)
+          return false;
+
+        D3D11_DEPTH_STENCIL_VIEW_DESC vd;
+        view->GetDesc(&vd);
+        D3D12_DEPTH_STENCIL_VIEW_DESC d = { };
+        d.Format = vd.Format;
+        d.ViewDimension = D3D12_DSV_DIMENSION(vd.ViewDimension);
+        d.Flags = D3D12_DSV_FLAGS(vd.Flags);
+        static_assert(sizeof(d.Texture2DArray) == sizeof(vd.Texture2DArray), "same DSV array layout");
+        std::memcpy(&d.Texture2DArray, &vd.Texture2DArray, sizeof(d.Texture2DArray));
+
+        D3D12_CPU_DESCRIPTOR_HANDLE h = g_dsvHeap->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += SIZE_T(g_dsvOf.size()) * g_dsvInc;
+        device->CreateDepthStencilView(ours, &d, h);
+        it = g_dsvOf.emplace(view, UINT(g_dsvOf.size())).first;
+        list->ClearDepthStencilView(h, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, clear, 0, 0, nullptr);
+      }
+
+      out = g_dsvHeap->GetCPUDescriptorHandleForHeapStart();
+      out.ptr += SIZE_T(it->second) * g_dsvInc;
+      return true;
+    }
+
+    // Our copy of a bound buffer: GPU address of byte 0 of the game's buffer, bytes from there
+    bool bufferAt(const void* d3dBuffer, D3D12_GPU_VIRTUAL_ADDRESS& va, uint64_t& size) {
+      const void* key;
+      BindKind kind;
+      DxCopy copy;
+
+      if (!bindFind(d3dBuffer, key, kind) || dx12FindCopy(kind, key, copy) != DxFind::Ok || !copy.resource)
+        return false;
+
+      va = copy.resource->GetGPUVirtualAddress() + copy.offset;
+      size = copy.size ? copy.size : copy.resource->GetDesc().Width - copy.offset;
+      return true;
+    }
+
+    // Copies the compared target on both sides (its pass just ended): DX12 into a readback buffer, D3D11 into a
+    // staging texture read on the next frame
+    void capture(ID3D12Device* device, ID3D12GraphicsCommandList* list, ID3D11DeviceContext* d3d) {
+      Compare& c = g_cmp;
+      c.captured = true;
+
+      if (!fourBytes(c.format))
+        return;
+
+      D3D12_RESOURCE_DESC rd = c.ours->GetDesc();
+      UINT rows = 0;
+      UINT64 rowSize = 0, total = 0;
+      device->GetCopyableFootprints(&rd, c.sub, 1, 0, &c.footprint, &rows, &rowSize, &total);
+
+      D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_READBACK };
+      D3D12_RESOURCE_DESC bd = { };
+      bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+      bd.Width = total;
+      bd.Height = bd.DepthOrArraySize = bd.MipLevels = 1;
+      bd.SampleDesc.Count = 1;
+      bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+      if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+            IID_PPV_ARGS(&c.readback))))
+        return;
+
+      D3D12_RESOURCE_BARRIER b = { };
+      b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+      b.Transition.pResource = c.ours.Get();
+      b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+      b.Transition.StateBefore = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+      b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+      list->ResourceBarrier(1, &b);
+
+      D3D12_TEXTURE_COPY_LOCATION dst = { c.readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
+      dst.PlacedFootprint = c.footprint;
+      D3D12_TEXTURE_COPY_LOCATION src = { c.ours.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+      src.SubresourceIndex = c.sub;
+      list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+      c.fence = frameFence();
+
+      std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+      list->ResourceBarrier(1, &b);
+
+      ComPtr<ID3D11Device> dev;
+      d3d->GetDevice(&dev);
+      D3D11_TEXTURE2D_DESC sd = { };
+      sd.Width = c.width;
+      sd.Height = c.height;
+      sd.MipLevels = sd.ArraySize = 1;
+      sd.Format = c.format;
+      sd.SampleDesc.Count = 1;
+      sd.Usage = D3D11_USAGE_STAGING;
+      sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+      if (FAILED(dev->CreateTexture2D(&sd, nullptr, &c.staging)))
+        return;
+
+      d3d->CopySubresourceRegion(c.staging.Get(), 0, 0, 0, 0, c.game.Get(), c.sub, nullptr);
+      c.stagingCtx = d3d;
+    }
+
+    // The first depth target this census draws to becomes the compared one
+    void pickTarget(ID3D11DepthStencilView* view, ID3D11Resource* game, const DxCopy& ours, float clear) {
+      Compare& c = g_cmp;
+      ComPtr<ID3D11Texture2D> tex;
+
+      if (FAILED(game->QueryInterface(IID_PPV_ARGS(&tex))))
+        return;
+
+      D3D11_TEXTURE2D_DESC td;
+      tex->GetDesc(&td);
+      D3D11_DEPTH_STENCIL_VIEW_DESC vd;
+      view->GetDesc(&vd);
+      UINT mip = 0, slice = 0;
+
+      if (vd.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2D) {
+        mip = vd.Texture2D.MipSlice;
+      } else if (vd.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DARRAY) {
+        mip = vd.Texture2DArray.MipSlice;
+        slice = vd.Texture2DArray.FirstArraySlice;
+      } else {
+        return;                                   // multisampled or 1D: not compared
+      }
+
+      c.game = game;
+      c.ours = ours.resource;
+      c.dsv = view;
+      c.sub = mip + slice * td.MipLevels;   // plane 0 (depth)
+      c.width = std::max(td.Width >> mip, 1u);
+      c.height = std::max(td.Height >> mip, 1u);
+      c.format = td.Format;
+      c.clear = clear;
+    }
+
+    UINT countOf(uint32_t type, int prims) {
+      UINT n = prims > 0 ? UINT(prims) : 0u;
+
+      switch (type) {
+        case 1u: return n * 2u;
+        case 2u: return n ? n + 1u : 0u;
+        case 3u: return n * 3u;
+        case 4u: return n ? n + 2u : 0u;
+        default: return n;
+      }
+    }
+
+    D3D_PRIMITIVE_TOPOLOGY topologyOf(uint32_t type) {
+      switch (type) {
+        case 0u: return D3D_PRIMITIVE_TOPOLOGY_POINTLIST;
+        case 1u: return D3D_PRIMITIVE_TOPOLOGY_LINELIST;
+        case 2u: return D3D_PRIMITIVE_TOPOLOGY_LINESTRIP;
+        case 4u: return D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+        default: return D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+      }
+    }
+
+  }
+
+
+  void drawPathBegin() {
+    g_dsvOf.clear();
+    g_rtvOf.clear();
+    g_targetSets.clear();
+    g_heapsSet = false;
+    g_recorded = 0;
+    std::memset(g_skipped, 0, sizeof(g_skipped));
+    g_cmp = Compare();      // the last census's copies: its frame finished long ago
+    g_waiting = false;      // a result still waiting for the game's GPU is dropped
+  }
+
+
+  void drawPathDraw(const void* ctx, ID3D11DeviceContext* d3d, uint64_t pso, uint32_t slot, const int* desc,
+      uint32_t instances, const TableHandles tables[2]) {
+    auto fixed = currentFixedState(const_cast<void*>(ctx));
+
+    if (fixed && d3d) {
+      D3D11_VIEWPORT v;
+      UINT one = 1;
+      d3d->RSGetViewports(&one, &v);
+      uint64_t set = uint64_t(fixed->numRenderTargets) | uint64_t(fixed->rtvFormats[0] & 0xFFu) << 4 |
+        uint64_t(fixed->dsvFormat & 0xFFu) << 12 | uint64_t(one ? uint32_t(v.Width) & 0xFFFFu : 0u) << 20 |
+        uint64_t(one ? uint32_t(v.Height) & 0xFFFFu : 0u) << 36;
+      g_targetSets[set]++;
+    }
+
+    // Shadow map draws: a depth target and nothing else, or with one R32_FLOAT colour target (NieR's shadow maps:
+    // 1024x1024 R32_FLOAT + D32_FLOAT in the boot census)
+    bool colour = fixed && fixed->numRenderTargets == 1u && fixed->rtvFormats[0] == DXGI_FORMAT_R32_FLOAT;
+
+    if (!fixed || !fixed->dsvFormat || !d3d || !(fixed->numRenderTargets == 0u || colour))
+      return;
+
+    auto device = dx12Device();
+    auto list = frameList();
+    auto skip = [](Skip s) { g_skipped[s]++; };
+
+    if (device && !list && frameThread() && frameThread() != ::GetCurrentThreadId()) {
+      static bool told = false;
+
+      if (!told) {
+        told = true;
+        log("dx12 draw path: the game draws on thread %lu, our frame list is opened on thread %lu", ::GetCurrentThreadId(),
+          frameThread());
+      }
+
+      return skip(SkipThread);
+    }
+
+    if (!device || !list)
+      return skip(SkipNoList);
+
+    if (slot > 3u || !desc || uint32_t(desc[0]) > 4u)
+      return skip(SkipKind);
+
+    if (!tables[0].ok || !tables[1].ok)
+      return skip(SkipTables);
+
+    ComPtr<ID3D12PipelineState> state;
+
+    if (dx12FindPipeline(pso, &state) != DxPso::Ok)
+      return skip(SkipPso);
+
+    ComPtr<ID3D11DepthStencilView> view;
+    ComPtr<ID3D11RenderTargetView> rtView;
+    d3d->OMGetRenderTargets(1, &rtView, &view);
+    ComPtr<ID3D11Resource> game, gameRt;
+    DxCopy ours, oursRt;
+
+    if (view)
+      view->GetResource(&game);
+
+    if (!game || dx12FindCopy(BindKind::GpuResource, game.Get(), ours) != DxFind::Ok || !ours.resource)
+      return skip(SkipTarget);
+
+    if (colour) {
+      if (rtView)
+        rtView->GetResource(&gameRt);
+
+      if (!gameRt || dx12FindCopy(BindKind::GpuResource, gameRt.Get(), oursRt) != DxFind::Ok || !oursRt.resource)
+        return skip(SkipTarget);
+    }
+
+    // Vertex / index buffers before anything is recorded: a draw is either recorded whole or skipped
+    D3D12_VERTEX_BUFFER_VIEW vbs[8] = { };
+
+    for (uint32_t i = 0; i < 8u; i++) {
+      auto vb = field<const void*>(ctx, VertexBuffers + 8u * i);
+
+      if (!vb)
+        continue;
+
+      uint32_t offset = field<uint32_t>(ctx, VertexOffsets + 4u * i);
+      D3D12_GPU_VIRTUAL_ADDRESS va;
+      uint64_t size;
+
+      if (!bufferAt(vb, va, size) || offset >= size)
+        return skip(SkipBuffer);
+
+      vbs[i] = { va + offset, UINT(size - offset), field<uint32_t>(ctx, VertexStrides + 4u * i) };
+    }
+
+    D3D12_INDEX_BUFFER_VIEW ib = { };
+
+    if (slot == 1u || slot == 3u) {
+      auto impl = field<const void*>(ctx, IndexBufferImpl);
+      auto buffer = impl ? field<const void*>(impl, 0) : nullptr;
+      uint64_t size;
+
+      if (!buffer || !bufferAt(buffer, ib.BufferLocation, size))
+        return skip(SkipBuffer);
+
+      ib.SizeInBytes = UINT(size);
+      ib.Format = DXGI_FORMAT(field<uint32_t>(impl, 8));
+    }
+
+    auto func = fixed->depth.DepthFunc;
+    float clear = func == D3D12_COMPARISON_FUNC_GREATER || func == D3D12_COMPARISON_FUNC_GREATER_EQUAL ? 0.0f : 1.0f;
+
+    // The compared target's pass ends at the first shadow map draw to another depth view
+    if (!g_cmp.game)
+      pickTarget(view.Get(), game.Get(), ours, clear);
+    else if (!g_cmp.captured && view.Get() != g_cmp.dsv)
+      capture(device, list, d3d);
+
+    D3D12_CPU_DESCRIPTOR_HANDLE dsv, rtv = { };
+
+    if (!dsvFor(device, list, view.Get(), ours.resource.Get(), clear, dsv)
+     || (colour && !rtvFor(device, list, rtView.Get(), oursRt.resource.Get(), clear, rtv)))
+      return skip(SkipTarget);
+
+    if (!g_heapsSet) {
+      ID3D12DescriptorHeap* heaps[2];
+      tablesHeaps(heaps[0], heaps[1]);
+      list->SetDescriptorHeaps(2, heaps);
+      g_heapsSet = true;
+    }
+
+    list->SetPipelineState(state.Get());
+    list->SetGraphicsRootDescriptorTable(0, tables[0].table);
+    list->SetGraphicsRootDescriptorTable(1, tables[0].samplers);
+    list->SetGraphicsRootDescriptorTable(2, tables[1].table);
+    list->SetGraphicsRootDescriptorTable(3, tables[1].samplers);
+    list->IASetVertexBuffers(0, 8, vbs);
+
+    if (slot == 1u || slot == 3u)
+      list->IASetIndexBuffer(&ib);
+
+    list->IASetPrimitiveTopology(topologyOf(uint32_t(desc[0])));
+
+    // Viewport, scissor and stencil reference are applied to D3D11 directly by the Hw context: read them back
+    D3D11_VIEWPORT vp;
+    UINT n = 1;
+    d3d->RSGetViewports(&n, &vp);
+    D3D12_VIEWPORT viewport = { vp.TopLeftX, vp.TopLeftY, vp.Width, vp.Height, vp.MinDepth, vp.MaxDepth };
+    D3D12_RECT scissor = { LONG(vp.TopLeftX), LONG(vp.TopLeftY), LONG(vp.TopLeftX + vp.Width), LONG(vp.TopLeftY + vp.Height) };
+    ComPtr<ID3D11RasterizerState> rs;
+    d3d->RSGetState(&rs);
+    D3D11_RASTERIZER_DESC rsd = { };
+
+    if (rs)
+      rs->GetDesc(&rsd);
+
+    if (rsd.ScissorEnable) {
+      D3D11_RECT r;
+      n = 1;
+      d3d->RSGetScissorRects(&n, &r);
+
+      if (n)
+        scissor = r;
+    }
+
+    ComPtr<ID3D11DepthStencilState> dss;
+    UINT ref = 0;
+    d3d->OMGetDepthStencilState(&dss, &ref);
+
+    list->RSSetViewports(1, &viewport);
+    list->RSSetScissorRects(1, &scissor);
+    list->OMSetStencilRef(ref);
+    list->OMSetRenderTargets(colour ? 1u : 0u, colour ? &rtv : nullptr, FALSE, &dsv);
+
+    // Hw draw descs (FINDINGS: vf45-vf48): Draw {type, first vertex, prims}; DrawIndexed {type, base vertex,
+    // first index (+ ctx+0x150), ?, prims}; the instanced slots take the instance count as their third argument
+    uint32_t type = uint32_t(desc[0]);
+    UINT inst = slot >= 2u ? instances : 1u;
+
+    if (slot == 0u || slot == 2u)
+      list->DrawInstanced(countOf(type, desc[2]), inst, UINT(desc[1]), 0);
+    else
+      list->DrawIndexedInstanced(countOf(type, desc[4]), inst, UINT(field<int32_t>(ctx, IndexStart) + desc[2]), desc[1], 0);
+
+    g_recorded++;
+
+    if (view.Get() == g_cmp.dsv)
+      g_cmp.draws++;
+  }
+
+
+  void drawPathEnd(ID3D11DeviceContext* d3d) {
+    auto device = dx12Device();
+    auto list = frameList();
+
+    // The pass ran to the end of the census frame: copy now (our list of that frame is still open only if no new
+    // frame began; otherwise the copy lands in the next frame's list, after the census frame's draws)
+    if (g_cmp.game && !g_cmp.captured && device && list && d3d)
+      capture(device, list, d3d);
+
+    char line[700];
+    int len = snprintf(line, sizeof(line), "  first pass on DX12 (shadow map draws): %llu recorded", static_cast<unsigned long long>(g_recorded));
+
+    for (uint32_t s = 0; s < SkipCount; s++) {
+      if (g_skipped[s])
+        len += snprintf(line + len, sizeof(line) - len, ", skipped %llu (%s)", static_cast<unsigned long long>(g_skipped[s]), SkipName[s]);
+    }
+
+    // The 6 biggest target sets
+    std::vector<std::pair<uint64_t, uint64_t>> sets(g_targetSets.begin(), g_targetSets.end());
+    std::sort(sets.begin(), sets.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    len += snprintf(line + len, sizeof(line) - len, " | draws by targets (RTs, RT0 fmt, DSV fmt, viewport):");
+
+    for (size_t i = 0; i < sets.size() && i < 6u && len < int(sizeof(line)) - 48; i++) {
+      uint64_t s = sets[i].first;
+      len += snprintf(line + len, sizeof(line) - len, " %llu x [%llu, %llu, %llu, %llux%llu]", static_cast<unsigned long long>(sets[i].second),
+        s & 0xFu, (s >> 4) & 0xFFu, (s >> 12) & 0xFFu, (s >> 20) & 0xFFFFu, (s >> 36) & 0xFFFFu);
+    }
+
+    g_line = line;
+    g_waiting = true;
+    drawPathPoll(d3d);
+  }
+
+
+  bool drawPathWaiting() {
+    return g_waiting.load(std::memory_order_relaxed);
+  }
+
+
+  void drawPathPoll(ID3D11DeviceContext* d3d) {
+    if (!g_waiting)
+      return;
+
+    std::vector<uint8_t> bytes;
+    Compare& c = g_cmp;
+
+    if (c.staging) {
+      if (d3d != c.stagingCtx)
+        return;
+
+      // Never stall the game: the copy is read once the game's GPU is past it
+      D3D11_MAPPED_SUBRESOURCE m;
+      HRESULT hr = d3d->Map(c.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+
+      if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
+        return;
+
+      if (SUCCEEDED(hr)) {
+        bytes.resize(size_t(c.width) * c.height * 4u);
+
+        for (UINT y = 0; y < c.height; y++)
+          std::memcpy(bytes.data() + size_t(y) * c.width * 4u, static_cast<const uint8_t*>(m.pData) + size_t(y) * m.RowPitch,
+            size_t(c.width) * 4u);
+
+        d3d->Unmap(c.staging.Get(), 0);
+      }
+    }
+
+    g_waiting = false;
+    std::lock_guard lock(g_outLock);
+    g_summary.assign(g_line.begin(), g_line.end());
+    g_summary.push_back('\0');
+    g_gameBytes = std::move(bytes);
+    g_out = c;
+    g_outReady = true;
+    ::QueryPerformanceCounter(&g_outTime);
+  }
+
+
+  void drawPathReport() {
+    Compare c;
+    std::vector<uint8_t> game;
+    std::vector<char> summary;
+    {
+      std::lock_guard lock(g_outLock);
+
+      if (!g_outReady)
+        return;
+
+      LARGE_INTEGER now, freq;
+      ::QueryPerformanceCounter(&now);
+      ::QueryPerformanceFrequency(&freq);
+
+      bool late = now.QuadPart - g_outTime.QuadPart > 10 * freq.QuadPart;
+
+      if (g_out.readback && !frameDone(g_out.fence) && !late)
+        return;                                   // our GPU has not run the census frame yet
+
+      g_outReady = false;
+      c = g_out;
+      game.swap(g_gameBytes);
+      summary.swap(g_summary);
+    }
+
+    log("%s", summary.data());
+
+    if (!c.game) {
+      log("    no shadow map draw was recorded: nothing compared");
+      return;
+    }
+
+    if (!fourBytes(c.format) || game.empty() || !c.readback) {
+      log("    target %ux%u format %u, %u draws: NOT compared (format or copy failed)", c.width, c.height, uint32_t(c.format), c.draws);
+      return;
+    }
+
+    if (!frameDone(c.fence)) {
+      log("    target %ux%u: NOT compared, our frame with the copy never finished (graphics queue stopped?)", c.width, c.height);
+      return;
+    }
+
+    void* p = nullptr;
+    D3D12_RANGE all = { 0, SIZE_T(c.footprint.Footprint.RowPitch) * c.height };
+
+    if (FAILED(c.readback->Map(0, &all, &p))) {
+      log("    target %ux%u: our readback could not be mapped", c.width, c.height);
+      return;
+    }
+
+    bool isFloat = float32(c.format);
+    uint64_t pixels = uint64_t(c.width) * c.height, same = 0, gameCovered = 0, oursCovered = 0;
+    float maxDiff = 0.0f;
+
+    for (UINT y = 0; y < c.height; y++) {
+      auto ourRow = static_cast<const uint8_t*>(p) + c.footprint.Offset + size_t(y) * c.footprint.Footprint.RowPitch;
+      auto gameRow = game.data() + size_t(y) * c.width * 4u;
+
+      for (UINT x = 0; x < c.width; x++) {
+        uint32_t a, b;
+        std::memcpy(&a, gameRow + x * 4u, 4);
+        std::memcpy(&b, ourRow + x * 4u, 4);
+        float da = depthOf(a, isFloat), db = depthOf(b, isFloat);
+        float diff = std::fabs(da - db);
+
+        same += diff <= 1e-4f;
+        maxDiff = std::max(maxDiff, diff);
+        gameCovered += da != c.clear;
+        oursCovered += db != c.clear;
+      }
+    }
+
+    D3D12_RANGE none = { 0, 0 };
+    c.readback->Unmap(0, &none);
+    log("    target %ux%u format %u sub %u, %u draws: %.2f%% of pixels match (max difference %.6f); drawn on: game %.2f%%, "
+      "ours %.2f%% (clear %.0f)", c.width, c.height, uint32_t(c.format), c.sub, c.draws, 100.0 * double(same) / double(pixels),
+      double(maxDiff), 100.0 * double(gameCovered) / double(pixels), 100.0 * double(oursCovered) / double(pixels), double(c.clear));
+  }
+
+}

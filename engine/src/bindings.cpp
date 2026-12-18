@@ -14,6 +14,7 @@
 
 #include <wrl/client.h>
 
+#include "drawpath.h"
 #include "dx12.h"
 #include "dynamic.h"
 #include "log.h"
@@ -329,7 +330,7 @@ namespace nier {
     }
 
     // g_lock held, census frame: PSO, vertex / index buffers and render targets of this draw on the DX12 side
-    void checkDraw(const void* ctx, uint64_t pso) {
+    bool checkDraw(const void* ctx, uint64_t pso) {
       bool ready = true;
       auto miss = [&](DrawMiss m) {
         g_census.drawMiss[m]++;
@@ -382,6 +383,8 @@ namespace nier {
 
       if (ready)
         g_census.ready++;
+
+      return ready;
     }
 
     void publish() {
@@ -489,7 +492,7 @@ namespace nier {
   }
 
 
-  void bindCensusDraw(const void* ctx, uint64_t pso) {
+  void bindCensusDraw(const void* ctx, uint64_t pso, uint32_t slot, const int* desc, uint32_t instances) {
     if (!g_frame || !ctx)
       return;
 
@@ -497,6 +500,11 @@ namespace nier {
 
     // Idle unless a census was asked for: start on the next frame, finish when the frame number moves on
     if (!g_armed) {
+      if (drawPathWaiting()) {
+        std::lock_guard lock(g_lock);
+        drawPathPoll(field<ID3D11DeviceContext*>(ctx, 8));
+      }
+
       if (!g_request.load(std::memory_order_relaxed))
         return;
 
@@ -505,6 +513,7 @@ namespace nier {
       g_censusFrame = frame + 1u;
       g_census = Census();
       tablesBegin();
+      drawPathBegin();
       return;
     }
 
@@ -522,6 +531,7 @@ namespace nier {
         finishReadbacks();
       }
 
+      drawPathEnd(d3d);
       publish();
       g_armed = false;
       return;
@@ -537,6 +547,8 @@ namespace nier {
     if (auto impl = field<const void*>(ctx, IndexBufferImpl))
       count(CatIb, field<const void*>(impl, 0));
 
+    TableHandles tables[2];
+
     for (uint32_t s = 0; s < 2u; s++) {
       StageBindings b;
 
@@ -549,10 +561,11 @@ namespace nier {
       for (uint32_t i = 0; i < 16u; i++)
         count(CatSampler, b.sampler[i] = field<const void*>(ctx, Samplers[s] + 8u * i));
 
-      tablesDraw(s, b);   // after count: objects it just registered translate too
+      tables[s] = tablesDraw(s, b);   // after count: objects it just registered translate too
     }
 
-    checkDraw(ctx, pso);
+    if (checkDraw(ctx, pso))
+      drawPathDraw(ctx, g_d3d, pso, slot, desc, instances, tables);
   }
 
 
@@ -570,6 +583,8 @@ namespace nier {
 
     for (const auto& l : lines)
       log("%s", l.c_str());
+
+    drawPathReport();
   }
 
 }

@@ -26,6 +26,7 @@ add_library(dinput8 SHARED
   src/dx12.cpp
   src/frame.cpp
   src/tables.cpp
+  src/drawpath.cpp
   src/dinput8.def
 )
 

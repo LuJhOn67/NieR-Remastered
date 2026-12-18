@@ -1,0 +1,28 @@
+#pragma once
+
+#include <cstdint>
+
+#include <d3d11.h>
+
+#include "tables.h"
+
+namespace nier {
+
+  // Stage 3 step 4c, the first draws on DX12: on the census frame every shadow map draw (a depth target, alone or with
+  // one R32_FLOAT colour target) that the census found ready is recorded into our own command list with the game's
+  // shaders, buffers, tables and states. The first depth target drawn this way is copied back on both sides when its
+  // pass ends, and the report says how many pixels match.
+  // shortcut: census frame only and shadow map draws only; the other passes and every frame come next.
+  void drawPathBegin();
+  // Render thread, census frame, bindings lock held. slot / desc / instances as bindCensusDraw has them
+  void drawPathDraw(const void* ctx, ID3D11DeviceContext* d3d, uint64_t pso, uint32_t slot, const int* desc,
+    uint32_t instances, const TableHandles tables[2]);
+  // Render thread, first draw of the next frame on the census context: copies the target if its pass ran to the end
+  void drawPathEnd(ID3D11DeviceContext* d3d);
+  // Render thread, bindings lock held, after drawPathEnd until it is done: reads the game's copy without waiting
+  bool drawPathWaiting();
+  void drawPathPoll(ID3D11DeviceContext* d3d);
+  // Reporter thread: compares the two copies once both are in and logs the result
+  void drawPathReport();
+
+}
