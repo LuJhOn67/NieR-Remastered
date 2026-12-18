@@ -65,6 +65,7 @@ namespace nier {
 
     struct Census {
       uint64_t draws = 0, ticks = 0;                 // ticks: QueryPerformanceCounter time inside the draw hook, for the cost of recording
+      uint64_t lap[3] = { };                         // of which: counting the bindings, building the tables, checkDraw (the rest is drawPathDraw)
       uint64_t dispatches = 0, csUnknown = 0, uavs = 0, uavMissing = 0;
       uint64_t ready = 0;                            // draws with PSO, buffers and targets on the DX12 side
       uint64_t drawMiss[DmCount] = { };
@@ -394,10 +395,13 @@ namespace nier {
       char buf[700];
       LARGE_INTEGER freq;
       ::QueryPerformanceFrequency(&freq);
-      snprintf(buf, sizeof(buf), "binding census frame %llu: %llu draws, %.2f ms in the draw hook (%.1f us per draw)",
-        static_cast<unsigned long long>(g_censusFrame), static_cast<unsigned long long>(g_census.draws),
-        1000.0 * double(g_census.ticks) / double(freq.QuadPart),
-        1e6 * double(g_census.ticks) / double(freq.QuadPart) / double(std::max<uint64_t>(g_census.draws, 1u)));
+      auto ms = [&](uint64_t t) { return 1000.0 * double(t) / double(freq.QuadPart); };
+      snprintf(buf, sizeof(buf), "binding census frame %llu: %llu draws, %.2f ms in the draw hook (%.1f us per draw): counting %.2f, "
+        "tables %.2f, checkDraw %.2f, recording %.2f ms", static_cast<unsigned long long>(g_censusFrame),
+        static_cast<unsigned long long>(g_census.draws), ms(g_census.ticks),
+        1e6 * double(g_census.ticks) / double(freq.QuadPart) / double(std::max<uint64_t>(g_census.draws, 1u)), ms(g_census.lap[0]),
+        ms(g_census.lap[1]), ms(g_census.lap[2]),
+        ms(g_census.ticks - g_census.lap[0] - g_census.lap[1] - g_census.lap[2]));
       lines.push_back(buf);
 
       if (g_census.dispatches) {
@@ -564,6 +568,9 @@ namespace nier {
       count(CatIb, field<const void*>(impl, 0));
 
     TableHandles tables[2];
+    LARGE_INTEGER l0, l1;
+    ::QueryPerformanceCounter(&l0);
+    uint64_t tablesTicks = 0;
 
     for (uint32_t s = 0; s < 2u; s++) {
       StageBindings b;
@@ -577,10 +584,19 @@ namespace nier {
       for (uint32_t i = 0; i < 16u; i++)
         count(CatSampler, b.sampler[i] = field<const void*>(ctx, Samplers[s] + 8u * i));
 
+      LARGE_INTEGER a, c;
+      ::QueryPerformanceCounter(&a);
       tables[s] = tablesDraw(s, b);   // after count: objects it just registered translate too
+      ::QueryPerformanceCounter(&c);
+      tablesTicks += uint64_t(c.QuadPart - a.QuadPart);
     }
 
+    ::QueryPerformanceCounter(&l1);
+    g_census.lap[0] += uint64_t(l1.QuadPart - l0.QuadPart) - tablesTicks;
+    g_census.lap[1] += tablesTicks;
     bool ready = checkDraw(ctx, pso);
+    ::QueryPerformanceCounter(&l0);
+    g_census.lap[2] += uint64_t(l0.QuadPart - l1.QuadPart);
     drawPathDraw(ctx, g_d3d, ready, pso, slot, desc, a3, a4, tables);
     ::QueryPerformanceCounter(&t1);
     g_census.ticks += uint64_t(t1.QuadPart - t0.QuadPart);
