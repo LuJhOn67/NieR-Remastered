@@ -64,7 +64,7 @@ namespace nier {
       "index buffer without copy", "render target / depth without copy" };
 
     struct Census {
-      uint64_t draws = 0;
+      uint64_t draws = 0, ticks = 0;                 // ticks: QueryPerformanceCounter time inside the draw hook, for the cost of recording
       uint64_t dispatches = 0, csUnknown = 0, uavs = 0, uavMissing = 0;
       uint64_t ready = 0;                            // draws with PSO, buffers and targets on the DX12 side
       uint64_t drawMiss[DmCount] = { };
@@ -392,8 +392,12 @@ namespace nier {
     void publish() {
       std::vector<std::string> lines;
       char buf[700];
-      snprintf(buf, sizeof(buf), "binding census frame %llu: %llu draws", static_cast<unsigned long long>(g_censusFrame),
-        static_cast<unsigned long long>(g_census.draws));
+      LARGE_INTEGER freq;
+      ::QueryPerformanceFrequency(&freq);
+      snprintf(buf, sizeof(buf), "binding census frame %llu: %llu draws, %.2f ms in the draw hook (%.1f us per draw)",
+        static_cast<unsigned long long>(g_censusFrame), static_cast<unsigned long long>(g_census.draws),
+        1000.0 * double(g_census.ticks) / double(freq.QuadPart),
+        1e6 * double(g_census.ticks) / double(freq.QuadPart) / double(std::max<uint64_t>(g_census.draws, 1u)));
       lines.push_back(buf);
 
       if (g_census.dispatches) {
@@ -547,6 +551,8 @@ namespace nier {
       return;
     }
 
+    LARGE_INTEGER t0, t1;
+    ::QueryPerformanceCounter(&t0);
     std::lock_guard lock(g_lock);
     g_d3d = field<ID3D11DeviceContext*>(ctx, 8);
     g_census.draws++;
@@ -576,6 +582,8 @@ namespace nier {
 
     bool ready = checkDraw(ctx, pso);
     drawPathDraw(ctx, g_d3d, ready, pso, slot, desc, a3, a4, tables);
+    ::QueryPerformanceCounter(&t1);
+    g_census.ticks += uint64_t(t1.QuadPart - t0.QuadPart);
   }
 
 
