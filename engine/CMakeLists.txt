@@ -27,6 +27,7 @@ add_library(dinput8 SHARED
   src/frame.cpp
   src/tables.cpp
   src/drawpath.cpp
+  src/sharedtest.cpp
   src/dinput8.def
 )
 
