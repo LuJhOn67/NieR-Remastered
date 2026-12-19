@@ -418,6 +418,12 @@ namespace nier {
     Found cbs[TableCbv], srvs[TableSrv];
     uint64_t h = stage + 1u;
 
+    // Which slots the shader reads is part of the key: a table that skipped a slot must not serve a shader that reads it
+    h = hashMix(hashMix(h, b.cbUsed), b.srvUsed);
+
+    if (stage == 1u)
+      h = hashMix(h, b.uavUsed);
+
     for (UINT i = 0; i < TableCbv; i++) {
       lookup(b.cb[i], cbs[i]);
       h = hashMix(hashMix(h, reinterpret_cast<uintptr_t>(b.cb[i])), cbs[i].copy.offset ^ cbs[i].r);
