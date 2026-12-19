@@ -44,10 +44,19 @@ namespace nier {
     bool                               g_failed = false;
     std::unordered_map<uint64_t, UINT> g_tables;          // content -> first descriptor (this census)
     std::unordered_map<uint64_t, UINT> g_samplerTableOf;  // sampler descs -> table (this census)
+    // Per-frame caches (cleared in tablesBegin): frameRetire keeps every ID3D12Resource alive across the whole
+    // frame, and D3D11 sampler states are ~10 immutable objects; avoids repeating GetDesc on every draw
+    std::unordered_map<ID3D12Resource*, D3D12_RESOURCE_DESC> g_resDesc;
+    std::unordered_map<const void*, D3D12_SAMPLER_DESC>      g_samplerCache;
     uint64_t                           g_results[SlotCount][ResultCount];
     uint64_t                           g_draws, g_built, g_reused, g_samplerBuilt;
     char                               g_firstBad[160];   // the first view that did not fit, for the log
     char                               g_firstFormat[160]; // the first view whose format the copy cannot take
+
+    uint64_t hashMix(uint64_t h, uint64_t v) {
+      h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+      return h;
+    }
 
     uint64_t hashBytes(const void* data, size_t size, uint64_t h = 0xCBF29CE484222325ull) {
       auto b = static_cast<const uint8_t*>(data);
@@ -56,6 +65,15 @@ namespace nier {
         h = (h ^ b[i]) * 0x100000001B3ull;
 
       return h;
+    }
+
+    const D3D12_RESOURCE_DESC& resDescOf(ID3D12Resource* res) {
+      auto it = g_resDesc.find(res);
+
+      if (it == g_resDesc.end())
+        it = g_resDesc.emplace(res, res->GetDesc()).first;
+
+      return it->second;
     }
 
     bool init() {
@@ -167,7 +185,7 @@ namespace nier {
       auto view = static_cast<ID3D11ShaderResourceView*>(const_cast<void*>(obj));
       D3D11_SHADER_RESOURCE_VIEW_DESC vd;
       view->GetDesc(&vd);
-      D3D12_RESOURCE_DESC rd = f.copy.resource->GetDesc();
+      const D3D12_RESOURCE_DESC& rd = resDescOf(f.copy.resource.Get());
       D3D11_BUFFER_DESC bd = { };
 
       if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
@@ -293,7 +311,12 @@ namespace nier {
     }
 
     // D3D11 and D3D12 sampler descs hold the same fields with the same enum values
-    D3D12_SAMPLER_DESC samplerOf(const void* obj) {
+    const D3D12_SAMPLER_DESC& samplerOf(const void* obj) {
+      auto it = g_samplerCache.find(obj);
+
+      if (it != g_samplerCache.end())
+        return it->second;
+
       D3D12_SAMPLER_DESC d = { };
       d.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
       d.AddressU = d.AddressV = d.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -315,7 +338,7 @@ namespace nier {
         d.MaxLOD = s.MaxLOD;
       }
 
-      return d;
+      return g_samplerCache.emplace(obj, d).first->second;
     }
 
     // The sampler table's first descriptor, UINT_MAX when the heap is full
@@ -331,7 +354,7 @@ namespace nier {
         return it->second * TableSamplers;
 
       // shortcut: a full heap (128 tables, never seen in the game) starts over; the GPU may still read the old tables
-      // for one frame, which only matters when drawing every frame. Upgrade with per-frame parts like the resource heap.
+      // for one frame, and the draws recorded earlier in this frame read the new tables too (the GPU reads the heap when the list runs), which only matters when drawing every frame. Upgrade with per-frame parts like the resource heap.
       if ((g_samplerTables + 1u) * TableSamplers > SamplerDescriptors) {
         g_samplerTableOf.clear();
         g_samplerTables = 0;
@@ -354,6 +377,8 @@ namespace nier {
 
   void tablesBegin(uint64_t frame) {
     g_tables.clear();
+    g_resDesc.clear();
+    g_samplerCache.clear();
     g_used = UINT(frame % FrameSegments) * SegmentSize;
     g_segmentEnd = g_used + SegmentSize;
     g_draws = g_built = g_reused = g_samplerBuilt = 0;
@@ -388,25 +413,26 @@ namespace nier {
 
     for (UINT i = 0; i < TableCbv; i++) {
       lookup(b.cb[i], cbs[i]);
-      h = hashBytes(&b.cb[i], sizeof(b.cb[i]), hashBytes(&cbs[i].copy.offset, sizeof(uint64_t), h ^ cbs[i].r));
+      h = hashMix(hashMix(h, reinterpret_cast<uintptr_t>(b.cb[i])), cbs[i].copy.offset ^ cbs[i].r);
     }
 
     for (UINT i = 0; i < TableSrv; i++) {
       lookup(b.srv[i], srvs[i]);
-      h = hashBytes(&b.srv[i], sizeof(b.srv[i]), hashBytes(&srvs[i].copy.offset, sizeof(uint64_t), h ^ srvs[i].r));
+      h = hashMix(hashMix(h, reinterpret_cast<uintptr_t>(b.srv[i])), srvs[i].copy.offset ^ srvs[i].r);
     }
 
     // Target and UAV copies change state during a census: the draw path moves the ones this stage reads
     for (UINT i = 0; i < TableSrv; i++) {
       if (srvs[i].r == ROk && srvs[i].copy.resource
-       && (srvs[i].copy.resource->GetDesc().Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
-                                                    | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
+       && (resDescOf(srvs[i].copy.resource.Get()).Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                                                         | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+                                                         | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
         out.reads[out.readCount++] = srvs[i].copy.resource.Get();
     }
 
     if (stage == 2u) {
       for (UINT i = 0; i < TableUav; i++)
-        h = hashBytes(&b.uav[i], sizeof(b.uav[i]), h);
+        h = hashMix(h, reinterpret_cast<uintptr_t>(b.uav[i]));
     }
 
     if (auto it = g_tables.find(h); it != g_tables.end() && stage != 2u) {

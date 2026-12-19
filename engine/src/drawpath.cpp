@@ -751,7 +751,8 @@ namespace nier {
       uint64_t a3, uint64_t a4, const TableHandles tables[2]) {
     auto fixed = currentFixedState(const_cast<void*>(ctx));
 
-    if (fixed && d3d) {
+    // Only for the census report ("draws by targets"): not in every-frame drawing, which would measure its own diagnostics
+    if (fixed && d3d && g_compareOn.load(std::memory_order_relaxed)) {
       D3D11_VIEWPORT v;
       UINT one = 1;
       d3d->RSGetViewports(&one, &v);
