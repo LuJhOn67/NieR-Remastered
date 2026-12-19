@@ -15,6 +15,8 @@ namespace nier {
 
   // Render thread, once per game frame: submits the previous frame's list, waits until the GPU is done with
   // slot `frame % FrameSlots`, frees what was retired there and opens a new list
+  // Where the last frameNext spent its time, in ms: waiting for the list lock, submitting, waiting for the GPU, freeing
+  void frameLastParts(double out[4]);
   void frameNext(ID3D12Device* device, ID3D12RootSignature* root, uint32_t frame);
 
   // Any thread: keeps `resource` alive until the GPU has finished every frame submitted so far

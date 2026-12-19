@@ -946,9 +946,12 @@ namespace nier {
     ::QueryPerformanceCounter(&t1);
     double own = 1000.0 * double(t1.QuadPart - t0.QuadPart) / double(freq.QuadPart);
 
-    if ((gap > 33.0 || own > 2.0) && logged < 60u) {
+    if ((gap > 50.0 || own > 4.0) && logged < 200u) {
+      double p[4];
+      frameLastParts(p);
       logged++;
-      log("spike: frame %u took %.1f ms, our frame end %.2f ms (ring %.2f MB used)", next - 1u, gap, own, double(used) / 1048576.0);
+      log("spike: frame %u took %.1f ms, our frame end %.2f ms (lock %.2f, submit %.2f, GPU wait %.2f, free %.2f)", next - 1u, gap,
+        own, p[0], p[1], p[2], p[3]);
     }
   }
 

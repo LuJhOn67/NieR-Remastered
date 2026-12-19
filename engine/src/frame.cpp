@@ -153,6 +153,13 @@ namespace nier {
       return minimized;
     }
 
+    double g_parts[4] = { };   // lock, submit, GPU wait, free: written and read on the game's main thread
+
+    double ticksMs(int64_t t) {
+      static LARGE_INTEGER f = [] { LARGE_INTEGER x; ::QueryPerformanceFrequency(&x); return x; }();
+      return 1000.0 * double(t) / double(f.QuadPart);
+    }
+
     void submit() {
       g_list->Close();
       ID3D12CommandList* lists[] = { g_list.Get() };
@@ -177,6 +184,12 @@ namespace nier {
   }
 
 
+  void frameLastParts(double out[4]) {
+    for (int i = 0; i < 4; i++)
+      out[i] = g_parts[i];
+  }
+
+
   void frameNext(ID3D12Device* device, ID3D12RootSignature* root, uint32_t frame) {
     if (!device || g_failed.load(std::memory_order_relaxed))
       return;
@@ -197,10 +210,18 @@ namespace nier {
     if (::GetCurrentThreadId() != g_thread)
       g_otherThread.fetch_add(1, std::memory_order_relaxed);
 
+    LARGE_INTEGER p0, p1, p2, p3, p4;
+    ::QueryPerformanceCounter(&p0);
     std::lock_guard listLock(g_listLock);
+    ::QueryPerformanceCounter(&p1);
 
     if (g_open)
       submit();
+
+    ::QueryPerformanceCounter(&p2);
+    g_parts[0] = ticksMs(p1.QuadPart - p0.QuadPart);
+    g_parts[1] = ticksMs(p2.QuadPart - p1.QuadPart);
+    g_parts[2] = 0.0;
 
     g_slot = frame % FrameSlots;
     Slot& s = g_slots[g_slot];
@@ -221,12 +242,16 @@ namespace nier {
       }
 
       ::QueryPerformanceCounter(&t1);
+      g_parts[2] = ticksMs(t1.QuadPart - t0.QuadPart);
       g_waits.fetch_add(1, std::memory_order_relaxed);
       g_waitTicks.fetch_add(uint64_t(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
     }
 
+    ::QueryPerformanceCounter(&p3);
     g_freed.fetch_add(s.garbage.size(), std::memory_order_relaxed);
     s.garbage.clear();
+    ::QueryPerformanceCounter(&p4);
+    g_parts[3] = ticksMs(p4.QuadPart - p3.QuadPart);
     s.allocator->Reset();
     g_list->Reset(s.allocator.Get(), nullptr);
 
