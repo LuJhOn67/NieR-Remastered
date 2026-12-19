@@ -90,6 +90,7 @@ namespace nier {
       bool                    read = false;
     };
     std::vector<Compare> g_cmps;
+    std::atomic<bool>    g_compareOn{ true };
     const void*          g_lastDsv = nullptr;   // depth view of the last recorded draw
     uint32_t             g_cutoff = 0, g_censusNo = 0;   // diagnosis: compare each pass after its first K draws (0 = all)
 
@@ -537,6 +538,11 @@ namespace nier {
   }
 
 
+  void drawPathCompare(bool on) {
+    g_compareOn = on;
+  }
+
+
   void drawPathBegin() {
     g_dsvOf.clear();
     g_rtvOf.clear();
@@ -918,7 +924,7 @@ namespace nier {
 
       g_lastDsv = view.Get();
 
-      if (!cmpOf(view.Get()) && g_cmps.size() < MaxCompared)
+      if (g_compareOn.load(std::memory_order_relaxed) && !cmpOf(view.Get()) && g_cmps.size() < MaxCompared)
         pickTarget(view.Get(), game.Get(), ours, clear);
     }
 

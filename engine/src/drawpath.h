@@ -14,6 +14,7 @@ namespace nier {
   // says how many pixels match.
   // shortcut: census frame only; vf18 copies / resolves, compute and every frame come next.
   void drawPathBegin();
+  void drawPathCompare(bool on);   // off: no depth copies and no read-backs (every-frame drawing, nothing to compare)
   // Render thread, census frame, bindings lock held. slot / desc / instances as bindCensusDraw has them
   // ready = the census found everything this draw needs on DX12. Every census draw comes here: one that is not
   // recorded but draws onto the compared depth target ends the comparison before it

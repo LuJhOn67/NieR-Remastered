@@ -92,6 +92,8 @@ namespace nier {
 
     const uint64_t*        g_frame = nullptr;
     std::atomic<bool>      g_request;
+    uint64_t               g_contFrames = 0;
+    std::atomic<bool>      g_continuous;               // nier_engine\continuous exists: a census on every other frame, no compares
     uint64_t               g_censusFrame = ~0ull;      // frame being checked
     bool                   g_armed = false;
     Census                 g_census;
@@ -550,8 +552,13 @@ namespace nier {
       }
 
       drawPathEnd(d3d);
-      publish();
+
+      // shortcut: every other frame (the draw that ends a census is the first of the next frame), and only one report in 600
+      if (!g_continuous.load(std::memory_order_relaxed) || ++g_contFrames % 600u == 0u)
+        publish();
+
       g_armed = false;
+      g_request = g_continuous.load(std::memory_order_relaxed);
       return;
     }
 
@@ -743,6 +750,16 @@ namespace nier {
     // It also makes the DX12 copies of new render targets, so after a new area ask twice: the second one is right
     if (seconds == 30u || (!engineDir().empty() && ::DeleteFileW((engineDir() + L"census").c_str())))
       g_request = true;
+
+    // Drawing every frame to see what it costs: on while the file nier_engine\continuous exists (never deleted here)
+    bool continuous = !engineDir().empty() && ::GetFileAttributesW((engineDir() + L"continuous").c_str()) != INVALID_FILE_ATTRIBUTES;
+
+    if (continuous != g_continuous.load(std::memory_order_relaxed)) {
+      g_continuous = continuous;
+      drawPathCompare(!continuous);
+      g_request = continuous;
+      log("engine: drawing every other frame is %s", continuous ? "ON" : "off");
+    }
 
     std::vector<std::string> lines;
     {
