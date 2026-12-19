@@ -351,15 +351,36 @@ namespace nier {
     // The sampler table's first descriptor, UINT_MAX when the heap is full
     UINT samplerTable(ID3D12Device* device, const StageBindings& b) {
       D3D12_SAMPLER_DESC descs[TableSamplers];
+      bool filled = false;
 
       // A sampler the shader never reads gets the default description, so tables that differ only there are one table
-      for (UINT i = 0; i < TableSamplers; i++)
-        descs[i] = samplerOf(g_skipUnused && !(b.samplerUsed >> i & 1u) ? nullptr : b.sampler[i]);
+      auto fill = [&] {
+        const D3D12_SAMPLER_DESC& none = samplerOf(nullptr);
 
-      uint64_t h = hashBytes(descs, sizeof(descs));
+        for (UINT i = 0; i < TableSamplers; i++)
+          descs[i] = g_skipUnused && !(b.samplerUsed >> i & 1u) ? none : samplerOf(b.sampler[i]);
+
+        filled = true;
+      };
+
+      // Most draws (every vertex shader) read no sampler: their key is known after the first one
+      static uint64_t noSamplersKey = 0;
+      const bool none = g_skipUnused && b.samplerUsed == 0;
+      uint64_t h = noSamplersKey;
+
+      if (!none || !h) {
+        fill();
+        h = hashBytes(descs, sizeof(descs));
+
+        if (none)
+          noSamplersKey = h;
+      }
 
       if (auto it = g_samplerTableOf.find(h); it != g_samplerTableOf.end())
         return it->second * TableSamplers;
+
+      if (!filled)
+        fill();
 
       // shortcut: a full heap (128 tables, never seen in the game) starts over; the GPU may still read the old tables
       // for one frame, and the draws recorded earlier in this frame read the new tables too (the GPU reads the heap when the list runs), which only matters when drawing every frame. Upgrade with per-frame parts like the resource heap.
