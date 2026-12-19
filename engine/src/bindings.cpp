@@ -530,7 +530,7 @@ namespace nier {
       g_armed = true;
       g_censusFrame = frame + 1u;
       g_census = Census();
-      tablesBegin();
+      tablesBegin(g_censusFrame);
       drawPathBegin();
       return;
     }

@@ -24,7 +24,9 @@ namespace nier {
   namespace {
 
     constexpr UINT TableCbv = 14u, TableSrv = 32u, TableUav = 8u, TableSamplers = 16u;
-    constexpr UINT ResourceDescriptors = 1000000u;   // one census frame of tables (~5300 x 54 worst seen); D3D12 tier 2 max
+    constexpr UINT ResourceDescriptors = 1000000u;   // D3D12 tier 2 max
+    constexpr UINT FrameSegments = 3u;               // one part per frame in flight: the GPU may still read the last two
+    constexpr UINT SegmentSize = ResourceDescriptors / FrameSegments;   // 333333: one census frame needs ~290000 (~5300 x 54 worst seen)
     constexpr UINT SamplerDescriptors = 2048u;       // the D3D12 limit of a shader-visible sampler heap
 
     enum Result : uint32_t { ROk, REmpty, RUnregistered, RNoCopy, RStale, RUnaligned, RBadView, RFormat, RSrgb,
@@ -38,7 +40,7 @@ namespace nier {
 
     // Render thread, with the bindings lock held (census only): no lock of its own
     ComPtr<ID3D12DescriptorHeap>       g_heap, g_samplerHeap;
-    UINT                               g_inc = 0, g_samplerInc = 0, g_used = 0, g_samplerTables = 0;
+    UINT                               g_inc = 0, g_samplerInc = 0, g_used = 0, g_segmentEnd = 0, g_samplerTables = 0;
     bool                               g_failed = false;
     std::unordered_map<uint64_t, UINT> g_tables;          // content -> first descriptor (this census)
     std::unordered_map<uint64_t, UINT> g_samplerTableOf;  // sampler descs -> table (this census)
@@ -350,9 +352,10 @@ namespace nier {
   }
 
 
-  void tablesBegin() {
+  void tablesBegin(uint64_t frame) {
     g_tables.clear();
-    g_used = 0;
+    g_used = UINT(frame % FrameSegments) * SegmentSize;
+    g_segmentEnd = g_used + SegmentSize;
     g_draws = g_built = g_reused = g_samplerBuilt = 0;
     std::memset(g_results, 0, sizeof(g_results));
     g_firstBad[0] = g_firstFormat[0] = 0;
@@ -419,7 +422,7 @@ namespace nier {
     // are a few hundred per frame
     UINT size = TableCbv + TableSrv + (stage >= 1u ? TableUav : 0u);
 
-    if (g_used + size > ResourceDescriptors) {
+    if (g_used + size > g_segmentEnd) {
       for (auto cb : b.cb)
         g_results[SlotCbv][cb ? RHeapFull : REmpty]++;
 
@@ -474,7 +477,7 @@ namespace nier {
     char buf[700];
     snprintf(buf, sizeof(buf), "  tables: %llu draws -> %llu VS / PS tables built, %llu reused, %u of %u descriptors; "
       "%u sampler tables (%llu new)", static_cast<unsigned long long>(g_draws), static_cast<unsigned long long>(g_built),
-      static_cast<unsigned long long>(g_reused), g_used, ResourceDescriptors, g_samplerTables,
+      static_cast<unsigned long long>(g_reused), g_used % SegmentSize, SegmentSize, g_samplerTables,
       static_cast<unsigned long long>(g_samplerBuilt));
     lines.push_back(buf);
 
