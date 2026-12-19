@@ -183,6 +183,15 @@ int main() {
     put(data + 28 + 20, 0xFFFFFFF0u); put(data + 28 + 24, 20);   // a bind point that would wrap past the mask
     assert(dxbcUse(rd.data(), rd.size(), use) && use.cb == 0u);
     put(data + 28 + 20, 1);
+    put(data + 8, 4);
+    put(data + 28 + 20, 1);
+    put(data + 28 + 24, 1);
+    assert(dxbcUse(rd.data(), rd.size(), use));
+    for (uint32_t i = 0; i < 14u; i++) {              // the draw reads b1 only, and every slot when the shader is not known
+      assert(dxbcReads(true, use.cb, i) == (i == 1u));
+      assert(dxbcReads(false, use.cb, i));
+    }
+    assert(dxbcReads(true, use.srv, 0) && !dxbcReads(true, use.srv, 5) && !dxbcReads(true, use.sampler, 0) && dxbcReads(true, use.sampler, 2));
     put(data + 8, 1000);                              // more bindings than the chunk holds
     assert(!dxbcUse(rd.data(), rd.size(), use));
     put(data + 8, 4);

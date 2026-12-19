@@ -103,6 +103,11 @@ namespace nier {
     uint64_t srv = 0, uav = 0;
   };
 
+  // Does the draw look at slot i? Yes when the shader reads it, and for every slot while its slots are not known
+  inline bool dxbcReads(bool known, uint64_t mask, uint32_t i) {
+    return !known || (mask >> i & 1u);
+  }
+
   // true = the RDEF chunk was found and read. false = no such chunk or a bad one: the caller then has to treat every slot as used.
   inline bool dxbcUse(const uint8_t* bc, size_t size, DxbcUse& out) {
     auto u32 = [&](size_t off) { uint32_t v; std::memcpy(&v, bc + off, 4); return v; };

@@ -581,17 +581,17 @@ namespace nier {
       StageBindings b;
 
       for (uint32_t i = 0; i < 14u; i++) {
-        if (!known || (use[s].cb >> i & 1u))
+        if (dxbcReads(known, use[s].cb, i))
           count(CatCb, b.cb[i] = field<const void*>(ctx, ConstantBuffers[s] + 8u * i));
       }
 
       for (uint32_t i = 0; i < 32u; i++) {
-        if (!known || (use[s].srv >> i & 1u))
+        if (dxbcReads(known, use[s].srv, i))
           count(CatSrv, b.srv[i] = field<const void*>(ctx, ShaderResources[s] + 8u * i));
       }
 
       for (uint32_t i = 0; i < 16u; i++) {
-        if (!known || (use[s].sampler >> i & 1u))
+        if (dxbcReads(known, use[s].sampler, i))
           count(CatSampler, b.sampler[i] = field<const void*>(ctx, Samplers[s] + 8u * i));
       }
 
