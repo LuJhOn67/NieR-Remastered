@@ -352,8 +352,9 @@ namespace nier {
     UINT samplerTable(ID3D12Device* device, const StageBindings& b) {
       D3D12_SAMPLER_DESC descs[TableSamplers];
 
+      // A sampler the shader never reads gets the default description, so tables that differ only there are one table
       for (UINT i = 0; i < TableSamplers; i++)
-        descs[i] = samplerOf(b.sampler[i]);
+        descs[i] = samplerOf(g_skipUnused && !(b.samplerUsed >> i & 1u) ? nullptr : b.sampler[i]);
 
       uint64_t h = hashBytes(descs, sizeof(descs));
 

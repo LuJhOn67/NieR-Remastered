@@ -16,7 +16,7 @@ namespace nier {
     const void* sampler[16] = { };   // ID3D11SamplerState*
     const void* uav[8] = { };        // ID3D11UnorderedAccessView* (CS only)
     // The slots the shader reads (a bit each); the others were not looked at. All of them when the shader is not known
-    uint32_t cbUsed = ~0u;
+    uint32_t cbUsed = ~0u, samplerUsed = ~0u;
     uint64_t srvUsed = ~0ull, uavUsed = ~0ull;
   };
 

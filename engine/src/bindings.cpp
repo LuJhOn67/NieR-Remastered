@@ -599,6 +599,7 @@ namespace nier {
 
       if (known) {
         b.cbUsed = use[s].cb;
+        b.samplerUsed = use[s].sampler;
         b.srvUsed = use[s].srv;
         b.uavUsed = use[s].uav;
       }
