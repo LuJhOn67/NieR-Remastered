@@ -418,6 +418,9 @@ namespace nier {
     Found cbs[TableCbv], srvs[TableSrv];
     uint64_t h = stage + 1u;
 
+    // Tier 3: a slot the shader never reads is neither looked up, hashed nor written (it stays empty here)
+    auto skip = [&](bool used) { return g_skipUnused && !used; };
+
     // Which slots the shader reads is part of the key: a table that skipped a slot must not serve a shader that reads it
     h = hashMix(hashMix(h, b.cbUsed), b.srvUsed);
 
@@ -425,11 +428,17 @@ namespace nier {
       h = hashMix(h, b.uavUsed);
 
     for (UINT i = 0; i < TableCbv; i++) {
+      if (skip(b.cbUsed >> i & 1u))
+        continue;
+
       lookup(b.cb[i], cbs[i]);
       h = hashMix(hashMix(h, reinterpret_cast<uintptr_t>(b.cb[i])), cbs[i].copy.offset ^ cbs[i].r);
     }
 
     for (UINT i = 0; i < TableSrv; i++) {
+      if (skip(b.srvUsed >> i & 1u))
+        continue;
+
       lookup(b.srv[i], srvs[i]);
       h = hashMix(hashMix(h, reinterpret_cast<uintptr_t>(b.srv[i])), srvs[i].copy.offset ^ srvs[i].r);
     }
@@ -477,10 +486,7 @@ namespace nier {
 
     g_built++;
 
-    // Tier 3: a descriptor the shader never reads can hold anything, so those slots are left as they were (a table
-    // writes about 8 of its 46 slots instead of all of them)
-    auto skip = [&](bool used) { return g_skipUnused && !used; };
-
+    // The slots skipped above stay as they were: a table writes about 8 of its 46 slots instead of all of them
     for (UINT i = 0; i < TableCbv; i++) {
       if (!skip(b.cbUsed >> i & 1u))
         g_results[SlotCbv][writeCbv(device, cbs[i], at(g_heap.Get(), g_inc, first + i))]++;
