@@ -158,6 +158,36 @@ int main() {
     assert(dxbcSignature(sig.data(), sig.size(), "ISGN", el, 4) == 0);
   }
 
+  // DXBC use: an RDEF chunk with a constant buffer at b1, a texture at t0 and t5, a sampler at s2 and a UAV at u0
+  {
+    std::vector<uint8_t> rd(32 + 4 + 8 + 28 + 4 * 32, 0);
+    auto put = [&](size_t off, uint32_t v) { std::memcpy(&rd[off], &v, 4); };
+    std::memcpy(rd.data(), "DXBC", 4);
+    put(28, 1);
+    put(32, 36);
+    std::memcpy(&rd[36], "RDEF", 4);
+    size_t data = 44;
+    put(40, uint32_t(rd.size() - data));
+    put(data + 8, 4);                                 // four bindings
+    put(data + 12, 28);                               // right after the header
+    rd[data + 16] = 0; rd[data + 17] = 5;             // shader model 5.0
+    struct B { uint32_t type, point, count; } list[4] = { { 0, 1, 1 }, { 2, 0, 1 }, { 3, 2, 1 }, { 2, 5, 1 } };
+    for (int i = 0; i < 4; i++) {
+      size_t r = data + 28 + i * 32;
+      put(r + 4, list[i].type); put(r + 20, list[i].point); put(r + 24, list[i].count);
+    }
+    put(data + 28 + 3 * 32 + 4, 4);                   // the last one becomes a UAV (u5)
+    DxbcUse use;
+    assert(dxbcUse(rd.data(), rd.size(), use));
+    assert(use.cb == 0x2u && use.srv == 0x1u && use.sampler == 0x4u && use.uav == (1ull << 5));
+    put(data + 8, 1000);                              // more bindings than the chunk holds
+    assert(!dxbcUse(rd.data(), rd.size(), use));
+    put(data + 8, 4);
+    rd[data + 16] = 1; rd[data + 17] = 5;             // shader model 5.1: not read
+    assert(!dxbcUse(rd.data(), rd.size(), use));
+    assert(!dxbcUse(bc.data(), bc.size(), use));        // no RDEF chunk
+  }
+
   // Ring versions keep the ring head 256-aligned (CBVs after a structured buffer) and leave room for the stride
   for (uint32_t stride : { 0u, 1u, 16u, 32u, 48u, 64u, 256u, 260u }) {
     for (uint32_t size : { 1u, 4u, 255u, 256u, 300u, 4800u }) {

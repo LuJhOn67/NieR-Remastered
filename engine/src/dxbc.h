@@ -95,4 +95,63 @@ namespace nier {
     return 0u;
   }
 
+  // The slots a shader reads, from its RDEF chunk (resource bindings, 32 bytes each; shader model 5.1 uses 40 and is
+  // not read). A bit per bind point: constant buffers, shader resources (textures, structured and raw buffers),
+  // samplers and UAVs. Slots past the width of a mask are left out.
+  struct DxbcUse {
+    uint32_t cb = 0, sampler = 0;
+    uint64_t srv = 0, uav = 0;
+  };
+
+  // true = the RDEF chunk was found and read. false = no such chunk or a bad one: the caller then has to treat every slot as used.
+  inline bool dxbcUse(const uint8_t* bc, size_t size, DxbcUse& out) {
+    auto u32 = [&](size_t off) { uint32_t v; std::memcpy(&v, bc + off, 4); return v; };
+
+    if (!bc || size < 32u || std::memcmp(bc, "DXBC", 4))
+      return false;
+
+    uint32_t chunks = u32(28);
+
+    for (size_t i = 0; i < chunks && 32u + 4u * i + 4u <= size; i++) {
+      size_t offset = u32(32u + 4u * i);
+
+      if (offset > size - 8u || std::memcmp(bc + offset, "RDEF", 4))
+        continue;
+
+      size_t chunkSize = u32(offset + 4u), data = offset + 8u;
+
+      if (chunkSize > size - data || chunkSize < 28u)
+        return false;
+
+      uint32_t count = u32(data + 8u), at = u32(data + 12u);
+      uint32_t minor = bc[data + 16u], major = bc[data + 17u];
+
+      if ((major == 5u && minor >= 1u) || major > 5u || at > chunkSize || count > (chunkSize - at) / 32u)
+        return false;
+
+      DxbcUse use;
+
+      for (uint32_t e = 0; e < count; e++) {
+        size_t r = data + at + size_t(e) * 32u;
+        uint32_t type = u32(r + 4u), point = u32(r + 20u), n = u32(r + 24u);
+
+        for (uint32_t k = 0; k < n && k < 128u && point + k < 64u; k++) {
+          uint32_t slot = point + k;
+
+          switch (type) {
+            case 0u:                         if (slot < 32u) use.cb |= 1u << slot; break;
+            case 3u:                         if (slot < 32u) use.sampler |= 1u << slot; break;
+            case 1u: case 2u: case 5u: case 7u:  use.srv |= 1ull << slot; break;
+            default:                         use.uav |= 1ull << slot; break;
+          }
+        }
+      }
+
+      out = use;
+      return true;
+    }
+
+    return false;
+  }
+
 }
