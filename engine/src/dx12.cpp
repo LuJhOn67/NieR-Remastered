@@ -84,6 +84,7 @@ namespace nier {
     std::mutex                        g_psoLock;
     // null = failed. shortcut: kept for the whole run (hundreds to a few thousand); free per area if memory gets tight
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> g_psos;
+    std::unordered_map<uint64_t, std::pair<DxbcUse, DxbcUse>> g_psoUse;   // under g_psoLock too: VS and PS slots
     std::atomic<uint32_t>             g_psoLogged;
 
     // Dynamic upload ring: RingFrames segments of RingSegment bytes, one per frame in flight
@@ -648,9 +649,15 @@ namespace nier {
       ComPtr<ID3D12PipelineState> pso;
       HRESULT hr = g_device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso));
 
+      DxbcUse vsUse, psUse;
+      bool known = dxbcUse(job.vs->data(), job.vs->size(), vsUse) && (!job.ps || dxbcUse(job.ps->data(), job.ps->size(), psUse));
+
       {
         std::lock_guard lock(g_psoLock);
         g_psos[job.key] = SUCCEEDED(hr) ? pso : nullptr;
+
+        if (known)
+          g_psoUse[job.key] = { vsUse, psUse };
       }
 
       if (SUCCEEDED(hr)) {
@@ -922,12 +929,12 @@ namespace nier {
     // A frame that took long, or our own frame-end work that did, goes in the log with its time: the lag spikes the
     // player sees can then be matched to a cause. At most 60 lines. Only the game's main thread calls this.
     static LARGE_INTEGER freq = [] { LARGE_INTEGER f; ::QueryPerformanceFrequency(&f); return f; }();
-    static LARGE_INTEGER last = { };
-    static uint32_t logged = 0;
+    static std::atomic<int64_t> last { 0 };
+    static std::atomic<uint32_t> logged { 0 };
     LARGE_INTEGER t0, t1;
     ::QueryPerformanceCounter(&t0);
-    double gap = last.QuadPart ? 1000.0 * double(t0.QuadPart - last.QuadPart) / double(freq.QuadPart) : 0.0;
-    last = t0;
+    int64_t before = last.exchange(t0.QuadPart, std::memory_order_relaxed);
+    double gap = before ? 1000.0 * double(t0.QuadPart - before) / double(freq.QuadPart) : 0.0;
     uint64_t ring = g_ringPos.load(std::memory_order_relaxed);
     uint64_t used = ring & 0xFFFFFFFFu;
     uint64_t peak = g_dynPeak.load(std::memory_order_relaxed);
@@ -946,10 +953,9 @@ namespace nier {
     ::QueryPerformanceCounter(&t1);
     double own = 1000.0 * double(t1.QuadPart - t0.QuadPart) / double(freq.QuadPart);
 
-    if ((gap > 50.0 || own > 4.0) && logged < 200u) {
+    if ((gap > 50.0 || own > 4.0) && logged.fetch_add(1, std::memory_order_relaxed) < 200u) {
       double p[4];
       frameLastParts(p);
-      logged++;
       log("spike: frame %u took %.1f ms, our frame end %.2f ms (lock %.2f, submit %.2f, GPU wait %.2f, free %.2f)", next - 1u, gap,
         own, p[0], p[1], p[2], p[3]);
     }
@@ -1008,6 +1014,19 @@ namespace nier {
       *out = it->second;
 
     return it->second ? DxPso::Ok : DxPso::Failed;
+  }
+
+
+  bool dx12PipelineUse(uint64_t key, DxbcUse& vs, DxbcUse& ps) {
+    std::lock_guard lock(g_psoLock);
+    auto it = g_psoUse.find(key);
+
+    if (it == g_psoUse.end())
+      return false;
+
+    vs = it->second.first;
+    ps = it->second.second;
+    return true;
   }
 
 

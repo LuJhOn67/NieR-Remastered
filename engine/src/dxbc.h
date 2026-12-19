@@ -135,7 +135,7 @@ namespace nier {
         size_t r = data + at + size_t(e) * 32u;
         uint32_t type = u32(r + 4u), point = u32(r + 20u), n = u32(r + 24u);
 
-        for (uint32_t k = 0; k < n && k < 128u && point + k < 64u; k++) {
+        for (uint32_t k = 0; point < 64u && k < n && k < 64u - point; k++) {
           uint32_t slot = point + k;
 
           switch (type) {

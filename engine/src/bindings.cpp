@@ -572,17 +572,28 @@ namespace nier {
     ::QueryPerformanceCounter(&l0);
     uint64_t tablesTicks = 0;
 
+    // Only the slots a shader reads are looked at (about 4 of 14 constant buffers, 4 of 32 resources, 3 of 16 samplers);
+    // the others stay empty. All of them when the PSO or its shaders' slots are not known yet.
+    DxbcUse use[2];
+    bool known = dx12PipelineUse(pso, use[0], use[1]);
+
     for (uint32_t s = 0; s < 2u; s++) {
       StageBindings b;
 
-      for (uint32_t i = 0; i < 14u; i++)
-        count(CatCb, b.cb[i] = field<const void*>(ctx, ConstantBuffers[s] + 8u * i));
+      for (uint32_t i = 0; i < 14u; i++) {
+        if (!known || (use[s].cb >> i & 1u))
+          count(CatCb, b.cb[i] = field<const void*>(ctx, ConstantBuffers[s] + 8u * i));
+      }
 
-      for (uint32_t i = 0; i < 32u; i++)
-        count(CatSrv, b.srv[i] = field<const void*>(ctx, ShaderResources[s] + 8u * i));
+      for (uint32_t i = 0; i < 32u; i++) {
+        if (!known || (use[s].srv >> i & 1u))
+          count(CatSrv, b.srv[i] = field<const void*>(ctx, ShaderResources[s] + 8u * i));
+      }
 
-      for (uint32_t i = 0; i < 16u; i++)
-        count(CatSampler, b.sampler[i] = field<const void*>(ctx, Samplers[s] + 8u * i));
+      for (uint32_t i = 0; i < 16u; i++) {
+        if (!known || (use[s].sampler >> i & 1u))
+          count(CatSampler, b.sampler[i] = field<const void*>(ctx, Samplers[s] + 8u * i));
+      }
 
       LARGE_INTEGER a, c;
       ::QueryPerformanceCounter(&a);

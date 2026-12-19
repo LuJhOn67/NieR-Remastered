@@ -153,7 +153,7 @@ namespace nier {
       return minimized;
     }
 
-    double g_parts[4] = { };   // lock, submit, GPU wait, free: written and read on the game's main thread
+    std::atomic<double> g_parts[4];   // lock, submit, GPU wait, free (ms)
 
     double ticksMs(int64_t t) {
       static LARGE_INTEGER f = [] { LARGE_INTEGER x; ::QueryPerformanceFrequency(&x); return x; }();
@@ -186,7 +186,7 @@ namespace nier {
 
   void frameLastParts(double out[4]) {
     for (int i = 0; i < 4; i++)
-      out[i] = g_parts[i];
+      out[i] = g_parts[i].load(std::memory_order_relaxed);
   }
 
 
@@ -219,9 +219,9 @@ namespace nier {
       submit();
 
     ::QueryPerformanceCounter(&p2);
-    g_parts[0] = ticksMs(p1.QuadPart - p0.QuadPart);
-    g_parts[1] = ticksMs(p2.QuadPart - p1.QuadPart);
-    g_parts[2] = 0.0;
+    g_parts[0].store(ticksMs(p1.QuadPart - p0.QuadPart), std::memory_order_relaxed);
+    g_parts[1].store(ticksMs(p2.QuadPart - p1.QuadPart), std::memory_order_relaxed);
+    g_parts[2].store(0.0, std::memory_order_relaxed);
 
     g_slot = frame % FrameSlots;
     Slot& s = g_slots[g_slot];
@@ -242,7 +242,7 @@ namespace nier {
       }
 
       ::QueryPerformanceCounter(&t1);
-      g_parts[2] = ticksMs(t1.QuadPart - t0.QuadPart);
+      g_parts[2].store(ticksMs(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
       g_waits.fetch_add(1, std::memory_order_relaxed);
       g_waitTicks.fetch_add(uint64_t(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
     }
@@ -251,7 +251,7 @@ namespace nier {
     g_freed.fetch_add(s.garbage.size(), std::memory_order_relaxed);
     s.garbage.clear();
     ::QueryPerformanceCounter(&p4);
-    g_parts[3] = ticksMs(p4.QuadPart - p3.QuadPart);
+    g_parts[3].store(ticksMs(p4.QuadPart - p3.QuadPart), std::memory_order_relaxed);
     s.allocator->Reset();
     g_list->Reset(s.allocator.Get(), nullptr);
 

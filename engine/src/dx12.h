@@ -7,6 +7,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include "dxbc.h"
 #include "fixedstate.h"
 
 namespace nier {
@@ -50,6 +51,10 @@ namespace nier {
   // The PSO built for a notePipeline key. Pending = not built yet (queued, or its shaders were never seen)
   enum class DxPso : uint8_t { Ok, Pending, Failed };
   DxPso dx12FindPipeline(uint64_t key, Microsoft::WRL::ComPtr<ID3D12PipelineState>* out = nullptr);
+
+  // The slots the PSO's vertex and pixel shader read. false = not known (PSO not built yet, or a shader without RDEF):
+  // the caller then treats every slot as used
+  bool dx12PipelineUse(uint64_t key, DxbcUse& vs, DxbcUse& ps);
 
   // Data the game rewrites every frame (constant buffer updates, structured buffer uploads): each write is copied
   // into the current frame's segment of one persistently mapped upload buffer (3 frames, 256-byte aligned like a

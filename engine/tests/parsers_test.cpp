@@ -180,6 +180,9 @@ int main() {
     DxbcUse use;
     assert(dxbcUse(rd.data(), rd.size(), use));
     assert(use.cb == 0x2u && use.srv == 0x1u && use.sampler == 0x4u && use.uav == (1ull << 5));
+    put(data + 28 + 20, 0xFFFFFFF0u); put(data + 28 + 24, 20);   // a bind point that would wrap past the mask
+    assert(dxbcUse(rd.data(), rd.size(), use) && use.cb == 0u);
+    put(data + 28 + 20, 1);
     put(data + 8, 1000);                              // more bindings than the chunk holds
     assert(!dxbcUse(rd.data(), rd.size(), use));
     put(data + 8, 4);
