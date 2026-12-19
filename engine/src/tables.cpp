@@ -42,6 +42,7 @@ namespace nier {
     ComPtr<ID3D12DescriptorHeap>       g_heap, g_samplerHeap;
     UINT                               g_inc = 0, g_samplerInc = 0, g_used = 0, g_segmentEnd = 0, g_samplerTables = 0;
     bool                               g_failed = false;
+    bool                               g_skipUnused = false;   // binding tier 3: slots a shader never reads can stay unwritten
     std::unordered_map<uint64_t, UINT> g_tables;          // content -> first descriptor (this census)
     std::unordered_map<uint64_t, UINT> g_samplerTableOf;  // sampler descs -> table (this census)
     // Per-frame caches (cleared in tablesBegin): frameRetire keeps every ID3D12Resource alive across the whole
@@ -89,6 +90,12 @@ namespace nier {
         D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
       D3D12_DESCRIPTOR_HEAP_DESC sd = { D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SamplerDescriptors,
         D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+
+      D3D12_FEATURE_DATA_D3D12_OPTIONS options = { };
+      g_skipUnused = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)))
+                  && options.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_3;
+      log("dx12 tables: resource binding tier %d, unused slots %s", int(options.ResourceBindingTier),
+        g_skipUnused ? "are not written" : "are written");
 
       if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_heap)))
        || FAILED(device->CreateDescriptorHeap(&sd, IID_PPV_ARGS(&g_samplerHeap)))) {
@@ -464,15 +471,25 @@ namespace nier {
 
     g_built++;
 
-    for (UINT i = 0; i < TableCbv; i++)
-      g_results[SlotCbv][writeCbv(device, cbs[i], at(g_heap.Get(), g_inc, first + i))]++;
+    // Tier 3: a descriptor the shader never reads can hold anything, so those slots are left as they were (a table
+    // writes about 8 of its 46 slots instead of all of them)
+    auto skip = [&](bool used) { return g_skipUnused && !used; };
 
-    for (UINT i = 0; i < TableSrv; i++)
-      g_results[SlotSrv][writeSrv(device, b.srv[i], srvs[i], at(g_heap.Get(), g_inc, first + TableCbv + i))]++;
+    for (UINT i = 0; i < TableCbv; i++) {
+      if (!skip(b.cbUsed >> i & 1u))
+        g_results[SlotCbv][writeCbv(device, cbs[i], at(g_heap.Get(), g_inc, first + i))]++;
+    }
+
+    for (UINT i = 0; i < TableSrv; i++) {
+      if (!skip(b.srvUsed >> i & 1u))
+        g_results[SlotSrv][writeSrv(device, b.srv[i], srvs[i], at(g_heap.Get(), g_inc, first + TableCbv + i))]++;
+    }
 
     // The Hw state cache keeps no pixel shader UAVs (none seen bound): null ones keep the table valid
-    for (UINT i = 0; i < (stage == 1u ? TableUav : 0u); i++)
-      nullUav(device, at(g_heap.Get(), g_inc, first + TableCbv + TableSrv + i));
+    for (UINT i = 0; i < (stage == 1u ? TableUav : 0u); i++) {
+      if (!skip(b.uavUsed >> i & 1u))
+        nullUav(device, at(g_heap.Get(), g_inc, first + TableCbv + TableSrv + i));
+    }
 
     for (UINT i = 0; i < (stage == 2u ? TableUav : 0u); i++) {
       ID3D12Resource* written = nullptr;

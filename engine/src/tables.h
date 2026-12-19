@@ -15,6 +15,9 @@ namespace nier {
     const void* srv[32] = { };       // ID3D11ShaderResourceView*
     const void* sampler[16] = { };   // ID3D11SamplerState*
     const void* uav[8] = { };        // ID3D11UnorderedAccessView* (CS only)
+    // The slots the shader reads (a bit each); the others were not looked at. All of them when the shader is not known
+    uint32_t cbUsed = ~0u;
+    uint64_t srvUsed = ~0ull, uavUsed = ~0ull;
   };
 
   // Census frame only (render thread, bindings lock held): every draw's VS / PS bindings become DX12 descriptor

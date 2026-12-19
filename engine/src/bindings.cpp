@@ -597,6 +597,12 @@ namespace nier {
     for (uint32_t s = 0; s < 2u; s++) {
       StageBindings b;
 
+      if (known) {
+        b.cbUsed = use[s].cb;
+        b.srvUsed = use[s].srv;
+        b.uavUsed = use[s].uav;
+      }
+
       for (uint32_t i = 0; i < 14u; i++) {
         if (dxbcReads(known, use[s].cb, i))
           count(CatCb, b.cb[i] = field<const void*>(ctx, ConstantBuffers[s] + 8u * i));
