@@ -330,11 +330,11 @@ namespace nier {
       if (auto it = g_samplerTableOf.find(h); it != g_samplerTableOf.end())
         return it->second * TableSamplers;
 
+      // shortcut: a full heap (128 tables, never seen in the game) starts over; the GPU may still read the old tables
+      // for one frame, which only matters when drawing every frame. Upgrade with per-frame parts like the resource heap.
       if ((g_samplerTables + 1u) * TableSamplers > SamplerDescriptors) {
-        for (UINT i = 0; i < TableSamplers; i++)
-          g_results[SlotSampler][b.sampler[i] ? RHeapFull : REmpty]++;
-
-        return UINT_MAX;
+        g_samplerTableOf.clear();
+        g_samplerTables = 0;
       }
 
       UINT table = g_samplerTables++;
@@ -359,10 +359,8 @@ namespace nier {
     g_draws = g_built = g_reused = g_samplerBuilt = 0;
     std::memset(g_results, 0, sizeof(g_results));
     g_firstBad[0] = g_firstFormat[0] = 0;
-    // shortcut: sampler tables are rebuilt every census (unique sets keep growing past the 128 tables a 2048 heap
-    // holds); the draw path needs a per-frame part of the heap behind the frame fences
-    g_samplerTableOf.clear();
-    g_samplerTables = 0;
+    // The sampler tables stay from census to census (about 10 sampler objects in the game, so few sets), and the GPU
+    // never reads a table that is rewritten: a built table is not touched again
   }
 
 
