@@ -919,6 +919,15 @@ namespace nier {
 
 
   void dx12FrameEnd() {
+    // A frame that took long, or our own frame-end work that did, goes in the log with its time: the lag spikes the
+    // player sees can then be matched to a cause. At most 60 lines. Only the game's main thread calls this.
+    static LARGE_INTEGER freq = [] { LARGE_INTEGER f; ::QueryPerformanceFrequency(&f); return f; }();
+    static LARGE_INTEGER last = { };
+    static uint32_t logged = 0;
+    LARGE_INTEGER t0, t1;
+    ::QueryPerformanceCounter(&t0);
+    double gap = last.QuadPart ? 1000.0 * double(t0.QuadPart - last.QuadPart) / double(freq.QuadPart) : 0.0;
+    last = t0;
     uint64_t ring = g_ringPos.load(std::memory_order_relaxed);
     uint64_t used = ring & 0xFFFFFFFFu;
     uint64_t peak = g_dynPeak.load(std::memory_order_relaxed);
@@ -934,6 +943,13 @@ namespace nier {
 
     g_ringPos.store(uint64_t(next) << 32, std::memory_order_relaxed);
     g_dynFrames.fetch_add(1, std::memory_order_relaxed);
+    ::QueryPerformanceCounter(&t1);
+    double own = 1000.0 * double(t1.QuadPart - t0.QuadPart) / double(freq.QuadPart);
+
+    if ((gap > 33.0 || own > 2.0) && logged < 60u) {
+      logged++;
+      log("spike: frame %u took %.1f ms, our frame end %.2f ms (ring %.2f MB used)", next - 1u, gap, own, double(used) / 1048576.0);
+    }
   }
 
 
