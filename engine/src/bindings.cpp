@@ -302,8 +302,13 @@ namespace nier {
       if (!obj)
         return;
 
-      g_census.refs[cat]++;
-      g_census.distinct[cat].insert(obj);
+      // Every-frame drawing keeps no statistics (a set insert per binding): only what makes the DX12 copies
+      bool stats = !g_continuous.load(std::memory_order_relaxed);
+
+      if (stats) {
+        g_census.refs[cat]++;
+        g_census.distinct[cat].insert(obj);
+      }
 
       if (cat == CatSampler)
         return;                                   // samplers are made from their D3D11 desc, nothing to look up
@@ -314,12 +319,17 @@ namespace nier {
         it = adoptView(obj, cat);
 
       if (it != g_objects.end()) {
-        g_census.byKind[cat][size_t(it->second.kind)]++;
+        if (stats)
+          g_census.byKind[cat][size_t(it->second.kind)]++;
+
         return;
       }
 
       Missing m = classify(obj, cat);
       it = g_objects.find(obj);                   // classify may have made the GPU copy just now: not missing
+
+      if (!stats)
+        return;
 
       if (it != g_objects.end())
         g_census.byKind[cat][size_t(it->second.kind)]++;
