@@ -4,8 +4,10 @@
 #include <tlhelp32.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cwchar>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include "log.h"
@@ -160,6 +162,36 @@ namespace nier {
       return 1000.0 * double(t) / double(f.QuadPart);
     }
 
+    // Releasing a D3D12 buffer costs up to 17 ms (the lag spikes in the log), so it is done on a thread of its own: the
+    // GPU is finished with these resources already (their frame's fence passed)
+    std::mutex                                       g_freeLock;
+    std::condition_variable                          g_freeWake;
+    std::vector<std::vector<ComPtr<ID3D12Resource>>> g_freeQueue;
+    std::once_flag                                   g_freeStart;
+
+    void freeLater(std::vector<ComPtr<ID3D12Resource>>&& list) {
+      if (list.empty())
+        return;
+
+      std::call_once(g_freeStart, [] {
+        std::thread([] {
+          for (;;) {
+            std::vector<std::vector<ComPtr<ID3D12Resource>>> batch;
+            {
+              std::unique_lock lock(g_freeLock);
+              g_freeWake.wait(lock, [] { return !g_freeQueue.empty(); });
+              batch.swap(g_freeQueue);
+            }
+          }                                           // batch goes out of scope here: the resources are released
+        }).detach();
+      });
+      {
+        std::lock_guard lock(g_freeLock);
+        g_freeQueue.push_back(std::move(list));
+      }
+      g_freeWake.notify_one();
+    }
+
     void submit() {
       g_list->Close();
       ID3D12CommandList* lists[] = { g_list.Get() };
@@ -249,6 +281,7 @@ namespace nier {
 
     ::QueryPerformanceCounter(&p3);
     g_freed.fetch_add(s.garbage.size(), std::memory_order_relaxed);
+    freeLater(std::move(s.garbage));
     s.garbage.clear();
     ::QueryPerformanceCounter(&p4);
     g_parts[3].store(ticksMs(p4.QuadPart - p3.QuadPart), std::memory_order_relaxed);

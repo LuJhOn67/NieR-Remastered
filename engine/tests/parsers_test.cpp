@@ -256,7 +256,13 @@ int main() {
   frameNext(device.Get(), nullptr, 3);
   raw->AddRef();
   assert(raw->Release() == 2);                      // slot 1 not reused yet: still kept
-  frameNext(device.Get(), nullptr, 4);              // slot 1 again: waits for frame 1's fence, frees its garbage
+  frameNext(device.Get(), nullptr, 4);              // slot 1 again: waits for frame 1's fence, hands its garbage to the free thread
+  for (int i = 0; i < 200; i++) {                   // the free thread is quick, but not instant: wait for it (2 s at most)
+    raw->AddRef();
+    if (raw->Release() == 1)
+      break;
+    Sleep(10);
+  }
   assert(raw->Release() == 0);                      // ours was the last reference
 
   std::puts("parsers_test: all checks passed");
