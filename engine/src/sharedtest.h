@@ -14,4 +14,8 @@ namespace nier {
   // written (0 when a step failed); every step is in the log ("shared texture test: ...").
   uint32_t sharedTestRun(ID3D12Device* dev12, ID3D11DeviceContext* ctx);
 
+  // The other way round, which is what stage 4 needs: the D3D11 device makes the shared texture (SHARED_NTHANDLE), the DX12
+  // device opens it and writes it, D3D11 reads it. Same return value.
+  uint32_t sharedTestReverse(ID3D12Device* dev12, ID3D11DeviceContext* ctx);
+
 }

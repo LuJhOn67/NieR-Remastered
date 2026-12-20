@@ -273,6 +273,7 @@ int main() {
   assert(SUCCEEDED(D3D11CreateDevice(warp.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device11,
     nullptr, &context11)));
   assert(sharedTestRun(device.Get(), context11.Get()) == SharedTestTexels);
+  assert(sharedTestReverse(device.Get(), context11.Get()) == SharedTestTexels);
 
   std::puts("parsers_test: all checks passed");
   return 0;
