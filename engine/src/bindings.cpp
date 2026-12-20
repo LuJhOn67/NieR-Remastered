@@ -581,8 +581,7 @@ namespace nier {
     g_census.draws++;
 
     if (g_sharedTest.load(std::memory_order_relaxed) && g_sharedTest.exchange(false)) {
-      sharedTestRun(dx12Device(), g_d3d);
-      sharedTestReverse(dx12Device(), g_d3d);
+      sharedTestReverse(dx12Device(), g_d3d);   // the DX12-makes-it direction was refused by DXVK in the game (E_INVALIDARG)
     }
 
     for (uint32_t i = 0; i < 8u; i++)
