@@ -11,6 +11,7 @@
 #include "../src/writewatch.h"
 #include "../src/frame.h"
 #include "../src/srvdesc.h"
+#include "../src/sharedtest.h"
 
 #include <dxgi1_4.h>
 
@@ -264,6 +265,14 @@ int main() {
     Sleep(10);
   }
   assert(raw->Release() == 0);                      // ours was the last reference
+
+  // Stage 4 test code against a real D3D11 device (WARP): a DX12 texture must read back as written, so a failure in the
+  // game says something about DXVK and not about this code
+  Microsoft::WRL::ComPtr<ID3D11Device> device11;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> context11;
+  assert(SUCCEEDED(D3D11CreateDevice(warp.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device11,
+    nullptr, &context11)));
+  assert(sharedTestRun(device.Get(), context11.Get()) == SharedTestTexels);
 
   std::puts("parsers_test: all checks passed");
   return 0;

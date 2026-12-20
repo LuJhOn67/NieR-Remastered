@@ -580,8 +580,8 @@ namespace nier {
     g_d3d = field<ID3D11DeviceContext*>(ctx, 8);
     g_census.draws++;
 
-    if (g_sharedTest.exchange(false))
-      sharedTestRun(g_d3d);
+    if (g_sharedTest.load(std::memory_order_relaxed) && g_sharedTest.exchange(false))
+      sharedTestRun(dx12Device(), g_d3d);
 
     for (uint32_t i = 0; i < 8u; i++)
       count(CatVb, field<const void*>(ctx, VertexBuffers + 8u * i));

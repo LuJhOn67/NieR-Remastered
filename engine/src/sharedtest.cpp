@@ -7,7 +7,6 @@
 
 #include <cstdint>
 
-#include "dx12.h"
 #include "log.h"
 
 using Microsoft::WRL::ComPtr;
@@ -75,30 +74,32 @@ namespace nier {
   }
 
 
-  void sharedTestRun(ID3D11DeviceContext* ctx) {
+  uint32_t sharedTestRun(ID3D12Device* dev, ID3D11DeviceContext* ctx) {
     log("shared texture test: start");
-    ID3D12Device* dev = dx12Device();
+    uint32_t result = 0;
 
     if (!ctx || ctx->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE || !dev) {
       log("shared texture test: no DX12 device or no immediate D3D11 context");
-      return;
+      return 0;
     }
 
+    // The render target flag is needed: without it a real D3D11 device refuses to open the texture (E_INVALIDARG),
+    // found by running this against Microsoft's D3D11 in parsers_test
     D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_DEFAULT };
     D3D12_RESOURCE_DESC td = { D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, Size, Size, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, { 1, 0 },
-                               D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS };
+                               D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET };
     ComPtr<ID3D12Resource> tex;
     HRESULT hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_SHARED, &td, D3D12_RESOURCE_STATE_COMMON, nullptr,
                                               IID_PPV_ARGS(&tex));
 
     if (FAILED(hr)) {
       log("shared texture test: DX12 shared texture failed, 0x%08X", unsigned(hr));
-      return;
+      return 0;
     }
 
     if (!fill(dev, tex.Get())) {
       log("shared texture test: filling the DX12 texture failed");
-      return;
+      return 0;
     }
 
     HANDLE handle = nullptr;
@@ -106,7 +107,7 @@ namespace nier {
 
     if (FAILED(hr)) {
       log("shared texture test: CreateSharedHandle failed, 0x%08X", unsigned(hr));
-      return;
+      return 0;
     }
 
     ComPtr<ID3D11Device> dev11;
@@ -147,6 +148,7 @@ namespace nier {
           }
 
           ctx->Unmap(staging.Get(), 0);
+          result = match;
           log("shared texture test: %u of %u texels read back as written (first texel %08X, expected %08X)", match,
               Size * Size, first, Pixel);
         }
@@ -155,6 +157,7 @@ namespace nier {
 
     ::CloseHandle(handle);
     log("shared texture test: done");
+    return result;
   }
 
 }
