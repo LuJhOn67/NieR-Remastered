@@ -395,7 +395,9 @@ namespace nier {
 
       for (UINT i = 0; i < TableSamplers; i++) {
         device->CreateSampler(&descs[i], at(g_samplerHeap.Get(), g_samplerInc, table * TableSamplers + i));
-        g_results[SlotSampler][b.sampler[i] ? ROk : REmpty]++;
+
+        if (!g_skipUnused || (b.samplerUsed >> i & 1u))   // like the other slots: the report counts what the shader reads
+          g_results[SlotSampler][b.sampler[i] ? ROk : REmpty]++;
       }
 
       return table * TableSamplers;
