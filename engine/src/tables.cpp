@@ -51,6 +51,7 @@ namespace nier {
     std::unordered_map<const void*, D3D12_SAMPLER_DESC>      g_samplerCache;
     uint64_t                           g_results[SlotCount][ResultCount];
     uint64_t                           g_draws, g_built, g_reused, g_samplerBuilt;
+    uint64_t                           g_ticks[3];             // QueryPerformanceCounter time: sampler table, lookups + hash, find or build
     char                               g_firstBad[160];   // the first view that did not fit, for the log
     char                               g_firstFormat[160]; // the first view whose format the copy cannot take
 
@@ -413,6 +414,7 @@ namespace nier {
     g_used = UINT(frame % FrameSegments) * SegmentSize;
     g_segmentEnd = g_used + SegmentSize;
     g_draws = g_built = g_reused = g_samplerBuilt = 0;
+    std::memset(g_ticks, 0, sizeof(g_ticks));
     std::memset(g_results, 0, sizeof(g_results));
     g_firstBad[0] = g_firstFormat[0] = 0;
     // The sampler tables stay from census to census (about 10 sampler objects in the game, so few sets), and the GPU
@@ -431,11 +433,15 @@ namespace nier {
     if (stage == 0u)
       g_draws++;
 
+    LARGE_INTEGER t0, t1, t2, t3;
+    ::QueryPerformanceCounter(&t0);
     UINT samplers = samplerTable(device, b);
     bool samplersOk = samplers != UINT_MAX;
 
     if (samplersOk)
       out.samplers = gpuAt(g_samplerHeap.Get(), g_samplerInc, samplers);
+
+    ::QueryPerformanceCounter(&t1);
 
     // Identical tables are built once: same objects and, for ring copies, the same version (the game rewrites a
     // constant buffer between draws, each write lands somewhere else in the ring)
@@ -481,10 +487,19 @@ namespace nier {
         h = hashMix(h, reinterpret_cast<uintptr_t>(b.uav[i]));
     }
 
+    ::QueryPerformanceCounter(&t2);
+    auto timed = [&] {
+      ::QueryPerformanceCounter(&t3);
+      g_ticks[0] += uint64_t(t1.QuadPart - t0.QuadPart);
+      g_ticks[1] += uint64_t(t2.QuadPart - t1.QuadPart);
+      g_ticks[2] += uint64_t(t3.QuadPart - t2.QuadPart);
+    };
+
     if (auto it = g_tables.find(h); it != g_tables.end() && stage != 2u) {
       g_reused++;
       out.table = gpuAt(g_heap.Get(), g_inc, it->second);
       out.ok = samplersOk;
+      timed();
       return out;
     }
 
@@ -537,6 +552,7 @@ namespace nier {
 
     out.table = gpuAt(g_heap.Get(), g_inc, first);
     out.ok = samplersOk;
+    timed();
     return out;
   }
 
@@ -556,6 +572,13 @@ namespace nier {
       "%u sampler tables (%llu new)", static_cast<unsigned long long>(g_draws), static_cast<unsigned long long>(g_built),
       static_cast<unsigned long long>(g_reused), g_used % SegmentSize, SegmentSize, g_samplerTables,
       static_cast<unsigned long long>(g_samplerBuilt));
+    lines.push_back(buf);
+
+    LARGE_INTEGER freq;
+    ::QueryPerformanceFrequency(&freq);
+    snprintf(buf, sizeof(buf), "  tables time: sampler tables %.2f ms, lookups and hash %.2f ms, find or build %.2f ms",
+      1000.0 * double(g_ticks[0]) / double(freq.QuadPart), 1000.0 * double(g_ticks[1]) / double(freq.QuadPart),
+      1000.0 * double(g_ticks[2]) / double(freq.QuadPart));
     lines.push_back(buf);
 
     for (uint32_t s = 0; s < SlotCount; s++) {
