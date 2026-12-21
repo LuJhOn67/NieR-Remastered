@@ -13,7 +13,7 @@ namespace nier {
   // tables and states. Up to four depth targets are copied back on both sides when their pass ends, and the report
   // says how many pixels match.
   // shortcut: census frame only; vf18 copies / resolves, compute and every frame come next.
-  void drawPathBegin();
+  void drawPathBegin(bool chained);   // chained: the frame before was drawn too
   void drawPathCompare(bool on);   // off: no depth copies and no read-backs (every-frame drawing, nothing to compare)
   // Render thread, census frame, bindings lock held. slot / desc / instances as bindCensusDraw has them
   // ready = the census found everything this draw needs on DX12. Every census draw comes here: one that is not

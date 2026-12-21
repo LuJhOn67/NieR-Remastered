@@ -37,7 +37,7 @@ namespace nier {
     uint32_t                    writeCount = 0;
   };
 
-  void tablesBegin(uint64_t frame);   // this frame's part of the descriptor heap (a third of it)
+  void tablesBegin();   // the next part of the descriptor heap (a third of it)
   TableHandles tablesDraw(uint32_t stage, const StageBindings& b, bool sample = false);   // sample: time this call (the report scales)
   void tablesReport(std::vector<std::string>& lines, double scale);
   // The two shader-visible heaps (null before the first census)

@@ -407,11 +407,12 @@ namespace nier {
   }
 
 
-  void tablesBegin(uint64_t frame) {
+  void tablesBegin() {
+    static UINT part = 0;   // counts our frames, not the game's: its number can jump and land on a part still in use
     g_tables.clear();
     g_resDesc.clear();
     g_samplerCache.clear();
-    g_used = UINT(frame % FrameSegments) * SegmentSize;
+    g_used = part++ % FrameSegments * SegmentSize;
     g_segmentEnd = g_used + SegmentSize;
     g_draws = g_built = g_reused = g_samplerBuilt = 0;
     std::memset(g_ticks, 0, sizeof(g_ticks));

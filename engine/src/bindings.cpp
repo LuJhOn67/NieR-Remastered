@@ -531,12 +531,12 @@ namespace nier {
 
 
   // A census of one frame starts: the DX12 side of that frame is cleared and its part of the heap taken
-  static void armCensus(uint64_t frame) {
+  static void armCensus(uint64_t frame, bool chained) {
     g_armed = true;
     g_censusFrame = frame;
     g_census = Census();
-    tablesBegin(frame);
-    drawPathBegin();
+    tablesBegin();
+    drawPathBegin(chained);
   }
 
 
@@ -557,7 +557,7 @@ namespace nier {
         return;
 
       g_request = false;
-      armCensus(frame + 1u);
+      armCensus(frame + 1u, false);
       return;
     }
 
@@ -591,7 +591,9 @@ namespace nier {
 
       // Every frame: the draw that ends a census is the first of the next frame, so the next census starts on this very
       // draw (starting one frame ahead, as for a single census, would leave every other frame undrawn)
-      armCensus(frame);
+      // Our list of the new frame is opened first: that waits for the GPU to be done with the heap part taken next.
+      dynamicNoteFrame();
+      armCensus(frame, true);
     }
 
     LARGE_INTEGER t0 = { }, t1 = { }, l0 = { }, l1 = { }, l2 = { };

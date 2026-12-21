@@ -322,8 +322,10 @@ namespace nier {
 
     void restoreStates(ID3D12GraphicsCommandList* list) {
       for (auto& [r, t] : g_states) {
-        if (list && t.now != t.home)
+        if (list && t.now != t.home) {
           barrier(list, r, t.now, t.home);
+          frameRetire(ComPtr<ID3D12Resource>(r));   // this may be the next frame's list: the game may have released it already
+        }
       }
 
       g_states.clear();
@@ -543,10 +545,14 @@ namespace nier {
   }
 
 
-  void drawPathBegin() {
+  void drawPathBegin(bool chained) {
     g_dsvOf.clear();
     g_rtvOf.clear();
-    g_cleared.clear();
+
+    // Drawing every frame, our targets hold what the last frame drew, and the game may read it: no guessed clear then
+    if (!chained)
+      g_cleared.clear();
+
     g_targetSets.clear();
     g_heapsList = 0;
     g_recorded = 0;

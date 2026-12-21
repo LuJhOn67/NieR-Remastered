@@ -558,6 +558,12 @@ namespace nier {
   }
 
 
+  void dynamicNoteFrame() {
+    if (g_frameCounter)
+      noteFrame();
+  }
+
+
   void hookDynamic(HookedClass& device, HookedClass& context) {
     if (!device.original || !context.original || device.vtable.count <= 27u || context.vtable.count <= 30u)
       return;

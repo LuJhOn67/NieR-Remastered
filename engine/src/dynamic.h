@@ -23,6 +23,9 @@ namespace nier {
 
   void reportDynamic(uint32_t seconds);
 
+  // Ends our frame if the game's frame number moved on since the last upload
+  void dynamicNoteFrame();
+
   // The census found a DYNAMIC buffer no Hw hook registered: from now on its D3D11 Map / Unmap writes go to the DX12
   // dynamic ring (the census registers it as a ring buffer). False when its writes cannot be caught.
   bool watchUnhookedDynamic(ID3D11DeviceContext* immediate, ID3D11Buffer* buffer);
