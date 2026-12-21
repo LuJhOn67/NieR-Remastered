@@ -96,6 +96,15 @@ namespace nier {
     };
     std::vector<Compare> g_cmps;
     std::atomic<bool>    g_compareOn{ true };
+    // Our copies of the last recorded draw's targets: most draws keep the targets of the one before. Drawing every frame
+    // only. The view pointers are compared, not held: a held back buffer would block the game's resolution change
+    struct LastTargets {
+      const void* views[9] = { };    // 8 render targets, depth
+      uint32_t    version = 0, rtCount = 0;
+      bool        valid = false;
+      DxCopy      depth, rt[8];
+    };
+    LastTargets          g_last;
     const void*          g_lastDsv = nullptr;   // depth view of the last recorded draw
     uint32_t             g_cutoff = 0, g_censusNo = 0;   // diagnosis: compare each pass after its first K draws (0 = all)
 
@@ -265,7 +274,7 @@ namespace nier {
       size = copy.size ? copy.size : copy.resource->GetDesc().Width - copy.offset;
 
       if (written)
-        *written = (copy.resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ? copy.resource.Get() : nullptr;
+        *written = (copy.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ? copy.resource.Get() : nullptr;
 
       return true;
     }
@@ -564,6 +573,7 @@ namespace nier {
   void drawPathBegin(bool chained) {
     g_dsvOf.clear();
     g_rtvOf.clear();
+    g_last = LastTargets();
 
     // Drawing every frame, our targets hold what the last frame drew, and the game may read it: no guessed clear then
     if (!chained)
@@ -874,41 +884,59 @@ namespace nier {
     }
 
     ComPtr<ID3D11Resource> game;
-    DxCopy ours, oursRt[8];
-    uint32_t rtCount = 0;
+    DxCopy& ours = g_last.depth;
+    DxCopy (&oursRt)[8] = g_last.rt;
+    uint32_t& rtCount = g_last.rtCount;
+    const uint32_t version = g_copyVersion.load();
+    bool same = g_last.valid && g_last.version == version && g_last.views[8] == view.Get()
+      && !g_compareOn.load(std::memory_order_relaxed);
 
-    if (view) {
-      view->GetResource(&game);
+    for (uint32_t i = 0; i < 8u; i++)
+      same = same && g_last.views[i] == rtViews[i].Get();
 
-      if (!game || dx12FindCopy(BindKind::GpuResource, game.Get(), ours) != DxFind::Ok || !ours.resource)
+    if (!same) {
+      g_last = LastTargets();
+
+      if (view) {
+        view->GetResource(&game);
+
+        if (!game || !copyOf(game.Get(), ours))
+          return skip(SkipTarget);
+      }
+
+      for (uint32_t i = 0; i < 8u && rtViews[i]; i++, rtCount++) {
+        ComPtr<ID3D11Resource> rt;
+        rtViews[i]->GetResource(&rt);
+
+        if (!rt || !copyOf(rt.Get(), oursRt[i]))
+          return skip(SkipTarget);
+      }
+
+      for (uint32_t i = rtCount; i < 8u; i++) {
+        if (rtViews[i])
+          return skip(SkipTarget);              // a gap in the render target slots: not handled
+      }
+
+      if (!view && !rtCount)
         return skip(SkipTarget);
+
+      for (uint32_t i = 0; i < 8u; i++)
+        g_last.views[i] = rtViews[i].Get();
+
+      g_last.views[8] = view.Get();
+      g_last.version = version;
+      g_last.valid = true;
     }
-
-    for (uint32_t i = 0; i < 8u && rtViews[i]; i++, rtCount++) {
-      ComPtr<ID3D11Resource> rt;
-      rtViews[i]->GetResource(&rt);
-
-      if (!rt || dx12FindCopy(BindKind::GpuResource, rt.Get(), oursRt[i]) != DxFind::Ok || !oursRt[i].resource)
-        return skip(SkipTarget);
-    }
-
-    for (uint32_t i = rtCount; i < 8u; i++) {
-      if (rtViews[i])
-        return skip(SkipTarget);              // a gap in the render target slots: not handled
-    }
-
-    if (!view && !rtCount)
-      return skip(SkipTarget);
 
     // A draw that samples a target it also draws to cannot be recorded with plain states
     for (uint32_t st = 0; st < 2u; st++) {
       for (uint32_t i = 0; i < tables[st].readCount; i++) {
-        bool same = view && tables[st].reads[i] == ours.resource.Get();
+        bool own = view && tables[st].reads[i] == ours.resource.Get();
 
         for (uint32_t t = 0; t < rtCount; t++)
-          same = same || tables[st].reads[i] == oursRt[t].resource.Get();
+          own = own || tables[st].reads[i] == oursRt[t].resource.Get();
 
-        if (same)
+        if (own)
           return skip(SkipFeedback);
       }
     }
@@ -957,7 +985,7 @@ namespace nier {
 
       g_lastDsv = view.Get();
 
-      if (g_compareOn.load(std::memory_order_relaxed) && !cmpOf(view.Get()) && g_cmps.size() < MaxCompared)
+      if (game && g_compareOn.load(std::memory_order_relaxed) && !cmpOf(view.Get()) && g_cmps.size() < MaxCompared)
         pickTarget(view.Get(), game.Get(), ours, clear);
     }
 
@@ -1059,7 +1087,7 @@ namespace nier {
       if (!sig)
         return skip(SkipKind);
 
-      if (args.resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+      if (args.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
         moveTo(list, args.resource.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
 
       list->ExecuteIndirect(sig, 1, args.resource.Get(), a4, nullptr, 0);

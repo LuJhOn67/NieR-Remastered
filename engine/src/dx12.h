@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -92,7 +93,11 @@ namespace nier {
     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
     uint64_t                               offset = 0;   // in the resource (ring copies)
     uint64_t                               size = 0;     // bytes from offset (buffers)
+    D3D12_RESOURCE_FLAGS                   flags = D3D12_RESOURCE_FLAG_NONE;
   };
+  // Goes up after any change of which D3D11 object has which copy (ring copies aside): answers kept from an older
+  // version are looked up again
+  inline std::atomic<uint32_t> g_copyVersion{ 0 };
   DxFind dx12FindCopy(BindKind kind, const void* key, DxCopy& out);
   ID3D12Device* dx12Device();   // null until the worker made it, or after it failed
   // Compute: root signature {CBV 14 + SRV 32 + UAV 8 table, 16 samplers table}; a PSO per game compute shader

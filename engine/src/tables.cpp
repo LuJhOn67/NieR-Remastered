@@ -51,6 +51,15 @@ namespace nier {
     // frame, and D3D11 sampler states are ~10 immutable objects; avoids repeating GetDesc on every draw
     std::unordered_map<ID3D12Resource*, D3D12_RESOURCE_DESC> g_resDesc;
     std::unordered_map<const void*, D3D12_SAMPLER_DESC>      g_samplerCache;
+    // A bound object and what was found for it: looked up before the table is hashed, since a ring copy's place
+    // changes with every write while the object stays the same
+    struct Found {
+      Result r = REmpty;
+      DxCopy copy;
+    };
+    // The ones found for textures, static buffers and targets, until g_copyVersion moves (or the frame ends)
+    std::unordered_map<const void*, Found>                   g_found;
+    uint32_t                                                 g_foundVersion = 0;
     uint64_t                           g_results[SlotCount][ResultCount];
     uint64_t                           g_draws, g_built, g_reused, g_samplerBuilt;
     uint64_t                           g_ticks[3];             // QueryPerformanceCounter time: sampler table, lookups + hash, find or build
@@ -117,18 +126,16 @@ namespace nier {
       return h;
     }
 
-    // A bound object and what was found for it: looked up before the table is hashed, since a ring copy's place
-    // changes with every write while the object stays the same
-    struct Found {
-      Result r = REmpty;
-      DxCopy copy;
-    };
-
     void lookup(const void* obj, Found& f) {
       f = Found();
 
       if (!obj)
         return;
+
+      if (auto it = g_found.find(obj); it != g_found.end()) {
+        f = it->second;
+        return;
+      }
 
       const void* key = nullptr;
       BindKind kind;
@@ -143,6 +150,10 @@ namespace nier {
         case DxFind::Stale: f.r = RStale; break;
         default:            f.r = RNoCopy; break;
       }
+
+      // Not the ring kinds: their place changes with every write. Not a miss: the copy may come later in the frame
+      if (f.r == ROk && kind != BindKind::DynamicCB && kind != BindKind::DynamicBuffer && kind != BindKind::Structured)
+        g_found.emplace(obj, f);
     }
 
     Result writeCbv(ID3D12Device* device, const Found& f, D3D12_CPU_DESCRIPTOR_HANDLE dst) {
@@ -392,6 +403,7 @@ namespace nier {
     g_resDesc.clear();
     g_samplerCache.clear();
     g_samplerTableOf.clear();
+    g_found.clear();
     g_used = part++ % FrameSegments * SegmentSize;
     g_segmentEnd = g_used + SegmentSize;
     g_draws = g_built = g_reused = g_samplerBuilt = 0;
@@ -427,6 +439,12 @@ namespace nier {
 
     stamp(t1);
 
+    // Read before any lookup: a change during this draw clears the cache on the next one
+    if (uint32_t version = g_copyVersion.load(); version != g_foundVersion) {
+      g_found.clear();
+      g_foundVersion = version;
+    }
+
     // Identical tables are built once: same objects and, for ring copies, the same version (the game rewrites a
     // constant buffer between draws, each write lands somewhere else in the ring)
     Found cbs[TableCbv], srvs[TableSrv];
@@ -460,9 +478,8 @@ namespace nier {
     // Target and UAV copies change state during a census: the draw path moves the ones this stage reads
     for (UINT i = 0; i < TableSrv; i++) {
       if (srvs[i].r == ROk && srvs[i].copy.resource
-       && (resDescOf(srvs[i].copy.resource.Get()).Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
-                                                         | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
-                                                         | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
+       && (srvs[i].copy.flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+                               | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
         out.reads[out.readCount++] = srvs[i].copy.resource.Get();
     }
 

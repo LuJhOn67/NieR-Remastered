@@ -449,6 +449,7 @@ namespace nier {
         g_count[m.kind].bytes.fetch_sub(slot.bytes, std::memory_order_relaxed);
         g_count[m.kind].bytes.fetch_add(m.mirror.bytes, std::memory_order_relaxed);
         slot = std::move(m.mirror);
+        g_copyVersion++;
         g_count[m.kind].mirrored.fetch_add(1, std::memory_order_relaxed);
       }
     }
@@ -817,6 +818,7 @@ namespace nier {
           g_count[kind].bytes.fetch_sub(mirror->second.bytes, std::memory_order_relaxed);
           drop = std::move(mirror->second.resource);
           g_mirrors[kind].erase(mirror);
+          g_copyVersion++;
         }
       }
 
@@ -1113,6 +1115,7 @@ namespace nier {
 
     auto rd = out.resource->GetDesc();
     out.size = rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? rd.Width : 0;
+    out.flags = rd.Flags;
     return DxFind::Ok;
   }
 
@@ -1171,6 +1174,7 @@ namespace nier {
 
       frameRetire(std::move(slot.resource));
       slot = std::move(gr);
+      g_copyVersion++;
     }
 
     // The copy goes with the game's resource. A re-made copy replaces this watcher: the hash keeps the old
@@ -1185,6 +1189,7 @@ namespace nier {
         g_gpuReleased.fetch_add(1, std::memory_order_relaxed);
         frameRetire(std::move(it->second.resource));
         g_gpu.erase(it);
+        g_copyVersion++;
       }
     });
     return true;

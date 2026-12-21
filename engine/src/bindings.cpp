@@ -110,6 +110,7 @@ namespace nier {
     void remember(const void* obj, ID3D11Resource* res, BindKind kind) {
       bool first = g_byKey.find(res) == g_byKey.end();
       g_objects[obj] = { res, kind };
+      g_copyVersion++;
       g_byKey.emplace(res, obj);
 
       if (first)
@@ -457,15 +458,19 @@ namespace nier {
       }
 
       lines.insert(lines.end(), g_census.samples.begin(), g_census.samples.end());
-      int n = snprintf(buf, sizeof(buf), "  draws for DX12: %llu of %llu ready |", static_cast<unsigned long long>(g_census.ready),
-        static_cast<unsigned long long>(g_census.draws));
 
-      for (uint32_t m = 0; m < DmCount; m++) {
-        if (g_census.drawMiss[m])
-          n += snprintf(buf + n, sizeof(buf) - n, " %s %llu,", DrawMissName[m], static_cast<unsigned long long>(g_census.drawMiss[m]));
+      if (!g_continuous.load(std::memory_order_relaxed)) {   // checkDraw did not run: "draws on DX12" says what was skipped
+        int n = snprintf(buf, sizeof(buf), "  draws for DX12: %llu of %llu ready |", static_cast<unsigned long long>(g_census.ready),
+          static_cast<unsigned long long>(g_census.draws));
+
+        for (uint32_t m = 0; m < DmCount; m++) {
+          if (g_census.drawMiss[m])
+            n += snprintf(buf + n, sizeof(buf) - n, " %s %llu,", DrawMissName[m], static_cast<unsigned long long>(g_census.drawMiss[m]));
+        }
+
+        lines.push_back(buf);
       }
 
-      lines.push_back(buf);
       tablesReport(lines, double(g_census.draws) / double(std::max<uint64_t>(g_census.timed, 1u)));
       std::lock_guard lock(g_resultLock);
       g_results = std::move(lines);
@@ -480,6 +485,7 @@ namespace nier {
 
     std::lock_guard lock(g_lock);
     g_objects[d3dObject] = { key, kind };
+    g_copyVersion++;
     g_byKey.emplace(key, d3dObject);
   }
 
@@ -522,6 +528,7 @@ namespace nier {
     }
 
     g_byKey.erase(range.first, range.second);
+    g_copyVersion++;
   }
 
 
@@ -697,7 +704,8 @@ namespace nier {
     }
 
     stamp(l1);
-    bool ready = checkDraw(ctx, pso);
+    // Drawing every frame, the draw path finds what is missing by itself: checking it here first was the same work twice
+    bool ready = g_continuous.load(std::memory_order_relaxed) || checkDraw(ctx, pso);
     stamp(l2);
     drawPathDraw(ctx, g_d3d, ready, pso, slot, desc, a3, a4, tables);
     stamp(t1);
