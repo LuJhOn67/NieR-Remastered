@@ -64,7 +64,7 @@ namespace nier {
       "index buffer without copy", "render target / depth without copy" };
 
     struct Census {
-      uint64_t draws = 0, ticks = 0;                 // ticks: QueryPerformanceCounter time inside the draw hook, for the cost of recording
+      uint64_t draws = 0, timed = 0, ticks = 0;      // ticks: QueryPerformanceCounter time inside the hook of the timed draws (timed of draws)
       uint64_t lap[3] = { };                         // of which: counting the bindings, building the tables, checkDraw (the rest is drawPathDraw)
       uint64_t dispatches = 0, csUnknown = 0, uavs = 0, uavMissing = 0;
       uint64_t ready = 0;                            // draws with PSO, buffers and targets on the DX12 side
@@ -407,11 +407,12 @@ namespace nier {
       char buf[700];
       LARGE_INTEGER freq;
       ::QueryPerformanceFrequency(&freq);
-      auto ms = [&](uint64_t t) { return 1000.0 * double(t) / double(freq.QuadPart); };
+      double scale = double(g_census.draws) / double(std::max<uint64_t>(g_census.timed, 1u));   // 1 when every draw was timed
+      auto ms = [&](uint64_t t) { return scale * 1000.0 * double(t) / double(freq.QuadPart); };
       snprintf(buf, sizeof(buf), "binding census frame %llu: %llu draws, %.2f ms in the draw hook (%.1f us per draw): counting %.2f, "
         "tables %.2f, checkDraw %.2f, recording %.2f ms", static_cast<unsigned long long>(g_censusFrame),
         static_cast<unsigned long long>(g_census.draws), ms(g_census.ticks),
-        1e6 * double(g_census.ticks) / double(freq.QuadPart) / double(std::max<uint64_t>(g_census.draws, 1u)), ms(g_census.lap[0]),
+        1e6 * double(g_census.ticks) / double(freq.QuadPart) / double(std::max<uint64_t>(g_census.timed, 1u)), ms(g_census.lap[0]),
         ms(g_census.lap[1]), ms(g_census.lap[2]),
         ms(g_census.ticks - g_census.lap[0] - g_census.lap[1] - g_census.lap[2]));
       lines.push_back(buf);
@@ -457,7 +458,7 @@ namespace nier {
       }
 
       lines.push_back(buf);
-      tablesReport(lines);
+      tablesReport(lines, double(g_census.draws) / double(std::max<uint64_t>(g_census.timed, 1u)));
       std::lock_guard lock(g_resultLock);
       g_results = std::move(lines);
     }
@@ -572,11 +573,22 @@ namespace nier {
       return;
     }
 
-    LARGE_INTEGER t0, t1;
-    ::QueryPerformanceCounter(&t0);
+    LARGE_INTEGER t0 = { }, t1 = { }, l0 = { }, l1 = { }, l2 = { };
     std::lock_guard lock(g_lock);
     g_d3d = field<ID3D11DeviceContext*>(ctx, 8);
     g_census.draws++;
+
+    // shortcut: every-frame drawing times one draw in 16 (a timed draw makes 17 QueryPerformanceCounter calls, estimated
+    // 0.4 us of the 3-5 us measured, not yet measured itself); the report scales the sums back. The one-shot census times
+    // every draw. Every 16th by count could alias with a draw pattern that repeats every 16: change the step if so.
+    bool sample = !g_continuous.load(std::memory_order_relaxed) || (g_census.draws & 15u) == 0u;
+    auto stamp = [&](LARGE_INTEGER& t) {
+      if (sample)
+        ::QueryPerformanceCounter(&t);
+    };
+
+    g_census.timed += sample;
+    stamp(t0);
 
     for (uint32_t i = 0; i < 8u; i++)
       count(CatVb, field<const void*>(ctx, VertexBuffers + 8u * i));
@@ -585,8 +597,7 @@ namespace nier {
       count(CatIb, field<const void*>(impl, 0));
 
     TableHandles tables[2];
-    LARGE_INTEGER l0, l1;
-    ::QueryPerformanceCounter(&l0);
+    stamp(l0);
     uint64_t tablesTicks = 0;
 
     // Only the slots a shader reads are looked at (about 4 of 14 constant buffers, 4 of 32 resources, 3 of 16 samplers);
@@ -619,22 +630,25 @@ namespace nier {
           count(CatSampler, b.sampler[i] = field<const void*>(ctx, Samplers[s] + 8u * i));
       }
 
-      LARGE_INTEGER a, c;
-      ::QueryPerformanceCounter(&a);
-      tables[s] = tablesDraw(s, b);   // after count: objects it just registered translate too
-      ::QueryPerformanceCounter(&c);
+      LARGE_INTEGER a = { }, c = { };
+      stamp(a);
+      tables[s] = tablesDraw(s, b, sample);   // after count: objects it just registered translate too
+      stamp(c);
       tablesTicks += uint64_t(c.QuadPart - a.QuadPart);
     }
 
-    ::QueryPerformanceCounter(&l1);
-    g_census.lap[0] += uint64_t(l1.QuadPart - l0.QuadPart) - tablesTicks;
-    g_census.lap[1] += tablesTicks;
+    stamp(l1);
     bool ready = checkDraw(ctx, pso);
-    ::QueryPerformanceCounter(&l0);
-    g_census.lap[2] += uint64_t(l0.QuadPart - l1.QuadPart);
+    stamp(l2);
     drawPathDraw(ctx, g_d3d, ready, pso, slot, desc, a3, a4, tables);
-    ::QueryPerformanceCounter(&t1);
-    g_census.ticks += uint64_t(t1.QuadPart - t0.QuadPart);
+    stamp(t1);
+
+    if (sample) {
+      g_census.lap[0] += uint64_t(l1.QuadPart - l0.QuadPart) - tablesTicks;
+      g_census.lap[1] += tablesTicks;
+      g_census.lap[2] += uint64_t(l2.QuadPart - l1.QuadPart);
+      g_census.ticks += uint64_t(t1.QuadPart - t0.QuadPart);
+    }
   }
 
 

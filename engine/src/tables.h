@@ -38,8 +38,8 @@ namespace nier {
   };
 
   void tablesBegin(uint64_t frame);   // this frame's part of the descriptor heap (a third of it)
-  TableHandles tablesDraw(uint32_t stage, const StageBindings& b);
-  void tablesReport(std::vector<std::string>& lines);
+  TableHandles tablesDraw(uint32_t stage, const StageBindings& b, bool sample = false);   // sample: time this call (the report scales)
+  void tablesReport(std::vector<std::string>& lines, double scale);
   // The two shader-visible heaps (null before the first census)
   void tablesHeaps(ID3D12DescriptorHeap*& resources, ID3D12DescriptorHeap*& samplers);
 

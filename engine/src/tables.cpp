@@ -422,7 +422,7 @@ namespace nier {
   }
 
 
-  TableHandles tablesDraw(uint32_t stage, const StageBindings& b) {
+  TableHandles tablesDraw(uint32_t stage, const StageBindings& b, bool sample) {
     TableHandles out;
 
     if (!init())
@@ -433,15 +433,20 @@ namespace nier {
     if (stage == 0u)
       g_draws++;
 
-    LARGE_INTEGER t0, t1, t2, t3;
-    ::QueryPerformanceCounter(&t0);
+    LARGE_INTEGER t0 = { }, t1 = { }, t2 = { }, t3 = { };
+    auto stamp = [&](LARGE_INTEGER& t) {
+      if (sample)
+        ::QueryPerformanceCounter(&t);
+    };
+
+    stamp(t0);
     UINT samplers = samplerTable(device, b);
     bool samplersOk = samplers != UINT_MAX;
 
     if (samplersOk)
       out.samplers = gpuAt(g_samplerHeap.Get(), g_samplerInc, samplers);
 
-    ::QueryPerformanceCounter(&t1);
+    stamp(t1);
 
     // Identical tables are built once: same objects and, for ring copies, the same version (the game rewrites a
     // constant buffer between draws, each write lands somewhere else in the ring)
@@ -487,8 +492,11 @@ namespace nier {
         h = hashMix(h, reinterpret_cast<uintptr_t>(b.uav[i]));
     }
 
-    ::QueryPerformanceCounter(&t2);
+    stamp(t2);
     auto timed = [&] {
+      if (!sample)
+        return;
+
       ::QueryPerformanceCounter(&t3);
       g_ticks[0] += uint64_t(t1.QuadPart - t0.QuadPart);
       g_ticks[1] += uint64_t(t2.QuadPart - t1.QuadPart);
@@ -563,7 +571,7 @@ namespace nier {
   }
 
 
-  void tablesReport(std::vector<std::string>& lines) {
+  void tablesReport(std::vector<std::string>& lines, double scale) {
     if (!g_heap || !g_draws)
       return;
 
@@ -577,8 +585,8 @@ namespace nier {
     LARGE_INTEGER freq;
     ::QueryPerformanceFrequency(&freq);
     snprintf(buf, sizeof(buf), "  tables time: sampler tables %.2f ms, lookups and hash %.2f ms, find or build %.2f ms",
-      1000.0 * double(g_ticks[0]) / double(freq.QuadPart), 1000.0 * double(g_ticks[1]) / double(freq.QuadPart),
-      1000.0 * double(g_ticks[2]) / double(freq.QuadPart));
+      scale * 1000.0 * double(g_ticks[0]) / double(freq.QuadPart), scale * 1000.0 * double(g_ticks[1]) / double(freq.QuadPart),
+      scale * 1000.0 * double(g_ticks[2]) / double(freq.QuadPart));
     lines.push_back(buf);
 
     for (uint32_t s = 0; s < SlotCount; s++) {
