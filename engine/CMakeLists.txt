@@ -27,7 +27,6 @@ add_library(dinput8 SHARED
   src/frame.cpp
   src/tables.cpp
   src/drawpath.cpp
-  src/sharedtest.cpp
   src/dinput8.def
 )
 
@@ -37,7 +36,7 @@ target_link_libraries(dinput8 PRIVATE d3d12 dxgi)
 set_target_properties(dinput8 PROPERTIES OUTPUT_NAME "dinput8")
 
 # Self-check (no game, no GPU: frame fences run on WARP): build\parsers_test.exe
-add_executable(parsers_test tests/parsers_test.cpp src/frame.cpp src/log.cpp src/sharedtest.cpp)
+add_executable(parsers_test tests/parsers_test.cpp src/frame.cpp src/log.cpp)
 target_compile_options(parsers_test PRIVATE /W4 /permissive- /utf-8)
 target_compile_definitions(parsers_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
-target_link_libraries(parsers_test PRIVATE d3d12 d3d11 dxgi)
+target_link_libraries(parsers_test PRIVATE d3d12 dxgi)

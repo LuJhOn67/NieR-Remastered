@@ -19,7 +19,6 @@
 #include "dx12.h"
 #include "dynamic.h"
 #include "log.h"
-#include "sharedtest.h"
 #include "tables.h"
 #include "watch.h"
 
@@ -94,7 +93,6 @@ namespace nier {
     const uint64_t*        g_frame = nullptr;
     std::atomic<bool>      g_request;
     uint64_t               g_contFrames = 0;
-    std::atomic<bool>      g_sharedTest;               // nier_engine\sharedtest was there: run the stage 4 test in the next census frame
     std::atomic<bool>      g_continuous;               // nier_engine\continuous exists: a census on every other frame, no compares
     uint64_t               g_censusFrame = ~0ull;      // frame being checked
     bool                   g_armed = false;
@@ -580,10 +578,6 @@ namespace nier {
     g_d3d = field<ID3D11DeviceContext*>(ctx, 8);
     g_census.draws++;
 
-    if (g_sharedTest.load(std::memory_order_relaxed) && g_sharedTest.exchange(false)) {
-      sharedTestReverse(dx12Device(), g_d3d);   // the DX12-makes-it direction was refused by DXVK in the game (E_INVALIDARG)
-    }
-
     for (uint32_t i = 0; i < 8u; i++)
       count(CatVb, field<const void*>(ctx, VertexBuffers + 8u * i));
 
@@ -773,12 +767,6 @@ namespace nier {
     // It also makes the DX12 copies of new render targets, so after a new area ask twice: the second one is right
     if (seconds == 30u || (!engineDir().empty() && ::DeleteFileW((engineDir() + L"census").c_str())))
       g_request = true;
-
-    // Stage 4 test: a DX12 texture opened by the game's D3D11 device. One try per file (deleted here), in a census frame
-    if (!engineDir().empty() && ::DeleteFileW((engineDir() + L"sharedtest").c_str())) {
-      g_sharedTest = true;
-      g_request = true;
-    }
 
     // Drawing every frame to see what it costs: on while the file nier_engine\continuous exists (never deleted here)
     bool continuous = !engineDir().empty() && ::GetFileAttributesW((engineDir() + L"continuous").c_str()) != INVALID_FILE_ATTRIBUTES;
