@@ -94,7 +94,7 @@ namespace nier {
     const uint64_t*        g_frame = nullptr;
     std::atomic<bool>      g_request;
     uint64_t               g_contFrames = 0;
-    std::atomic<bool>      g_continuous;               // nier_engine\continuous exists: a census on every other frame, no compares
+    std::atomic<bool>      g_continuous;               // nier_engine\continuous exists: a census on every frame, no compares
     uint64_t               g_censusFrame = ~0ull;      // frame being checked
     bool                   g_armed = false;
     Census                 g_census;
@@ -530,6 +530,16 @@ namespace nier {
   }
 
 
+  // A census of one frame starts: the DX12 side of that frame is cleared and its part of the heap taken
+  static void armCensus(uint64_t frame) {
+    g_armed = true;
+    g_censusFrame = frame;
+    g_census = Census();
+    tablesBegin(frame);
+    drawPathBegin();
+  }
+
+
   void bindCensusDraw(const void* ctx, uint64_t pso, uint32_t slot, const int* desc, uint64_t a3, uint64_t a4) {
     if (!g_frame || !ctx)
       return;
@@ -547,11 +557,7 @@ namespace nier {
         return;
 
       g_request = false;
-      g_armed = true;
-      g_censusFrame = frame + 1u;
-      g_census = Census();
-      tablesBegin(g_censusFrame);
-      drawPathBegin();
+      armCensus(frame + 1u);
       return;
     }
 
@@ -571,13 +577,21 @@ namespace nier {
 
       drawPathEnd(d3d);
 
-      // shortcut: every other frame (the draw that ends a census is the first of the next frame), and only one report in 600
-      if (!g_continuous.load(std::memory_order_relaxed) || ++g_contFrames % 600u == 0u)
+      // Only one report in 600 frames when drawing every frame
+      bool continuous = g_continuous.load(std::memory_order_relaxed);
+
+      if (!continuous || ++g_contFrames % 600u == 0u)
         publish();
 
       g_armed = false;
-      g_request = g_continuous.load(std::memory_order_relaxed);
-      return;
+      g_request = false;
+
+      if (!continuous)
+        return;
+
+      // Every frame: the draw that ends a census is the first of the next frame, so the next census starts on this very
+      // draw (starting one frame ahead, as for a single census, would leave every other frame undrawn)
+      armCensus(frame);
     }
 
     LARGE_INTEGER t0 = { }, t1 = { }, l0 = { }, l1 = { }, l2 = { };
@@ -810,7 +824,7 @@ namespace nier {
       g_continuous = continuous;
       drawPathCompare(!continuous);
       g_request = continuous;
-      log("engine: drawing every other frame is %s", continuous ? "ON" : "off");
+      log("engine: drawing every frame is %s", continuous ? "ON" : "off");
     }
 
     std::vector<std::string> lines;
