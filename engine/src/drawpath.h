@@ -12,7 +12,6 @@ namespace nier {
   // target or both) and the game's clears are recorded into our own command list with the game's shaders, buffers,
   // tables and states. Up to four depth targets are copied back on both sides when their pass ends, and the report
   // says how many pixels match.
-  // shortcut: census frame only; vf18 copies / resolves, compute and every frame come next.
   void drawPathBegin(bool chained);   // chained: the frame before was drawn too
   void drawPathCompare(bool on);   // off: no depth copies and no read-backs (every-frame drawing, nothing to compare)
   // Render thread, census frame, bindings lock held. slot / desc / instances as bindCensusDraw has them

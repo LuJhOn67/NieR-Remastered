@@ -11,6 +11,7 @@
 #include "../src/writewatch.h"
 #include "../src/frame.h"
 #include "../src/srvdesc.h"
+#include "../src/samplerset.h"
 
 #include <dxgi1_4.h>
 
@@ -68,6 +69,23 @@ int main() {
   assert(made.size() == info.dataOffset + payload(info) && made[148 + 11] == 11 && made[148 + 12] == 100);
   assert(makeDds(DXGI_FORMAT_R8G8B8A8_UNORM, 3, 2, image.data(), 8).empty());    // pitch shorter than a row
   assert(makeDds(DXGI_FORMAT_R10G10B10A2_UNORM, 3, 2, image.data(), 16).empty()); // size unknown here
+
+  // samplerSetFor: tables are shared, free slots are claimed, claimed ones never change
+  {
+    std::vector<SamplerSet> sets;
+    D3D12_SAMPLER_DESC a[16] = { }, b[16] = { };
+    a[0].MaxAnisotropy = 1; a[1].MaxAnisotropy = 2;
+    b[0].MaxAnisotropy = 9; b[1].MaxAnisotropy = 2;
+    uint32_t write;
+    assert(samplerSetFor(sets, 1u, a, 2u, write) == 0u && write == 1u);
+    assert(samplerSetFor(sets, 3u, a, 2u, write) == 0u && write == 2u);             // slot 1 was free
+    assert(samplerSetFor(sets, 2u, b, 2u, write) == 0u && write == 0u);             // differs only in a slot it does not read
+    assert(samplerSetFor(sets, 1u, b, 2u, write) == 1u && write == 1u);             // slot 0 differs: a new table
+    assert(sets[0].descs[0].MaxAnisotropy == 1u);
+    b[0].MaxAnisotropy = 5;
+    assert(samplerSetFor(sets, 1u, b, 2u, write) == UINT32_MAX && write == 0u && sets.size() == 2u);   // full
+    assert(samplerSetFor(sets, 0u, b, 2u, write) == 0u && write == 0u);             // reads no sampler: any table
+  }
 
   // srvDescFor: D3D11 views onto our copies
   {

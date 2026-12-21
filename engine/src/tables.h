@@ -20,11 +20,10 @@ namespace nier {
     uint64_t srvUsed = ~0ull, uavUsed = ~0ull;
   };
 
-  // Census frame only (render thread, bindings lock held): every draw's VS / PS bindings become DX12 descriptor
+  // Census frames (render thread, bindings lock held): every draw's VS / PS bindings become DX12 descriptor
   // tables laid out like the root signature (14 CBV + 32 SRV [+ 8 UAV for PS], 16 samplers) in shader-visible heaps.
   // Identical tables are built once. Each slot is counted by what it found, so the report says how far a real draw
-  // would get. shortcut: built on the census frame only and not bound to a command list yet; the draw path
-  // (stage 3 step 5) builds them every frame and sets them per draw.
+  // would get.
   // Where a stage's tables are in the shader-visible heaps (ok = both built, heap not full)
   struct TableHandles {
     bool                        ok = false;

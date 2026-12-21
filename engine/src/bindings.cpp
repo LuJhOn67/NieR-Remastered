@@ -541,6 +541,55 @@ namespace nier {
   }
 
 
+  // The game is past the census frame: ends that census and, drawing every frame, starts the next one on this very call
+  // (starting one frame ahead, as for a single census, would leave every other frame undrawn).
+  // True = a census runs on `frame` now
+  static bool nextCensus(uint64_t frame, ID3D11DeviceContext* d3d) {
+    std::lock_guard lock(g_lock);
+
+    if (!g_reads.empty()) {
+      if (d3d != g_readCtx)
+        return false;                             // wait for a call on the context that made the copies
+
+      finishReadbacks();
+    }
+
+    drawPathEnd(d3d);
+
+    // Only one report in 600 frames when drawing every frame
+    bool continuous = g_continuous.load(std::memory_order_relaxed);
+
+    if (!continuous || ++g_contFrames % 600u == 0u)
+      publish();
+
+    g_armed = false;
+    g_request = false;
+
+    if (!continuous)
+      return false;
+
+    // Our list of the new frame is opened first: that waits for the GPU to be done with the heap part taken next
+    dynamicNoteFrame();
+    armCensus(frame, true);
+    return true;
+  }
+
+
+  // Clears, copies and dispatches: is this one in a census frame? Drawing every frame, the first of a new frame starts
+  // its census like a draw does: the game clears its targets before the first draw, and those clears were lost
+  static bool inCensus(ID3D11DeviceContext* d3d) {
+    if (!g_frame || !g_armed)
+      return false;
+
+    uint64_t frame = *reinterpret_cast<const volatile uint64_t*>(g_frame);
+
+    if (frame > g_censusFrame && g_continuous.load(std::memory_order_relaxed) && !frameStopped())
+      return nextCensus(frame, d3d);
+
+    return frame == g_censusFrame;
+  }
+
+
   void bindCensusDraw(const void* ctx, uint64_t pso, uint32_t slot, const int* desc, uint64_t a3, uint64_t a4) {
     // After a GPU hang nothing can be recorded: the bookkeeping alone cost 7-11 ms a frame
     if (!g_frame || !ctx || frameStopped())
@@ -566,37 +615,8 @@ namespace nier {
     if (frame < g_censusFrame)
       return;
 
-    if (frame > g_censusFrame) {
-      std::lock_guard lock(g_lock);
-      auto d3d = field<ID3D11DeviceContext*>(ctx, 8);
-
-      if (!g_reads.empty()) {
-        if (d3d != g_readCtx)
-          return;                                 // wait for a draw on the context that made the copies
-
-        finishReadbacks();
-      }
-
-      drawPathEnd(d3d);
-
-      // Only one report in 600 frames when drawing every frame
-      bool continuous = g_continuous.load(std::memory_order_relaxed);
-
-      if (!continuous || ++g_contFrames % 600u == 0u)
-        publish();
-
-      g_armed = false;
-      g_request = false;
-
-      if (!continuous)
-        return;
-
-      // Every frame: the draw that ends a census is the first of the next frame, so the next census starts on this very
-      // draw (starting one frame ahead, as for a single census, would leave every other frame undrawn)
-      // Our list of the new frame is opened first: that waits for the GPU to be done with the heap part taken next.
-      dynamicNoteFrame();
-      armCensus(frame, true);
-    }
+    if (frame > g_censusFrame && !nextCensus(frame, field<ID3D11DeviceContext*>(ctx, 8)))
+      return;
 
     LARGE_INTEGER t0 = { }, t1 = { }, l0 = { }, l1 = { }, l2 = { };
 
@@ -692,7 +712,7 @@ namespace nier {
 
 
   void bindCensusClear(const void* ctx, const uint32_t* desc) {
-    if (!g_frame || !ctx || !g_armed || *reinterpret_cast<const volatile uint64_t*>(g_frame) != g_censusFrame)
+    if (!ctx || !inCensus(field<ID3D11DeviceContext*>(ctx, 8)))
       return;
 
     std::lock_guard lock(g_lock);
@@ -701,7 +721,7 @@ namespace nier {
 
 
   void bindCensusCopy(const void* ctx, const void* dst, int index, const int* rect) {
-    if (!g_frame || !ctx || !g_armed || *reinterpret_cast<const volatile uint64_t*>(g_frame) != g_censusFrame)
+    if (!ctx || !inCensus(field<ID3D11DeviceContext*>(ctx, 8)))
       return;
 
     // FINDINGS (Context clears and copies): the source is the bound target object at ctx+0x20 + index*0x10; target
@@ -734,13 +754,13 @@ namespace nier {
 
 
   void bindCensusDispatch(const void* computeCtx, const uint32_t* desc) {
-    if (!g_frame || !computeCtx || !desc || !g_armed || *reinterpret_cast<const volatile uint64_t*>(g_frame) != g_censusFrame)
+    if (!computeCtx || !desc)
       return;
 
     // The compute context has no state cache: it binds straight to D3D11 (FINDINGS: Hw compute context), so read it back
     auto d3d = field<ID3D11DeviceContext*>(computeCtx, 8);
 
-    if (!d3d)
+    if (!d3d || !inCensus(d3d))
       return;
 
     ComPtr<ID3D11ComputeShader> cs;
@@ -786,6 +806,10 @@ namespace nier {
       if (!res || (dx12FindCopy(BindKind::GpuResource, res.Get(), copy) != DxFind::Ok && !dx12EnsureGpuResource(res.Get())))
         g_census.uavMissing++;
     }
+
+    // Samplers left bound by earlier dispatches would fill the sampler heap with tables no shader reads
+    if (DxbcUse use; bytecode && dxbcUse(bytecode->data(), bytecode->size(), use))
+      b.samplerUsed = use.sampler;
 
     TableHandles tables = tablesDraw(2u, b);
     drawPathDispatch(cs.Get(), bytecode.get(), tables, desc[0], desc[1], desc[2]);

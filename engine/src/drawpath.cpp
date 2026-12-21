@@ -57,6 +57,11 @@ namespace nier {
     bool firstUse(ID3D12Resource* r, std::pair<UINT, UINT> part) {
       return g_cleared.emplace(r, part.first, part.second).second;
     }
+    // Depth parts the game cleared or copied into this frame, and those drawn on without either: they hold what an
+    // earlier frame drew. The game may want that, or a clear was missed
+    std::set<std::tuple<ID3D12Resource*, UINT, UINT>> g_depthFresh;
+    uint32_t                                        g_depthOld = 0;
+    std::string                                     g_depthOldList;    // the first few
     uint64_t                                        g_heapsList = 0;   // the list id our heaps were set on
     // Census draws by target set (RT count, first RT format, DSV format, viewport size): where the passes are
     std::unordered_map<uint64_t, uint64_t>          g_targetSets;
@@ -225,9 +230,20 @@ namespace nier {
         device->CreateDepthStencilView(ours, &d, h);
         it = g_dsvOf.emplace(view, UINT(g_dsvOf.size())).first;
         // A read-only view draws no depth and cannot be cleared: the part waits for a writable view
-        if (!(d.Flags & (D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL))
-         && firstUse(ours, partOf(vd, vd.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DARRAY)))
-          list->ClearDepthStencilView(h, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, clear, 0, 0, nullptr);
+        if (!(d.Flags & (D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL))) {
+          auto part = partOf(vd, vd.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DARRAY);
+
+          if (g_depthFresh.emplace(ours, part.first, part.second).second && g_depthOld++ < 4u) {
+            auto rd = ours->GetDesc();
+            char one[80];
+            snprintf(one, sizeof(one), " [%llux%u format %u mip %u slice %u]", static_cast<unsigned long long>(rd.Width),
+              rd.Height, uint32_t(rd.Format), part.first, part.second);
+            g_depthOldList += one;
+          }
+
+          if (firstUse(ours, part))
+            list->ClearDepthStencilView(h, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, clear, 0, 0, nullptr);
+        }
       }
 
       out = g_dsvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -553,6 +569,9 @@ namespace nier {
     if (!chained)
       g_cleared.clear();
 
+    g_depthFresh.clear();
+    g_depthOld = 0;
+    g_depthOldList.clear();
     g_targetSets.clear();
     g_heapsList = 0;
     g_recorded = 0;
@@ -649,7 +668,12 @@ namespace nier {
 
       float value;
       std::memcpy(&value, &desc[1], sizeof(value));
-      firstUse(ours.resource.Get(), partOf(vd, vd.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DARRAY));
+      auto part = partOf(vd, vd.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DARRAY);
+      firstUse(ours.resource.Get(), part);
+
+      if (flags & D3D12_CLEAR_FLAG_DEPTH)
+        g_depthFresh.emplace(ours.resource.Get(), part.first, part.second);
+
       moveTo(list, ours.resource.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE);
 
       if (!dsvFor(device, list, view.Get(), ours.resource.Get(), value, h)) {
@@ -698,6 +722,7 @@ namespace nier {
     D3D12_BOX box = { UINT(rect[0]), UINT(rect[1]), 0u, UINT(rect[0] + rect[2]), UINT(rect[1] + rect[3]), 1u };
     list->CopyTextureRegion(&dl, 0, 0, 0, &sl, &box);
     firstUse(d, { 0u, 0u });       // it holds the copy now: no guessed clear on its first use as a target
+    g_depthFresh.emplace(d, 0u, 0u);
     g_copies++;
   }
 
@@ -1085,6 +1110,10 @@ namespace nier {
       if (g_skipped[s])
         addf(line, sizeof(line), len, ", skipped %llu (%s)", static_cast<unsigned long long>(g_skipped[s]), SkipName[s]);
     }
+
+    if (g_depthOld)
+      addf(line, sizeof(line), len, ", %u depth targets drawn on with no clear this frame (kept on purpose, or a clear we missed):%s",
+        g_depthOld, g_depthOldList.c_str());
 
     // The 6 biggest target sets
     std::vector<std::pair<uint64_t, uint64_t>> sets(g_targetSets.begin(), g_targetSets.end());

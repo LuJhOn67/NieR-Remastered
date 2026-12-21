@@ -15,6 +15,7 @@
 #include "bindings.h"
 #include "dx12.h"
 #include "log.h"
+#include "samplerset.h"
 #include "srvdesc.h"
 
 using Microsoft::WRL::ComPtr;
@@ -40,11 +41,12 @@ namespace nier {
 
     // Render thread, with the bindings lock held (census only): no lock of its own
     ComPtr<ID3D12DescriptorHeap>       g_heap, g_samplerHeap;
-    UINT                               g_inc = 0, g_samplerInc = 0, g_used = 0, g_segmentEnd = 0, g_samplerTables = 0;
+    UINT                               g_inc = 0, g_samplerInc = 0, g_used = 0, g_segmentEnd = 0;
+    std::vector<SamplerSet>            g_samplerSets;     // the tables in the sampler heap, kept from census to census
     bool                               g_failed = false;
     bool                               g_skipUnused = false;   // binding tier 3: slots a shader never reads can stay unwritten
     std::unordered_map<uint64_t, UINT> g_tables;          // content -> first descriptor (this census)
-    std::unordered_map<uint64_t, UINT> g_samplerTableOf;  // sampler descs -> table (this census)
+    std::unordered_map<uint64_t, UINT> g_samplerTableOf;  // used slots + sampler objects -> first descriptor (this census: the objects can be freed)
     // Per-frame caches (cleared in tablesBegin): frameRetire keeps every ID3D12Resource alive across the whole
     // frame, and D3D11 sampler states are ~10 immutable objects; avoids repeating GetDesc on every draw
     std::unordered_map<ID3D12Resource*, D3D12_RESOURCE_DESC> g_resDesc;
@@ -57,15 +59,6 @@ namespace nier {
 
     uint64_t hashMix(uint64_t h, uint64_t v) {
       h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
-      return h;
-    }
-
-    uint64_t hashBytes(const void* data, size_t size, uint64_t h = 0xCBF29CE484222325ull) {
-      auto b = static_cast<const uint8_t*>(data);
-
-      for (size_t i = 0; i < size; i++)
-        h = (h ^ b[i]) * 0x100000001B3ull;
-
       return h;
     }
 
@@ -349,59 +342,45 @@ namespace nier {
       return g_samplerCache.emplace(obj, d).first->second;
     }
 
-    // The sampler table's first descriptor, UINT_MAX when the heap is full
+    // The sampler table's first descriptor, UINT_MAX when the heap is full (the draw is then skipped and counted)
     UINT samplerTable(ID3D12Device* device, const StageBindings& b) {
-      D3D12_SAMPLER_DESC descs[TableSamplers];
-      bool filled = false;
-
-      // A sampler the shader never reads gets the default description, so tables that differ only there are one table
-      auto fill = [&] {
-        const D3D12_SAMPLER_DESC& none = samplerOf(nullptr);
-
-        for (UINT i = 0; i < TableSamplers; i++)
-          descs[i] = g_skipUnused && !(b.samplerUsed >> i & 1u) ? none : samplerOf(b.sampler[i]);
-
-        filled = true;
-      };
-
-      // Most draws (every vertex shader) read no sampler: their key is known after the first one
-      static uint64_t noSamplersKey = 0;
-      const bool none = g_skipUnused && b.samplerUsed == 0;
-      uint64_t h = noSamplersKey;
-
-      if (!none || !h) {
-        fill();
-        h = hashBytes(descs, sizeof(descs));
-
-        if (none)
-          noSamplersKey = h;
-      }
-
-      if (auto it = g_samplerTableOf.find(h); it != g_samplerTableOf.end())
-        return it->second * TableSamplers;
-
-      if (!filled)
-        fill();
-
-      // shortcut: a full heap (128 tables, never seen in the game) starts over; the GPU may still read the old tables
-      // for one frame, and the draws recorded earlier in this frame read the new tables too (the GPU reads the heap when the list runs), which only matters when drawing every frame. Upgrade with per-frame parts like the resource heap.
-      if ((g_samplerTables + 1u) * TableSamplers > SamplerDescriptors) {
-        g_samplerTableOf.clear();
-        g_samplerTables = 0;
-      }
-
-      UINT table = g_samplerTables++;
-      g_samplerTableOf.emplace(h, table);
-      g_samplerBuilt++;
+      const uint32_t used = g_skipUnused ? b.samplerUsed & 0xFFFFu : 0xFFFFu;
+      uint64_t key = hashMix(0, used);
 
       for (UINT i = 0; i < TableSamplers; i++) {
-        device->CreateSampler(&descs[i], at(g_samplerHeap.Get(), g_samplerInc, table * TableSamplers + i));
-
-        if (!g_skipUnused || (b.samplerUsed >> i & 1u))   // like the other slots: the report counts what the shader reads
-          g_results[SlotSampler][b.sampler[i] ? ROk : REmpty]++;
+        if (used >> i & 1u)
+          key = hashMix(key, reinterpret_cast<uintptr_t>(b.sampler[i]));
       }
 
-      return table * TableSamplers;
+      if (auto it = g_samplerTableOf.find(key); it != g_samplerTableOf.end())
+        return it->second;
+
+      D3D12_SAMPLER_DESC want[TableSamplers] = { };
+
+      for (UINT i = 0; i < TableSamplers; i++) {
+        if (used >> i & 1u)
+          want[i] = samplerOf(b.sampler[i]);
+      }
+
+      const size_t before = g_samplerSets.size();
+      uint32_t write = 0;
+      UINT table = samplerSetFor(g_samplerSets, used, want, SamplerDescriptors / TableSamplers, write);
+      g_samplerBuilt += g_samplerSets.size() - before;
+
+      for (UINT i = 0; i < TableSamplers; i++) {
+        if (write >> i & 1u) {
+          device->CreateSampler(&want[i], at(g_samplerHeap.Get(), g_samplerInc, table * TableSamplers + i));
+          g_results[SlotSampler][b.sampler[i] ? ROk : REmpty]++;
+        }
+      }
+
+      UINT first = table == UINT_MAX ? UINT_MAX : table * TableSamplers;
+
+      if (first == UINT_MAX)
+        g_results[SlotSampler][RHeapFull]++;
+
+      g_samplerTableOf.emplace(key, first);
+      return first;
     }
 
   }
@@ -412,14 +391,13 @@ namespace nier {
     g_tables.clear();
     g_resDesc.clear();
     g_samplerCache.clear();
+    g_samplerTableOf.clear();
     g_used = part++ % FrameSegments * SegmentSize;
     g_segmentEnd = g_used + SegmentSize;
     g_draws = g_built = g_reused = g_samplerBuilt = 0;
     std::memset(g_ticks, 0, sizeof(g_ticks));
     std::memset(g_results, 0, sizeof(g_results));
     g_firstBad[0] = g_firstFormat[0] = 0;
-    // The sampler tables stay from census to census (about 10 sampler objects in the game, so few sets), and the GPU
-    // never reads a table that is rewritten: a built table is not touched again
   }
 
 
@@ -579,7 +557,7 @@ namespace nier {
     char buf[700];
     snprintf(buf, sizeof(buf), "  tables: %llu draws -> %llu VS / PS tables built, %llu reused, %u of %u descriptors; "
       "%u sampler tables (%llu new)", static_cast<unsigned long long>(g_draws), static_cast<unsigned long long>(g_built),
-      static_cast<unsigned long long>(g_reused), g_used % SegmentSize, SegmentSize, g_samplerTables,
+      static_cast<unsigned long long>(g_reused), g_used % SegmentSize, SegmentSize, uint32_t(g_samplerSets.size()),
       static_cast<unsigned long long>(g_samplerBuilt));
     lines.push_back(buf);
 
