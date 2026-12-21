@@ -950,6 +950,10 @@ namespace nier {
     if (g_ringReady.load(std::memory_order_acquire))
       frameNext(g_device.Get(), g_rootSignature.Get(), next);
 
+    // After a GPU hang: no more copies of the game's data either
+    if (frameStopped())
+      g_broken = true;
+
     g_ringPos.store(uint64_t(next) << 32, std::memory_order_relaxed);
     g_dynFrames.fetch_add(1, std::memory_order_relaxed);
     ::QueryPerformanceCounter(&t1);

@@ -253,7 +253,19 @@ int main() {
   raw->AddRef();                                    // our own reference, to watch the count
   frameRetire(std::move(res));                      // retired during frame 1
 
+  // The GPU marks how far it is in a frame: the hang report names the draw by them
+  {
+    auto open = frameList();
+    for (uint32_t i = 0; i < 3; i++)
+      frameNote({ i, 0u, 3u, 1u });
+  }
+  uint64_t frame1 = frameFence();
+  uint32_t finished = 0, started = 0;
+  assert(frameMarks(1, finished, started) && finished == 0 && started == 0);   // recorded, not run yet
   frameNext(device.Get(), nullptr, 2);
+  for (int i = 0; i < 200 && !frameDone(frame1); i++)
+    Sleep(10);
+  assert(frameMarks(1, finished, started) && finished == 3 && started == 3);
   frameNext(device.Get(), nullptr, 3);
   raw->AddRef();
   assert(raw->Release() == 2);                      // slot 1 not reused yet: still kept
@@ -271,7 +283,7 @@ int main() {
   assert(!frameStopped() && SUCCEEDED(device.As(&device5)));
   device5->RemoveDevice();
   assert(FAILED(device->GetDeviceRemovedReason()));
-  frameLogHang(device.Get(), { { 1u, 0u, 3u, 1u } }, 0u, 1u);
+  frameLogHang(device.Get(), { { 1u, 0u, 3u, 1u } }, 0u);
 
   std::puts("parsers_test: all checks passed");
   return 0;

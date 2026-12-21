@@ -306,7 +306,7 @@ namespace nier {
           for (int i = 0; i < 100 && dev->GetDeviceRemovedReason() == S_OK; i++)
             ::Sleep(100);
 
-          frameLogHang(dev.Get(), notes, g_marks ? g_marks[2u * slot] : 0u, g_marks ? g_marks[2u * slot + 1u] : 0u);
+          frameLogHang(dev.Get(), notes, slot);
         }).detach();
         return;
       }
@@ -405,7 +405,17 @@ namespace nier {
   }
 
 
-  void frameLogHang(ID3D12Device* device, const std::vector<FrameNote>& notes, uint32_t finished, uint32_t started) {
+  bool frameMarks(uint32_t slot, uint32_t& finished, uint32_t& started) {
+    if (!g_marks)
+      return false;
+
+    finished = g_marks[2u * slot];
+    started = g_marks[2u * slot + 1u];
+    return true;
+  }
+
+
+  void frameLogHang(ID3D12Device* device, const std::vector<FrameNote>& notes, uint32_t slot) {
     log("GPU hang: device removed reason %08X, the frame had %zu draws and dispatches", uint32_t(device->GetDeviceRemovedReason()),
       notes.size());
     ComPtr<ID3D12DeviceRemovedExtendedData> dred;
@@ -421,9 +431,16 @@ namespace nier {
         log("    in a FREED allocation of type %d", int(n->AllocationType));
     }
 
+    uint32_t finished, started;
+
+    if (!frameMarks(slot, finished, started)) {
+      log("  no marks from this driver: the draw is unknown");
+      return;
+    }
+
     // Draws the GPU finished, in order, and draws it had started by then: the one that hangs is between the
     // two, or the next one (a draw's marks are written after it)
-    log("  the GPU finished %u and started %u of them:", finished, started);
+    log("  the GPU finished %u and started %u of them (the running one, or a clear or copy just before it):", finished, started);
 
     for (size_t i = finished > 8u ? finished - 8u : 0u; i < notes.size() && i < size_t(started) + 3u && i < size_t(finished) + 60u; i++)
       log("    %s #%zu: kind %u, PSO %llX, count %u, instances %u", i < finished ? "done    " : i <= started ? "RUNNING " : "not yet ",

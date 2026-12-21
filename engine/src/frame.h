@@ -52,8 +52,11 @@ namespace nier {
   // Before our device is made: the D3D12 runtime then keeps the address of a GPU page fault (DRED)
   void frameTraceHangs();
 
-  // Logs why the device was removed and the draws the GPU was at; notes: the draws of the frame it was running
-  void frameLogHang(ID3D12Device* device, const std::vector<FrameNote>& notes, uint32_t finished, uint32_t started);
+  // How many of the notes of a slot's frame the GPU has finished and started; false without marks (an old driver)
+  bool frameMarks(uint32_t slot, uint32_t& finished, uint32_t& started);
+
+  // Logs why the device was removed and the draws the GPU was at; notes: the draws of the frame it was running in `slot`
+  void frameLogHang(ID3D12Device* device, const std::vector<FrameNote>& notes, uint32_t slot);
 
   void frameReport(uint32_t seconds);
 
