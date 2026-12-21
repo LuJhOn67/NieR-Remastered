@@ -235,6 +235,7 @@ int main() {
   Microsoft::WRL::ComPtr<IDXGIAdapter> warp;
   Microsoft::WRL::ComPtr<ID3D12Device> device;
   assert(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && SUCCEEDED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))));
+  frameTraceHangs();
   assert(SUCCEEDED(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))));
   frameNext(device.Get(), nullptr, 1);              // frame 1 recording (slot 1)
 
@@ -264,6 +265,13 @@ int main() {
     Sleep(10);
   }
   assert(raw->Release() == 0);                      // ours was the last reference
+
+  // A removed device: the hang report runs through (no log file here), a healthy queue does not count as stopped
+  Microsoft::WRL::ComPtr<ID3D12Device5> device5;
+  assert(!frameStopped() && SUCCEEDED(device.As(&device5)));
+  device5->RemoveDevice();
+  assert(FAILED(device->GetDeviceRemovedReason()));
+  frameLogHang(device.Get(), { { 1u, 0u, 3u, 1u } }, 0u, 1u);
 
   std::puts("parsers_test: all checks passed");
   return 0;

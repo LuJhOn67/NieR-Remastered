@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <vector>
 
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -33,6 +34,26 @@ namespace nier {
   // Render thread: the fence value the open frame signals once the GPU has run it. Any thread: frameDone(v) = it has
   uint64_t frameFence();
   bool frameDone(uint64_t value);
+
+  // What a recorded draw or dispatch was, so that a GPU hang can be traced to it
+  struct FrameNote {
+    uint64_t pso;                                 // the game's PSO hash, or its compute shader
+    uint32_t kind;                                // Hw draw slot 0-5, FrameNoteDispatch for a dispatch
+    uint32_t count, instances;                    // vertices or indices and instances; groups x and y * z for a dispatch
+  };
+  constexpr uint32_t FrameNoteDispatch = 6u;
+
+  // Render thread, frameList()'s lock held: call right after recording the draw or dispatch
+  void frameNote(const FrameNote& note);
+
+  // The GPU did not finish a frame: our queue takes no more work until the game restarts
+  bool frameStopped();
+
+  // Before our device is made: the D3D12 runtime then keeps the address of a GPU page fault (DRED)
+  void frameTraceHangs();
+
+  // Logs why the device was removed and the draws the GPU was at; notes: the draws of the frame it was running
+  void frameLogHang(ID3D12Device* device, const std::vector<FrameNote>& notes, uint32_t finished, uint32_t started);
 
   void frameReport(uint32_t seconds);
 

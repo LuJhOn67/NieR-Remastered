@@ -749,6 +749,7 @@ namespace nier {
     list->SetComputeRootDescriptorTable(0, tables.table);
     list->SetComputeRootDescriptorTable(1, tables.samplers);
     list->Dispatch(x, y, z);
+    frameNote({ reinterpret_cast<uintptr_t>(cs), FrameNoteDispatch, x, y * z });
     g_dispatches++;
   }
 
@@ -1042,6 +1043,8 @@ namespace nier {
     else
       list->DrawIndexedInstanced(countOf(type, desc[4]), inst, UINT(field<int32_t>(ctx, IndexStart) + desc[2]), desc[1], 0);
 
+    // An indirect draw's counts are on the GPU: 0 here
+    frameNote({ pso, slot, indirect ? 0u : countOf(type, desc[indexed ? 4 : 2]), indirect ? 0u : inst });
     g_recorded++;
 
     if (Compare* c = view ? cmpOf(view.Get()) : nullptr; c && !c->captured)

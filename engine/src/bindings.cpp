@@ -18,6 +18,7 @@
 #include "drawpath.h"
 #include "dx12.h"
 #include "dynamic.h"
+#include "frame.h"
 #include "log.h"
 #include "tables.h"
 #include "watch.h"
@@ -541,7 +542,8 @@ namespace nier {
 
 
   void bindCensusDraw(const void* ctx, uint64_t pso, uint32_t slot, const int* desc, uint64_t a3, uint64_t a4) {
-    if (!g_frame || !ctx)
+    // After a GPU hang nothing can be recorded: the bookkeeping alone cost 7-11 ms a frame
+    if (!g_frame || !ctx || frameStopped())
       return;
 
     uint64_t frame = *reinterpret_cast<const volatile uint64_t*>(g_frame);

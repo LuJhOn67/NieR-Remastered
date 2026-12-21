@@ -22,6 +22,7 @@ namespace nier {
       ComPtr<ID3D12CommandAllocator>      allocator;
       uint64_t                            fence = 0;     // signalled when the GPU finished this slot's last frame
       std::vector<ComPtr<ID3D12Resource>> garbage;       // retired while that frame was recorded
+      std::vector<FrameNote>              notes;         // its draws and dispatches, in order
     };
 
     // Render thread only, except g_ready and g_pending
@@ -39,6 +40,34 @@ namespace nier {
 
     std::mutex                          g_pendingLock;
     std::vector<ComPtr<ID3D12Resource>> g_pending;      // retired since the current frame began
+
+    // How far the GPU is in each slot's list: {draws finished, draws started}. In our own memory, so that it can still be
+    // read after the device is removed. Without them (an old driver) a hang report only says why
+    ComPtr<ID3D12GraphicsCommandList2> g_list2;
+    ComPtr<ID3D12Resource>             g_markBuffer;
+    volatile uint32_t*                 g_marks = nullptr;
+
+    void initMarks(ID3D12Device* device) {
+      ComPtr<ID3D12Device3> device3;
+      ComPtr<ID3D12Heap> heap;
+      constexpr UINT64 Size = 65536u;
+      void* memory = ::VirtualAlloc(nullptr, Size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+
+      if (!memory || FAILED(g_list.As(&g_list2)) || FAILED(device->QueryInterface(IID_PPV_ARGS(&device3)))
+       || FAILED(device3->OpenExistingHeapFromAddress(memory, IID_PPV_ARGS(&heap))))
+        return;
+
+      D3D12_RESOURCE_DESC d = { };
+      d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+      d.Width = Size;
+      d.Height = d.DepthOrArraySize = d.MipLevels = 1;
+      d.SampleDesc.Count = 1;
+      d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+      d.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+
+      if (SUCCEEDED(device->CreatePlacedResource(heap.Get(), 0, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&g_markBuffer))))
+        g_marks = static_cast<volatile uint32_t*>(memory);
+    }
 
     std::atomic<uint64_t> g_frames, g_waits, g_waitTicks, g_freed, g_otherThread;
     DWORD                 g_thread = 0;                  // the thread that opened the first frame
@@ -61,6 +90,7 @@ namespace nier {
         return false;
 
       g_list->Close();
+      initMarks(device);
       g_event = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
       return g_event != nullptr;
     }
@@ -270,6 +300,14 @@ namespace nier {
           "queue STOPPED, frames no longer submitted", static_cast<unsigned long long>(s.fence),
           static_cast<unsigned long long>(g_fence->GetCompletedValue()), uint32_t(removed));
         g_failed = true;
+
+        // Windows resets the GPU a moment after our 2 s: wait for that on a thread of its own, not on the game's
+        std::thread([dev = ComPtr<ID3D12Device>(device), notes = s.notes, slot = g_slot] {
+          for (int i = 0; i < 100 && dev->GetDeviceRemovedReason() == S_OK; i++)
+            ::Sleep(100);
+
+          frameLogHang(dev.Get(), notes, g_marks ? g_marks[2u * slot] : 0u, g_marks ? g_marks[2u * slot + 1u] : 0u);
+        }).detach();
         return;
       }
 
@@ -283,6 +321,11 @@ namespace nier {
     g_freed.fetch_add(s.garbage.size(), std::memory_order_relaxed);
     freeLater(std::move(s.garbage));
     s.garbage.clear();
+    s.notes.clear();
+
+    if (g_marks)
+      g_marks[2u * g_slot] = g_marks[2u * g_slot + 1u] = 0u;
+
     ::QueryPerformanceCounter(&p4);
     g_parts[3].store(ticksMs(p4.QuadPart - p3.QuadPart), std::memory_order_relaxed);
     s.allocator->Reset();
@@ -330,6 +373,63 @@ namespace nier {
     }
 
     return out;
+  }
+
+
+  void frameNote(const FrameNote& note) {
+    Slot& s = g_slots[g_slot];
+    s.notes.push_back(note);
+
+    if (!g_list2 || !g_marks)
+      return;
+
+    auto at = g_markBuffer->GetGPUVirtualAddress() + 8u * g_slot;
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER w[2] = { { at, UINT32(s.notes.size()) }, { at + 4u, UINT32(s.notes.size()) } };
+    const D3D12_WRITEBUFFERIMMEDIATE_MODE modes[2] = { D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN };
+    g_list2->WriteBufferImmediate(2, w, modes);
+  }
+
+
+  bool frameStopped() {
+    return g_failed.load(std::memory_order_relaxed);
+  }
+
+
+  void frameTraceHangs() {
+    ComPtr<ID3D12DeviceRemovedExtendedDataSettings> dred;
+
+    if (FAILED(D3D12GetDebugInterface(IID_PPV_ARGS(&dred))))
+      return;
+
+    dred->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+  }
+
+
+  void frameLogHang(ID3D12Device* device, const std::vector<FrameNote>& notes, uint32_t finished, uint32_t started) {
+    log("GPU hang: device removed reason %08X, the frame had %zu draws and dispatches", uint32_t(device->GetDeviceRemovedReason()),
+      notes.size());
+    ComPtr<ID3D12DeviceRemovedExtendedData> dred;
+    D3D12_DRED_PAGE_FAULT_OUTPUT fault = { };
+
+    if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dred))) && SUCCEEDED(dred->GetPageFaultAllocationOutput(&fault))) {
+      log("  page fault at %llX", static_cast<unsigned long long>(fault.PageFaultVA));
+
+      for (auto n = fault.pHeadExistingAllocationNode; n; n = n->pNext)
+        log("    in a live allocation of type %d", int(n->AllocationType));
+
+      for (auto n = fault.pHeadRecentFreedAllocationNode; n; n = n->pNext)
+        log("    in a FREED allocation of type %d", int(n->AllocationType));
+    }
+
+    // Draws the GPU finished, in order, and draws it had started by then: the one that hangs is between the
+    // two, or the next one (a draw's marks are written after it)
+    log("  the GPU finished %u and started %u of them:", finished, started);
+
+    for (size_t i = finished > 8u ? finished - 8u : 0u; i < notes.size() && i < size_t(started) + 3u && i < size_t(finished) + 60u; i++)
+      log("    %s #%zu: kind %u, PSO %llX, count %u, instances %u", i < finished ? "done    " : i <= started ? "RUNNING " : "not yet ",
+        i, notes[i].kind, static_cast<unsigned long long>(notes[i].pso), notes[i].count, notes[i].instances);
+
+    log("  end of the GPU hang report");
   }
 
 
