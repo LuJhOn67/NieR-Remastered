@@ -1142,12 +1142,10 @@ namespace nier {
     }
 
     // A plain texture is made as a render target: those have their state tracked, so it can be written between draws that
-    // read it. Block-compressed formats cannot be one, they stay plain
-    D3D12_FEATURE_DATA_FORMAT_SUPPORT fs = { rd.Format };
+    // read it. Just tried: the format query says no to typeless formats, which can be one. Block-compressed ones stay plain
+    const bool plain = rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && !rd.Flags;
 
-    if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && !rd.Flags
-     && SUCCEEDED(g_device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof(fs)))
-     && (fs.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET))
+    if (plain)
       rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
 
     D3D12_HEAP_PROPERTIES heap = { };
@@ -1158,6 +1156,11 @@ namespace nier {
     GpuResource gr;
     gr.descHash = hash;
     HRESULT hr = g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr, IID_PPV_ARGS(&gr.resource));
+
+    if (FAILED(hr) && plain) {
+      rd.Flags = D3D12_RESOURCE_FLAG_NONE;
+      hr = g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&gr.resource));
+    }
 
     if (FAILED(hr)) {
       g_gpuFailed.fetch_add(1, std::memory_order_relaxed);

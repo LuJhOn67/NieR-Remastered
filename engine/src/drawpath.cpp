@@ -1061,14 +1061,16 @@ namespace nier {
     if (!total || total == UINT64_MAX)
       return;
 
-    static std::vector<uint8_t> packed;           // the bindings lock guards it
-    packed.resize(size_t(total));
-
-    for (UINT r = 0; r < rows; r++)
-      std::memcpy(packed.data() + size_t(r) * fp.Footprint.RowPitch, static_cast<const uint8_t*>(data) + size_t(r) * rowPitch, size_t(rowSize));
+    auto pack = [&](void* out) {
+      for (UINT r = 0; r < rows; r++)
+        std::memcpy(static_cast<uint8_t*>(out) + size_t(r) * fp.Footprint.RowPitch, static_cast<const uint8_t*>(data) + size_t(r) * rowPitch, size_t(rowSize));
+    };
 
     // Small ones go through the ring, like drawPathFill; a whole light map gets a buffer of its own
     if (total <= 1u << 20) {
+      static std::vector<uint8_t> packed;         // the bindings lock guards it
+      packed.resize(size_t(total));
+      pack(packed.data());
       dx12DynamicWrite(game, packed.data(), uint32_t(total), D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
 
       if (dx12FindCopy(BindKind::DynamicCB, game, from) != DxFind::Ok)
@@ -1086,7 +1088,7 @@ namespace nier {
        || FAILED(from.resource->Map(0, nullptr, &p)))
         return;
 
-      std::memcpy(p, packed.data(), packed.size());
+      pack(p);
       from.resource->Unmap(0, nullptr);
       frameRetire(from.resource);
     }
@@ -1109,6 +1111,9 @@ namespace nier {
     moveTo(frame.list, d, D3D12_RESOURCE_STATE_COPY_DEST);
     frame.list->CopyTextureRegion(&dl, x, y, 0, &sl, nullptr);
     moveTo(frame.list, d, homeOf(d));
+
+    if (!box)
+      firstUse(d, { mip, sub / d->GetDesc().MipLevels });   // like drawPathCopy: no guessed clear over it
   }
 
 
