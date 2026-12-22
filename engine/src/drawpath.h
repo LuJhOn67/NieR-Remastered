@@ -25,7 +25,14 @@ namespace nier {
   // Null resources: a copy the census cannot record, only counted
   void drawPathCopy(ID3D11DeviceContext* d3d, ID3D11Resource* src, ID3D11Resource* dst, const int* rect);
   // Same, a compute dispatch: the game's CS (ID3D11ComputeShader*, its DXBC) with its tables (stage 2)
-  void drawPathDispatch(const void* cs, const std::vector<uint8_t>* bytecode, const TableHandles& tables, UINT x, UINT y, UINT z);
+  // args: the game's buffer with the group counts at byte `offset` (indirect), null = x, y, z
+  void drawPathDispatch(const void* cs, const std::vector<uint8_t>* bytecode, const TableHandles& tables, UINT x, UINT y, UINT z,
+    ID3D11Resource* args, UINT offset);
+  // Same: contents the CPU gave a buffer that compute can write, onto our copy of it
+  void drawPathFill(ID3D11Resource* game, const void* data, uint32_t size);
+  // Same: the hidden counter of the game's append buffer is set / copied to byte `offset` of another buffer
+  void drawPathCounterSet(ID3D11Resource* game, uint32_t count);
+  void drawPathCounterCopy(ID3D11Resource* dst, UINT offset, ID3D11Resource* src);
   // Render thread, first draw of the next frame on the census context: copies the target if its pass ran to the end
   void drawPathEnd(ID3D11DeviceContext* d3d);
   // Render thread, bindings lock held, after drawPathEnd until it is done: reads the game's copy without waiting

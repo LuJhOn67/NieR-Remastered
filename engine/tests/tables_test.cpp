@@ -225,6 +225,51 @@ static void testTableContents(ID3D12Device* device, ID3D11Device* d3d11) {
   D3D12_TEXTURE_COPY_LOCATION to = { readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
   to.PlacedFootprint.Footprint = { Format, 1u, 1u, 1u, 256u };
   list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+
+  // Append through a table: the hidden counter goes with our copy of the buffer
+  const char* append = "AppendStructuredBuffer<uint> o : register(u1); [numthreads(5, 1, 1)] void main() { o.Append(7); }";
+  ComPtr<ID3DBlob> csCode;
+  assert(SUCCEEDED(D3DCompile(append, std::strlen(append), nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &csCode, nullptr)));
+  auto csRoot = tablesRootSignature(device, true);
+  D3D12_COMPUTE_PIPELINE_STATE_DESC cpd = { };
+  cpd.pRootSignature = csRoot.Get();
+  cpd.CS = { csCode->GetBufferPointer(), csCode->GetBufferSize() };
+  ComPtr<ID3D12PipelineState> csPso;
+  assert(SUCCEEDED(device->CreateComputePipelineState(&cpd, IID_PPV_ARGS(&csPso))));
+  D3D11_BUFFER_DESC ad = { 256u, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0u, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4u };
+  D3D11_UNORDERED_ACCESS_VIEW_DESC av = { DXGI_FORMAT_UNKNOWN, D3D11_UAV_DIMENSION_BUFFER };
+  av.Buffer = { 0u, 64u, D3D11_BUFFER_UAV_FLAG_APPEND };
+  ComPtr<ID3D11Buffer> appended;
+  ComPtr<ID3D11UnorderedAccessView> appendUav;
+  assert(SUCCEEDED(d3d11->CreateBuffer(&ad, nullptr, &appended)) && SUCCEEDED(d3d11->CreateUnorderedAccessView(appended.Get(), &av, &appendUav)));
+  D3D12_HEAP_PROPERTIES gpu = { };
+  gpu.Type = D3D12_HEAP_TYPE_DEFAULT;
+  D3D12_RESOURCE_DESC od = upload->GetDesc();
+  od.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  DxCopy& ours = g_copies[appended.Get()];
+  ours.size = od.Width;
+  ours.flags = od.Flags;
+  assert(SUCCEEDED(device->CreateCommittedResource(&gpu, D3D12_HEAP_FLAG_NONE, &od, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&ours.resource))));
+  assert(!dx12Counter(ours.resource.Get()));
+  StageBindings ab;
+  ab.uav[1] = appendUav.Get();
+  TableHandles at = tablesDraw(2u, ab);
+  auto counter = dx12Counter(ours.resource.Get());
+  assert(at.ok && at.writeCount == 1u && counter && counter == dx12Counter(ours.resource.Get(), device));
+  D3D12_RESOURCE_BARRIER cb = { };
+  cb.Transition = { counter.Get(), 0u, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS };
+  list->ResourceBarrier(1, &cb);
+  list->SetComputeRootSignature(csRoot.Get());
+  list->SetPipelineState(csPso.Get());
+
+  for (uint32_t i = 0; i < RootTables; i++)
+    list->SetComputeRootDescriptorTable(i, at.table[i]);
+
+  list->Dispatch(1, 1, 1);
+  std::swap(cb.Transition.StateBefore, cb.Transition.StateAfter);
+  cb.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+  list->ResourceBarrier(1, &cb);
+  list->CopyBufferRegion(readback.Get(), 512u, counter.Get(), 0u, sizeof(uint32_t));
   assert(SUCCEEDED(list->Close()));
   ID3D12CommandList* lists[] = { list.Get() };
   queue->ExecuteCommandLists(1, lists);
@@ -236,6 +281,8 @@ static void testTableContents(ID3D12Device* device, ID3D11Device* d3d11) {
 
   for (int i = 0; i < 4; i++)
     assert(std::fabs(pixel[i] - want[i]) < 0.001f);
+
+  assert(reinterpret_cast<const uint32_t*>(pixel)[128] == 5u);   // five appends counted
 
   g_copies.clear();
   g_kinds.clear();
@@ -342,12 +389,9 @@ void testTables(ID3D12Device* device, IDXGIAdapter* warp) {
     D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4u };
   ComPtr<ID3D11Buffer> list;
   ComPtr<ID3D11ShaderResourceView> listSrv;
-  ComPtr<ID3D11UnorderedAccessView> listUav, counterUav;
-  D3D11_UNORDERED_ACCESS_VIEW_DESC cd = { DXGI_FORMAT_UNKNOWN, D3D11_UAV_DIMENSION_BUFFER };
-  cd.Buffer = { 0u, 64u, D3D11_BUFFER_UAV_FLAG_COUNTER };
+  ComPtr<ID3D11UnorderedAccessView> listUav;
   assert(SUCCEEDED(d3d11->CreateBuffer(&ld, nullptr, &list)) && SUCCEEDED(d3d11->CreateShaderResourceView(list.Get(), nullptr, &listSrv)));
   assert(SUCCEEDED(d3d11->CreateUnorderedAccessView(list.Get(), nullptr, &listUav)));
-  assert(SUCCEEDED(d3d11->CreateUnorderedAccessView(list.Get(), &cd, &counterUav)));
   D3D12_RESOURCE_DESC wd = bd;
   wd.Width = 256u;
   wd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -367,9 +411,12 @@ void testTables(ID3D12Device* device, IDXGIAdapter* warp) {
   assert(tablesDraw(2u, feedback).ok);   // compute may read it before (last frame's result), without making it readable for draws
   assert(!tablesDraw(1u, reader).ok);
 
-  // An output that does not fit (a counter) does not stop the dispatch's other outputs
+  // An output without a copy does not stop the dispatch's other outputs
+  ComPtr<ID3D11Buffer> lone;
+  ComPtr<ID3D11UnorderedAccessView> loneUav;
+  assert(SUCCEEDED(d3d11->CreateBuffer(&ld, nullptr, &lone)) && SUCCEEDED(d3d11->CreateUnorderedAccessView(lone.Get(), nullptr, &loneUav)));
   StageBindings cs;
-  cs.uav[0] = counterUav.Get();
+  cs.uav[0] = loneUav.Get();
   cs.uav[1] = listUav.Get();
   TableHandles dispatch = tablesDraw(2u, cs);
   assert(dispatch.ok && dispatch.writeCount == 1u && dispatch.writes[0] == filled.resource.Get());

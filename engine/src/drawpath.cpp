@@ -69,9 +69,9 @@ namespace nier {
     std::unordered_map<uint64_t, uint64_t>          g_targetSets;
     uint64_t                                        g_recorded = 0, g_skipped[SkipCount] = { };
     uint64_t                                        g_clears = 0, g_clearsSkipped = 0, g_copies = 0, g_copiesSkipped = 0, g_scissorEmpty = 0;
-    enum DispatchSkip : uint32_t { DsNoList, DsShader, DsPso, DsTables, DsFeedback, DsCount };
+    enum DispatchSkip : uint32_t { DsNoList, DsShader, DsPso, DsTables, DsFeedback, DsArgs, DsCount };
     const char* const DispatchSkipName[DsCount] = { "no open command list", "CS bytecode unknown", "no compute PSO",
-      "tables not built or input missing", "reads a copy it writes" };
+      "tables not built or input missing", "reads a copy it writes", "indirect args without copy" };
     uint64_t                                        g_dispatches = 0, g_dispatchSkipped[DsCount] = { };
 
     // A compared depth target: one of the first MaxCompared depth views drawn (scene depth, shadow cascades),
@@ -289,17 +289,18 @@ namespace nier {
       return true;
     }
 
-    // ExecuteIndirect signatures for one D3D11-style draw (DrawInstanced / DrawIndexedInstanced args), made once
-    ComPtr<ID3D12CommandSignature> g_drawSig, g_indexedSig;
+    // ExecuteIndirect signatures for one D3D11-style draw or dispatch, made once
+    ComPtr<ID3D12CommandSignature> g_sigs[D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH + 1];
 
-    ID3D12CommandSignature* signatureFor(ID3D12Device* device, bool indexed) {
-      ComPtr<ID3D12CommandSignature>& sig = indexed ? g_indexedSig : g_drawSig;
+    ID3D12CommandSignature* signatureFor(ID3D12Device* device, D3D12_INDIRECT_ARGUMENT_TYPE type) {
+      ComPtr<ID3D12CommandSignature>& sig = g_sigs[type];
 
       if (!sig) {
         D3D12_INDIRECT_ARGUMENT_DESC arg = { };
-        arg.Type = indexed ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+        arg.Type = type;
         D3D12_COMMAND_SIGNATURE_DESC d = { };
-        d.ByteStride = indexed ? sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) : sizeof(D3D12_DRAW_ARGUMENTS);
+        d.ByteStride = type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED ? sizeof(D3D12_DRAW_INDEXED_ARGUMENTS)
+                     : type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW ? sizeof(D3D12_DRAW_ARGUMENTS) : sizeof(D3D12_DISPATCH_ARGUMENTS);
         d.NumArgumentDescs = 1;
         d.pArgumentDescs = &arg;
         device->CreateCommandSignature(&d, nullptr, IID_PPV_ARGS(&sig));
@@ -314,6 +315,21 @@ namespace nier {
         return true;
 
       return dx12EnsureGpuResource(game) && dx12FindCopy(BindKind::GpuResource, game, out) == DxFind::Ok && out.resource;
+    }
+
+    // Our copy of an indirect args buffer: the mirror when the CPU wrote it, else the GPU copy. Not a ring version
+    // (its place moves). unwritten: also one nothing wrote yet (to write it)
+    bool argsCopy(ID3D11Resource* buffer, DxCopy& out, bool unwritten = false) {
+      const void* key;
+      BindKind kind;
+
+      if (!buffer)
+        return false;
+
+      if (bindFind(buffer, key, kind) && kind == BindKind::StaticBuffer && dx12FindCopy(kind, key, out) == DxFind::Ok && out.resource)
+        return true;
+
+      return copyOf(buffer, out) || (unwritten && out.resource);
     }
 
     // Render / depth target copies are made in their target state (DEPTH_WRITE / RENDER_TARGET); a census frame
@@ -813,7 +829,8 @@ namespace nier {
   }
 
 
-  void drawPathDispatch(const void* cs, const std::vector<uint8_t>* bytecode, const TableHandles& tables, UINT x, UINT y, UINT z) {
+  void drawPathDispatch(const void* cs, const std::vector<uint8_t>* bytecode, const TableHandles& tables, UINT x, UINT y, UINT z,
+      ID3D11Resource* argsBuffer, UINT offset) {
     if (!bytecode)
       return void(g_dispatchSkipped[DsShader]++);
 
@@ -841,11 +858,25 @@ namespace nier {
       }
     }
 
+    DxCopy args;
+    ID3D12CommandSignature* sig = argsBuffer ? signatureFor(device, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) : nullptr;
+
+    if (argsBuffer && (!sig || !argsCopy(argsBuffer, args)))
+      return void(g_dispatchSkipped[DsArgs]++);
+
     for (uint32_t r = 0; r < tables.readCount; r++)
       moveTo(list, tables.reads[r], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
-    for (uint32_t w = 0; w < tables.writeCount; w++)
+    for (uint32_t w = 0; w < tables.writeCount; w++) {
       moveTo(list, tables.writes[w], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+      if (auto counter = dx12Counter(tables.writes[w]))
+        moveTo(list, counter.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+
+    // Last: a dispatch does not read its args through a table, and never writes them
+    if (sig)
+      moveTo(list, args.resource.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
 
     // D3D11 orders UAV writes between dispatches by itself; D3D12 needs a UAV barrier
     if (tables.writeCount) {
@@ -861,13 +892,72 @@ namespace nier {
     for (uint32_t t = 0; t < RootTables; t++)
       list->SetComputeRootDescriptorTable(t, tables.table[t]);
 
-    list->Dispatch(x, y, z);
+    if (sig)
+      list->ExecuteIndirect(sig, 1, args.resource.Get(), offset, nullptr, 0);
+    else
+      list->Dispatch(x, y, z);
 
     for (uint32_t w = 0; w < tables.writeCount; w++)
       dx12MarkWritten(tables.writes[w]);
 
     frameNote({ reinterpret_cast<uintptr_t>(cs), FrameNoteDispatch, x, y * z });
     g_dispatches++;
+  }
+
+
+  void drawPathFill(ID3D11Resource* game, const void* data, uint32_t size) {
+    auto frame = frameList();
+    DxCopy to, from;
+
+    if (!game || !data || !frame.list || dx12FindCopy(BindKind::GpuResource, game, to) == DxFind::NoCopy || !to.size)
+      return;
+
+    // Through the ring, under the buffer's own key: only GPU copies are filled, those have no ring version
+    dx12DynamicWrite(game, data, size);
+
+    if (dx12FindCopy(BindKind::DynamicCB, game, from) == DxFind::Ok) {
+      moveTo(frame.list, to.resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
+      frame.list->CopyBufferRegion(to.resource.Get(), 0, from.resource.Get(), from.offset, std::min<uint64_t>(size, to.size));
+      moveTo(frame.list, to.resource.Get(), homeOf(to.resource.Get()));   // readers of a copy without the UAV flag do not move it
+      dx12MarkWritten(to.resource.Get());
+    }
+
+    dx12ReleaseBuffer(game);
+  }
+
+
+  void drawPathCounterSet(ID3D11Resource* game, uint32_t count) {
+    auto frame = frameList();
+    DxCopy copy;
+    ComPtr<ID3D12GraphicsCommandList2> list;
+
+    if (!game || !frame.list || dx12FindCopy(BindKind::GpuResource, game, copy) == DxFind::NoCopy || !copy.size
+     || FAILED(frame.list->QueryInterface(IID_PPV_ARGS(&list))))
+      return;
+
+    if (auto counter = dx12Counter(copy.resource.Get(), dx12Device())) {
+      moveTo(frame.list, counter.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
+      D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p = { counter->GetGPUVirtualAddress(), count };
+      list->WriteBufferImmediate(1, &p, nullptr);
+    }
+  }
+
+
+  void drawPathCounterCopy(ID3D11Resource* dst, UINT offset, ID3D11Resource* src) {
+    auto frame = frameList();
+    DxCopy to, from;
+
+    if (!dst || !src || !frame.list || dx12FindCopy(BindKind::GpuResource, src, from) == DxFind::NoCopy || !from.size
+     || !argsCopy(dst, to, true) || uint64_t(offset) + sizeof(uint32_t) > to.size)
+      return;
+
+    if (auto counter = dx12Counter(from.resource.Get())) {
+      moveTo(frame.list, counter.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+      moveTo(frame.list, to.resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
+      frame.list->CopyBufferRegion(to.resource.Get(), offset, counter.Get(), 0, sizeof(uint32_t));
+      moveTo(frame.list, to.resource.Get(), homeOf(to.resource.Get()));
+      dx12MarkWritten(to.resource.Get());
+    }
   }
 
 
@@ -936,12 +1026,8 @@ namespace nier {
       auto impl = argsObj ? field<const void*>(argsObj, 0x18) : nullptr;
       auto buffer = impl ? field<ID3D11Resource*>(impl, 0) : nullptr;
 
-      // A registered copy first (args written by the CPU are mirrored), else the GPU copy (args written by compute)
-      const void* key;
-      BindKind kind;
-      bool found = buffer && bindFind(buffer, key, kind) && dx12FindCopy(kind, key, args) == DxFind::Ok && args.resource;
 
-      if (!buffer || (!found && !copyOf(buffer, args)) || args.offset)
+      if (!argsCopy(buffer, args))
         return skip(SkipBuffer);
     }
 
@@ -1146,14 +1232,13 @@ namespace nier {
     UINT inst = slot >= 2u ? UINT(a3) : 1u;
 
     if (indirect) {
-      // The args as D3D11 reads them (no index start added); a compute-written args buffer moves like a VB
-      ID3D12CommandSignature* sig = signatureFor(device, indexed);
+      // The args as D3D11 reads them (no index start added); the args buffer moves like a VB that compute writes
+      ID3D12CommandSignature* sig = signatureFor(device, indexed ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW);
 
       if (!sig)
         return skip(SkipKind);
 
-      if (args.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-        moveTo(list, args.resource.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+      moveTo(list, args.resource.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
 
       list->ExecuteIndirect(sig, 1, args.resource.Get(), a4, nullptr, 0);
     } else if (!indexed)

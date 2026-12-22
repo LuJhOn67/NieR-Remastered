@@ -504,8 +504,7 @@ namespace nier {
       return (bd.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) ? bd.StructureByteStride : 0u;
     }
 
-    int __fastcall structuredHook(void* ctx, uint64_t stage, uint64_t slot, uint64_t ring) {
-      // Read before the original: it clears the ready flag when it uploads
+    void structuredUpload(uint64_t ring) {
       if (ring) {
         uint64_t impl = field<uint64_t>(ring, 0x38);
         int32_t state = field<int32_t>(ring, 0);
@@ -529,7 +528,10 @@ namespace nier {
           }
         }
       }
+    }
 
+    int __fastcall structuredHook(void* ctx, uint64_t stage, uint64_t slot, uint64_t ring) {
+      structuredUpload(ring);
       return g_original[CtxStructured](ctx, stage, slot, ring);
     }
 
@@ -555,6 +557,11 @@ namespace nier {
       { CtxStructured, false, 30u, reinterpret_cast<void*>(&structuredHook) },
     };
 
+  }
+
+
+  void dynamicStructured(const void* buffer) {
+    structuredUpload(reinterpret_cast<uint64_t>(buffer));
   }
 
 

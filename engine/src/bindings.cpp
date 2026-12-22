@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <d3d11.h>
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cstdio>
@@ -69,7 +70,7 @@ namespace nier {
       uint64_t draws = 0, timed = 0, ticks = 0;      // ticks: QueryPerformanceCounter time inside the hook of the timed draws (timed of draws)
       uint64_t lockWaits = 0, lockTicks = 0;         // draws that had to wait for g_lock, and the time they waited (every draw, not sampled)
       uint64_t lap[3] = { };                         // of which: counting the bindings, building the tables, checkDraw (the rest is drawPathDraw)
-      uint64_t dispatches = 0, csUnknown = 0, uavs = 0, uavMissing = 0;
+      uint64_t dispatches = 0, indirect = 0, csUnknown = 0, uavs = 0, uavMissing = 0;
       uint64_t ready = 0;                            // draws with PSO, buffers and targets on the DX12 side
       uint64_t drawMiss[DmCount] = { };
       uint64_t refs[CatCount] = { };
@@ -87,6 +88,7 @@ namespace nier {
     struct Readback {
       ComPtr<ID3D11Buffer> buffer, staging;
       std::vector<const void*> objs;                  // what the state cache holds (the buffer and / or views of it)
+      bool fill = false;                              // compute can write it: the contents go onto our GPU copy
     };
 
     std::vector<Readback>         g_reads;
@@ -151,6 +153,29 @@ namespace nier {
       return MissReadQueued;
     }
 
+    constexpr UINT FillMax = 4u << 20;   // bigger ones (the 118 MB light lists) are all written by compute
+
+    // g_lock held: our copy of a GPU-written resource. A new copy of a buffer is zero, the game's may already hold
+    // something (indirect args, particle data made by the CPU): it is read back and copied over next frame
+    bool ensureGpu(ID3D11Resource* res, Category cat) {
+      DxCopy copy;
+
+      if (dx12FindCopy(BindKind::GpuResource, res, copy) != DxFind::NoCopy && copy.resource)
+        return true;
+
+      if (!dx12EnsureGpuResource(res))
+        return false;
+
+      ComPtr<ID3D11Buffer> buffer;
+      D3D11_BUFFER_DESC bd;
+
+      if (SUCCEEDED(res->QueryInterface(IID_PPV_ARGS(&buffer))) && (buffer->GetDesc(&bd), bd.ByteWidth <= FillMax)
+       && queueReadback(buffer.Get(), bd, buffer.Get(), cat) == MissReadQueued)
+        g_reads.back().fill = true;
+
+      return true;
+    }
+
     // g_lock held, on g_readCtx's thread: contents -> static DX12 mirror keyed by the D3D11 buffer
     void finishReadbacks() {
       for (auto& r : g_reads) {
@@ -161,8 +186,21 @@ namespace nier {
 
         D3D11_BUFFER_DESC bd;
         r.staging->GetDesc(&bd);
-        dx12MirrorBuffer(r.buffer.Get(), m.pData, bd.ByteWidth);
+
+        // All zero is what our copy holds already. Not marked written: a light list without its end mark hangs the GPU
+        if (r.fill) {
+          auto bytes = static_cast<const uint8_t*>(m.pData);
+
+          if (std::any_of(bytes, bytes + bd.ByteWidth, [](uint8_t v) { return v != 0u; }))
+            drawPathFill(r.buffer.Get(), m.pData, bd.ByteWidth);
+        } else
+          dx12MirrorBuffer(r.buffer.Get(), m.pData, bd.ByteWidth);
+
         g_readCtx->Unmap(r.staging.Get(), 0);
+
+        if (r.fill)
+          continue;
+
         for (auto obj : r.objs)
           remember(obj, r.buffer.Get(), BindKind::StaticBuffer);
       }
@@ -258,7 +296,7 @@ namespace nier {
         // Render targets, depth buffers and buffers written on the GPU: make the DX12 copy now, so the next census
         // (and the draw path) finds it
         // ...and other textures (filled by GPU copies, e.g. the pause menu's picture of the frame)
-        if ((m == MissRenderTarget || m == MissTexture || m == MissBuffer) && dx12EnsureGpuResource(res)) {
+        if ((m == MissRenderTarget || m == MissTexture || m == MissBuffer) && ensureGpu(res, cat)) {
           remember(obj, res, m == MissTexture ? BindKind::EmptyTexture : BindKind::GpuResource);
           g_census.made[cat]++;
 
@@ -428,8 +466,8 @@ namespace nier {
       }
 
       if (g_census.dispatches) {
-        snprintf(buf, sizeof(buf), "  compute: %llu dispatches (CS bytecode unknown %llu), UAV bindings %llu (without DX12 copy %llu); "
-          "their CB / SRV / sampler bindings are counted below", static_cast<unsigned long long>(g_census.dispatches),
+        snprintf(buf, sizeof(buf), "  compute: %llu dispatches (%llu indirect, CS bytecode unknown %llu), UAV bindings %llu (without DX12 copy %llu); "
+          "their CB / SRV / sampler bindings are counted below", static_cast<unsigned long long>(g_census.dispatches), static_cast<unsigned long long>(g_census.indirect),
           static_cast<unsigned long long>(g_census.csUnknown), static_cast<unsigned long long>(g_census.uavs),
           static_cast<unsigned long long>(g_census.uavMissing));
         lines.push_back(buf);
@@ -766,8 +804,9 @@ namespace nier {
   }
 
 
-  void bindCensusDispatch(const void* computeCtx, const uint32_t* desc) {
-    if (!computeCtx || !desc)
+  // args: group counts at byte `offset` of this buffer (indirect), else desc {x, y, z}
+  static void bindCensusDispatch(const void* computeCtx, const uint32_t* desc, ID3D11Resource* args = nullptr, uint32_t offset = 0) {
+    if (!computeCtx || (!desc && !args))
       return;
 
     // The compute context has no state cache: it binds straight to D3D11 (FINDINGS: Hw compute context), so read it back
@@ -812,11 +851,10 @@ namespace nier {
       ComPtr<ID3D11Resource> res;
       u->GetResource(&res);
       u->Release();
-      DxCopy copy;
       g_census.uavs++;
 
       // Like render targets: a GPU-written resource gets its DX12 copy during the census
-      if (!res || (dx12FindCopy(BindKind::GpuResource, res.Get(), copy) != DxFind::Ok && !dx12EnsureGpuResource(res.Get())))
+      if (!res || !ensureGpu(res.Get(), CatSrv))
         g_census.uavMissing++;
     }
 
@@ -829,12 +867,22 @@ namespace nier {
     }
 
     TableHandles tables = tablesDraw(2u, b);
-    drawPathDispatch(cs.Get(), bytecode.get(), tables, desc[0], desc[1], desc[2]);
+
+    if (args) {
+      g_census.indirect++;
+      count(CatVb, args);
+      drawPathDispatch(cs.Get(), bytecode.get(), tables, 0u, 0u, 0u, args, offset);
+    } else {
+      drawPathDispatch(cs.Get(), bytecode.get(), tables, desc[0], desc[1], desc[2], nullptr, 0u);
+    }
   }
 
 
   namespace {
-    constexpr uint32_t DispatchSlot = 29u;      // Compute vf29 Dispatch(ctx, {x, y, z, ?, fence*})
+    // Compute vf29 Dispatch(ctx, {x, y, z, ?, fence*}), vf30 DispatchIndirect(ctx, {args buffer*, byte offset, fence*}),
+    // vf18 / vf19 bind a structured buffer (SRV / UAV; both upload it first when the CPU filled it), vf31 / vf32
+    // CopyStructureCount(ctx, dst, byte offset, structured buffer)
+    constexpr uint32_t SrvSlot = 18u, UavSlot = 19u, DispatchSlot = 29u, IndirectSlot = 30u, CountSlot = 31u, CountArgsSlot = 32u;
     using DispatchFn = int(__fastcall*)(void* ctx, const uint32_t* desc);
     DispatchFn g_dispatch = nullptr;
 
@@ -842,17 +890,113 @@ namespace nier {
       bindCensusDispatch(ctx, desc);
       return g_dispatch(ctx, desc);
     }
+
+    using ComputeFn = int(__fastcall*)(void* ctx, uint64_t a, uint64_t b, uint64_t c);
+    ComputeFn g_compute[CountArgsSlot + 1u] = { };
+
+    // The ID3D11Buffer* of a Hw buffer: its impl at `at` starts with it
+    ID3D11Resource* bufferOf(uint64_t hw, size_t at) {
+      auto impl = hw ? field<const void*>(hw, at) : nullptr;
+      return impl ? field<ID3D11Resource*>(impl, 0) : nullptr;
+    }
+
+    // A structured buffer {+0 state, 1 = filled by the CPU, +0x10 mode 2 = has a CPU copy, +0x14 * +0x18 = size, +0x38 impl
+    // {buffer, SRV, ..., +0x30 CPU copy}}, before the game uploads it
+    // shortcut: only seen while recording; an upload between two single censuses is missed (every-frame drawing sees all)
+    void computeUpload(void* ctx, uint64_t hw) {
+      ID3D11Resource* buffer = bufferOf(hw, 0x38);
+
+      if (!buffer || field<int32_t>(hw, 0x10) != 2 || field<int32_t>(hw, 0) != 1)
+        return;
+
+      auto impl = field<const void*>(hw, 0x38);
+      const void* key;
+      BindKind kind;
+
+      // Draws read this one from the ring
+      if (bindFind(field<const void*>(impl, 8), key, kind) && kind == BindKind::Structured)
+        return dynamicStructured(reinterpret_cast<const void*>(hw));
+
+      auto d3d = field<ID3D11DeviceContext*>(ctx, 8);
+
+      if (!d3d || !inCensus(d3d))
+        return;
+
+      std::lock_guard lock(g_lock);
+      // Contents read back earlier are older than these
+      std::erase_if(g_reads, [&](const Readback& r) { return r.fill && r.buffer.Get() == buffer; });
+
+      if (dx12EnsureGpuResource(buffer)) {
+        drawPathFill(buffer, field<const void*>(impl, 0x30), uint32_t(field<int32_t>(hw, 0x14)) * uint32_t(field<int32_t>(hw, 0x18)));
+
+        if (auto srv = field<const void*>(impl, 8))   // not the read-back mirror made at first sight: it would go stale
+          remember(srv, buffer, BindKind::GpuResource);
+      }
+    }
+
+    int __fastcall srvHook(void* ctx, uint64_t slot, uint64_t hw, uint64_t a3) {
+      computeUpload(ctx, hw);
+      return g_compute[SrvSlot](ctx, slot, hw, a3);
+    }
+
+    int __fastcall uavHook(void* ctx, uint64_t slot, uint64_t hw, uint64_t a3) {
+      computeUpload(ctx, hw);
+
+      // Append (2) / counter (3) view: binding it sets the hidden counter, -1 keeps it
+      if (ID3D11Resource* buffer = bufferOf(hw, 0x38); buffer && field<uint32_t>(hw, 0x28) - 2u < 2u && field<int32_t>(hw, 0x30) != -1) {
+        if (auto d3d = field<ID3D11DeviceContext*>(ctx, 8); d3d && inCensus(d3d)) {
+          std::lock_guard lock(g_lock);
+          g_d3d = d3d;
+
+          if (ensureGpu(buffer, CatSrv))
+            drawPathCounterSet(buffer, field<uint32_t>(hw, 0x30));
+        }
+      }
+
+      return g_compute[UavSlot](ctx, slot, hw, a3);
+    }
+
+    int __fastcall indirectHook(void* ctx, uint64_t desc, uint64_t a2, uint64_t a3) {
+      if (desc)
+        if (ID3D11Resource* args = bufferOf(field<uint64_t>(desc, 0), 0x18))
+          bindCensusDispatch(ctx, nullptr, args, field<uint32_t>(desc, 8));
+
+      return g_compute[IndirectSlot](ctx, desc, a2, a3);
+    }
+
+    template <uint32_t Slot, size_t Impl>
+    int __fastcall countHook(void* ctx, uint64_t dst, uint64_t offset, uint64_t hw) {
+      ID3D11Resource* to = bufferOf(dst, Impl);
+      ID3D11Resource* from = bufferOf(hw, 0x38);
+
+      if (auto d3d = field<ID3D11DeviceContext*>(ctx, 8); to && from && d3d && inCensus(d3d)) {
+        std::lock_guard lock(g_lock);
+        g_d3d = d3d;
+        count(CatVb, to);
+        drawPathCounterCopy(to, uint32_t(offset), from);
+      }
+
+      return g_compute[Slot](ctx, dst, offset, hw);
+    }
   }
 
 
   void hookDispatch(HookedClass& compute) {
-    if (!compute.original || compute.vtable.count <= DispatchSlot)
+    if (!compute.original || compute.vtable.count <= CountArgsSlot)
       return;
 
     g_dispatch = reinterpret_cast<DispatchFn>(compute.original[DispatchSlot]);
+    patchSlot(compute, DispatchSlot, reinterpret_cast<void*>(&dispatchHook));
 
-    if (patchSlot(compute, DispatchSlot, reinterpret_cast<void*>(&dispatchHook)))
-      log("typed hooks: Compute vf29 (dispatch)");
+    const std::pair<uint32_t, ComputeFn> hooks[] = { { SrvSlot, &srvHook }, { UavSlot, &uavHook }, { IndirectSlot, &indirectHook },
+      { CountSlot, &countHook<CountSlot, 0x38> }, { CountArgsSlot, &countHook<CountArgsSlot, 0x18> } };
+
+    for (auto [slot, hook] : hooks) {
+      g_compute[slot] = reinterpret_cast<ComputeFn>(compute.original[slot]);
+      patchSlot(compute, slot, reinterpret_cast<void*>(hook));
+    }
+
+    log("typed hooks: Compute vf29 / vf30 (dispatch), vf18 / vf19 (structured buffers), vf31 / vf32 (append counters)");
   }
 
 

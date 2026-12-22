@@ -106,6 +106,31 @@ namespace nier {
   inline constexpr GUID DxWrittenId = { 0x2f0c9a51, 0x7d1e, 0x4b36, { 0xa4, 0x18, 0x3e, 0x92, 0x6b, 0xd0, 0x57, 0xc3 } };
   inline bool dx12Written(ID3D12Resource* r) { UINT size = 0; return SUCCEEDED(r->GetPrivateData(DxWrittenId, &size, nullptr)) && size; }
   inline void dx12MarkWritten(ID3D12Resource* r) { if (!dx12Written(r)) r->SetPrivateData(DxWrittenId, 1u, "w"); }
+  // D3D11 hides the counter of an append / counter buffer; D3D12 wants a buffer for it. It hangs on the copy and dies
+  // with it. Null when there is none and `make` is null
+  inline constexpr GUID DxCounterId = { 0x8e4d1b07, 0x35c2, 0x4f9a, { 0x9b, 0x60, 0xd4, 0x1f, 0x28, 0x7a, 0xe5, 0x3c } };
+  inline Microsoft::WRL::ComPtr<ID3D12Resource> dx12Counter(ID3D12Resource* r, ID3D12Device* make = nullptr) {
+    Microsoft::WRL::ComPtr<ID3D12Resource> c;
+    UINT size = sizeof(void*);
+
+    if (SUCCEEDED(r->GetPrivateData(DxCounterId, &size, c.GetAddressOf())) || !make)
+      return c;
+
+    D3D12_HEAP_PROPERTIES heap = { };
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC d = { };
+    d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    d.Width = sizeof(uint32_t);
+    d.Height = d.DepthOrArraySize = d.MipLevels = 1u;
+    d.SampleDesc.Count = 1u;
+    d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+    if (SUCCEEDED(make->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&c))))
+      r->SetPrivateDataInterface(DxCounterId, c.Get());
+
+    return c;
+  }
   inline DxFind dx12Filled(const DxCopy& c) {
     return c.size && (c.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && !dx12Written(c.resource.Get()) ? DxFind::Stale : DxFind::Ok;
   }

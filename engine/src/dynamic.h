@@ -20,6 +20,8 @@ namespace nier {
   // Maps hand the game our own memory (DXVK's mapping may be write-combined, slow to read back): at unmap it goes to
   // DXVK and to DX12 (VB / IB: written pages to the ring; textures: mip 0 as a one-mip DDS mirror).
   void hookDynamic(HookedClass& device, HookedClass& context);
+  // A Hw structured buffer the CPU just filled (before the game uploads it, which clears its ready flag) -> the ring
+  void dynamicStructured(const void* buffer);
 
   void reportDynamic(uint32_t seconds);
 

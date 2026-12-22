@@ -181,21 +181,15 @@ namespace nier {
 
       DxCopy copy;
 
-      switch (dx12FindCopy(k.kind, k.key, copy)) {
-        case DxFind::Ok:    f = { ROk, copy.flags, copy.resource.Get(), copy.offset, copy.size }; break;
-        case DxFind::Stale:
-          if (compute && copy.resource) {
-            f = { ROk, copy.flags, copy.resource.Get(), copy.offset, copy.size };
-            return k.ring;   // not kept: a draw must still see it as not written
-          }
+      DxFind found = dx12FindCopy(k.kind, k.key, copy);
 
-          f.r = RStale;
-          break;
-        default:            f.r = RNoCopy; break;
-      }
+      if (found == DxFind::Ok || (found == DxFind::Stale && compute && copy.resource))
+        f = { ROk, copy.flags, copy.resource.Get(), copy.offset, copy.size };
+      else
+        f.r = found == DxFind::Stale ? RStale : RNoCopy;
 
-      // A miss is not kept: the copy may come later in the frame
-      if (it == g_found.end() && (k.ring || f.r == ROk)) {
+      // A miss is not kept: the copy may come later in the frame. Nor is an unwritten one: a draw must still see that
+      if (it == g_found.end() && (k.ring || found == DxFind::Ok)) {
         k.found = f;
         g_found.emplace(obj, k);
       }
@@ -293,7 +287,7 @@ namespace nier {
     }
 
     // A compute UAV on our GPU copy of its resource (D3D11 and D3D12 UAV descs share their dimension values and
-    // fields); append / counter buffers need a counter resource: not handled
+    // fields). An append / counter view gets the counter kept with the copy (dx12Counter)
     Result writeUav(ID3D12Device* device, const void* obj, D3D12_CPU_DESCRIPTOR_HANDLE dst, ID3D12Resource*& written) {
       written = nullptr;
 
@@ -319,16 +313,15 @@ namespace nier {
         return RBadView;
       }
 
+      ComPtr<ID3D12Resource> counter;
       D3D12_UNORDERED_ACCESS_VIEW_DESC d = { };
       d.Format = vd.Format;
       d.ViewDimension = D3D12_UAV_DIMENSION(vd.ViewDimension);
 
       switch (vd.ViewDimension) {
         case D3D11_UAV_DIMENSION_BUFFER: {
-          if (vd.Buffer.Flags & (D3D11_BUFFER_UAV_FLAG_APPEND | D3D11_BUFFER_UAV_FLAG_COUNTER)) {
-            nullUav(device, dst);
-            return RBadView;
-          }
+          if (vd.Buffer.Flags & (D3D11_BUFFER_UAV_FLAG_APPEND | D3D11_BUFFER_UAV_FLAG_COUNTER))
+            counter = dx12Counter(copy.resource.Get(), device);
 
           d.Buffer.FirstElement = vd.Buffer.FirstElement;
           d.Buffer.NumElements = vd.Buffer.NumElements;
@@ -369,7 +362,7 @@ namespace nier {
           return RBadView;
       }
 
-      device->CreateUnorderedAccessView(copy.resource.Get(), nullptr, &d, dst);
+      device->CreateUnorderedAccessView(copy.resource.Get(), counter.Get(), &d, dst);
       written = copy.resource.Get();
       return ROk;
     }
