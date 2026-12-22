@@ -172,7 +172,8 @@ namespace nier {
       return MissReadQueued;
     }
 
-    // g_lock held: what a texture made outside the hooks holds now, onto our new copy of it (one wait for the game's GPU)
+    // g_lock held: what a texture without a DX12 copy holds now, onto our new copy of it (one wait for the game's GPU).
+    // Also render targets: Enlighten's light maps may be made as such, and only the CPU writes them
     void fillTexture(ID3D11Resource* res) {
       ComPtr<ID3D11Texture2D> tex, staging;
       D3D11_TEXTURE2D_DESC td;
@@ -182,10 +183,11 @@ namespace nier {
 
       tex->GetDesc(&td);
 
-      if (td.SampleDesc.Count != 1u || (td.BindFlags & ~UINT(D3D11_BIND_SHADER_RESOURCE)))
-        return;                                   // written on the GPU: our own draws fill it
-
       watchTextureUpdates(g_d3d);
+
+      if (td.SampleDesc.Count != 1u || (td.BindFlags & D3D11_BIND_DEPTH_STENCIL))
+        return;                                   // cannot be copied like this; our own draws fill it
+
       td.Usage = D3D11_USAGE_STAGING;
       td.BindFlags = td.MiscFlags = 0u;
       td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;

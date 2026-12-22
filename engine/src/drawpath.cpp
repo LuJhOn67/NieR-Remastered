@@ -1045,7 +1045,7 @@ namespace nier {
     D3D12_RESOURCE_DESC rd = d->GetDesc();
 
     // The states of a plain copy are not tracked: only safe before its first use
-    if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || (!fresh && homeOf(d) == D3D12_RESOURCE_STATE_COMMON))
+    if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || (!fresh && !rd.Flags))
       return;
 
     const UINT mip = sub % rd.MipLevels, x = box ? box->left : 0u, y = box ? box->top : 0u;
@@ -1103,7 +1103,7 @@ namespace nier {
     sl.PlacedFootprint = fp;
 
     if (static std::atomic<uint32_t> logged; !fresh && logged++ < 8u)
-      log("dx12: the CPU changed %llux%u of a texture made outside the hooks (format %u, subresource %u)",
+      log("dx12: the CPU changed %llux%u of a texture we copied (format %u, subresource %u)",
         static_cast<unsigned long long>(rd.Width), rd.Height, uint32_t(rd.Format), sub);
 
     moveTo(frame.list, d, D3D12_RESOURCE_STATE_COPY_DEST);
