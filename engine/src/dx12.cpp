@@ -455,66 +455,6 @@ namespace nier {
       }
     }
 
-    // One root signature for every game shader: per stage a CBV table, an SRV / UAV table and a sampler table (RootTable),
-    // sized like the Hw state cache (14 constant buffers, 32 textures, 16 samplers per stage)
-    bool createRootSignature() {
-      auto range = [](D3D12_DESCRIPTOR_RANGE_TYPE type, UINT count) {
-        D3D12_DESCRIPTOR_RANGE r = { };
-        r.RangeType = type;
-        r.NumDescriptors = count;
-        r.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
-        return r;
-      };
-
-      D3D12_DESCRIPTOR_RANGE cbvs[] = { range(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 14) };
-      D3D12_DESCRIPTOR_RANGE srvs[] = { range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 32), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 8) };
-      D3D12_DESCRIPTOR_RANGE samplers[] = { range(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 16) };
-
-      D3D12_ROOT_PARAMETER params[2u * RootTables] = { };
-      auto table = [](D3D12_ROOT_PARAMETER& p, const D3D12_DESCRIPTOR_RANGE* r, UINT n, D3D12_SHADER_VISIBILITY v) {
-        p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        p.DescriptorTable.NumDescriptorRanges = n;
-        p.DescriptorTable.pDescriptorRanges = r;
-        p.ShaderVisibility = v;
-      };
-      auto stage = [&](D3D12_ROOT_PARAMETER* p, D3D12_SHADER_VISIBILITY v) {
-        table(p[RootCbvs], cbvs, 1, v);
-        table(p[RootSrvs], srvs, 2, v);
-        table(p[RootSamplers], samplers, 1, v);
-      };
-      stage(params, D3D12_SHADER_VISIBILITY_VERTEX);
-      stage(params + RootTables, D3D12_SHADER_VISIBILITY_PIXEL);
-
-      D3D12_ROOT_SIGNATURE_DESC desc = { };
-      desc.NumParameters = 2u * RootTables;
-      desc.pParameters = params;
-      desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
-
-      ComPtr<ID3DBlob> blob, error;
-
-      if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error))
-       || FAILED(g_device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&g_rootSignature)))) {
-        log("dx12: root signature FAILED%s%s", error ? ": " : "", error ? static_cast<const char*>(error->GetBufferPointer()) : "");
-        return false;
-      }
-
-      D3D12_ROOT_PARAMETER cs[RootTables] = { };
-      stage(cs, D3D12_SHADER_VISIBILITY_ALL);
-      desc.NumParameters = RootTables;
-      desc.pParameters = cs;
-      desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
-      blob.Reset();
-      error.Reset();
-
-      if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error))
-       || FAILED(g_device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&g_computeRoot))))
-        log("dx12: compute root signature FAILED%s%s", error ? ": " : "", error ? static_cast<const char*>(error->GetBufferPointer()) : "");
-      else
-        g_computeRootReady = true;
-
-      return true;
-    }
-
     // Why a PSO failed, from the shaders' signatures: VS inputs the layout lacks, PS inputs no VS output matches
     // (D3D12 checks this linkage when it builds the PSO; D3D11 / DXVK let it through)
     void logLinkage(const PipelineJob& job, const std::vector<D3D12_INPUT_ELEMENT_DESC>& layout) {
@@ -736,7 +676,10 @@ namespace nier {
         return;
       }
 
-      bool pipelines = createRootSignature();
+      g_rootSignature = tablesRootSignature(g_device.Get(), false);
+      g_computeRoot = tablesRootSignature(g_device.Get(), true);
+      g_computeRootReady = g_computeRoot != nullptr;
+      bool pipelines = g_rootSignature != nullptr;
       createRing();
 
       for (;;) {

@@ -1,10 +1,13 @@
 // The descriptor tables against a software D3D11 / D3D12 device, with made-up copies instead of the game's
 #undef NDEBUG
 #include <cassert>
+#include <cmath>
+#include <cstring>
 #include <map>
 
 #include <d3d11.h>
 #include <d3d12.h>
+#include <d3dcompiler.h>
 #include <wrl/client.h>
 
 #include "../src/bindings.h"
@@ -51,6 +54,191 @@ namespace nier {
     return DxFind::Ok;
   }
 
+}
+
+// Draws one pixel with the engine's root signature and tables. The shaders read slot 1 of everything, slot 0 holds wrong
+// values: a descriptor in the wrong slot, table or stage changes the pixel
+static void testTableContents(ID3D12Device* device, ID3D11Device* d3d11) {
+  using namespace nier;
+  const char* hlsl =
+    "cbuffer C : register(b1) { float4 value; };"
+    "Texture2D<float4> tex : register(t1);"
+    "SamplerState smp : register(s1);"
+    "struct V { float4 pos : SV_Position; float2 v : V; };"
+    "V vs(uint id : SV_VertexID) {"
+    "  V o; o.pos = float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, 0, 1); o.v = float2(value.x, tex.Load(int3(0, 0, 0)).x); return o; }"
+    "float4 ps(V i) : SV_Target { return float4(i.v, value.x + tex.Load(int3(0, 0, 0)).x, tex.SampleLevel(smp, float2(5, 5), 0).x); }";
+  ComPtr<ID3DBlob> vsCode, psCode;
+  assert(SUCCEEDED(D3DCompile(hlsl, std::strlen(hlsl), nullptr, nullptr, nullptr, "vs", "vs_5_0", 0, 0, &vsCode, nullptr)));
+  assert(SUCCEEDED(D3DCompile(hlsl, std::strlen(hlsl), nullptr, nullptr, nullptr, "ps", "ps_5_0", 0, 0, &psCode, nullptr)));
+
+  auto root = tablesRootSignature(device, false);
+  assert(root && tablesRootSignature(device, true));
+
+  constexpr DXGI_FORMAT Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+  D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = { };
+  pd.pRootSignature = root.Get();
+  pd.VS = { vsCode->GetBufferPointer(), vsCode->GetBufferSize() };
+  pd.PS = { psCode->GetBufferPointer(), psCode->GetBufferSize() };
+  pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+  pd.SampleMask = ~0u;
+  pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+  pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+  pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+  pd.NumRenderTargets = 1u;
+  pd.RTVFormats[0] = Format;
+  pd.SampleDesc.Count = 1u;
+  ComPtr<ID3D12PipelineState> pso;
+  assert(SUCCEEDED(device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso))));
+
+  ComPtr<ID3D12CommandQueue> queue;
+  ComPtr<ID3D12CommandAllocator> allocator;
+  ComPtr<ID3D12GraphicsCommandList> list;
+  ComPtr<ID3D12Fence> fence;
+  D3D12_COMMAND_QUEUE_DESC qd = { };
+  assert(SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))));
+  assert(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))));
+  assert(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list))));
+  assert(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
+
+  // 1x1 textures of one value each, by clearing them; number 0 is the target
+  const float texels[] = { 0.0f, 100.0f, 4.0f, 200.0f, 16.0f };
+  ComPtr<ID3D12Resource> textures[5];
+  ComPtr<ID3D12DescriptorHeap> rtvs;
+  D3D12_DESCRIPTOR_HEAP_DESC hd = { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 5u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u };
+  assert(SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvs))));
+  const D3D12_CPU_DESCRIPTOR_HANDLE target = rtvs->GetCPUDescriptorHandleForHeapStart();
+
+  auto barrier = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES to) {
+    D3D12_RESOURCE_BARRIER rb = { };
+    rb.Transition = { res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET, to };
+    list->ResourceBarrier(1, &rb);
+  };
+
+  for (UINT i = 0; i < 5u; i++) {
+    D3D12_HEAP_PROPERTIES hp = { };
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC rd = { };
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    rd.Width = rd.Height = 1u;
+    rd.DepthOrArraySize = rd.MipLevels = 1u;
+    rd.Format = Format;
+    rd.SampleDesc.Count = 1u;
+    rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    assert(SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&textures[i]))));
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv = { target.ptr + SIZE_T(i) * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) };
+    device->CreateRenderTargetView(textures[i].Get(), nullptr, rtv);
+    const float color[] = { texels[i], texels[i], texels[i], texels[i] };
+    list->ClearRenderTargetView(rtv, color, 0, nullptr);
+
+    if (i)
+      barrier(textures[i].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  }
+
+  auto buffer = [&](D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state) {
+    D3D12_HEAP_PROPERTIES hp = { };
+    hp.Type = type;
+    D3D12_RESOURCE_DESC rd = { };
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = 1024u;
+    rd.Height = rd.DepthOrArraySize = rd.MipLevels = 1u;
+    rd.SampleDesc.Count = 1u;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ComPtr<ID3D12Resource> res;
+    assert(SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr, IID_PPV_ARGS(&res))));
+    return res;
+  };
+
+  // Constant buffers at 256-byte steps of one buffer: wrong, VS, wrong, PS
+  const float values[] = { 300.0f, 2.0f, 400.0f, 8.0f };
+  auto upload = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+  auto readback = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+  uint8_t* mapped = nullptr;
+  assert(SUCCEEDED(upload->Map(0, nullptr, reinterpret_cast<void**>(&mapped))));
+  int cbs[4] = { };
+  ComPtr<ID3D11ShaderResourceView> views[4];
+
+  for (uint32_t i = 0; i < 4u; i++) {
+    std::memcpy(mapped + 256u * i, &values[i], sizeof(float));
+    g_kinds[&cbs[i]] = BindKind::DynamicCB;
+    DxCopy& cb = g_copies[&cbs[i]];
+    cb.resource = upload;
+    cb.offset = 256u * i;
+    cb.size = 256u;
+
+    D3D11_TEXTURE2D_DESC td = { 1u, 1u, 1u, 1u, Format, { 1u, 0u }, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0u, 0u };
+    ComPtr<ID3D11Texture2D> tex;
+    assert(SUCCEEDED(d3d11->CreateTexture2D(&td, nullptr, &tex)) && SUCCEEDED(d3d11->CreateShaderResourceView(tex.Get(), nullptr, &views[i])));
+    g_kinds[views[i].Get()] = BindKind::Texture;
+    g_copies[views[i].Get()].resource = textures[i + 1u];
+  }
+
+  // Slot 0 clamps to the texel, slot 1 gives its border colour (1) outside the texture
+  D3D11_SAMPLER_DESC sd = { };
+  sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+  sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+  sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+  sd.MaxLOD = D3D11_FLOAT32_MAX;
+  ComPtr<ID3D11SamplerState> clamp, border;
+  assert(SUCCEEDED(d3d11->CreateSamplerState(&sd, &clamp)));
+  sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_BORDER;
+  sd.BorderColor[0] = sd.BorderColor[1] = sd.BorderColor[2] = sd.BorderColor[3] = 1.0f;
+  assert(SUCCEEDED(d3d11->CreateSamplerState(&sd, &border)));
+
+  tablesBegin();
+  TableHandles tables[2];
+
+  for (uint32_t s = 0; s < 2u; s++) {
+    StageBindings b;
+    b.cbUsed = b.samplerUsed = 3u;
+    b.srvUsed = 3u;
+    b.uavUsed = 0u;
+    b.cb[0] = &cbs[2u * s];
+    b.cb[1] = &cbs[2u * s + 1u];
+    b.srv[0] = views[2u * s].Get();
+    b.srv[1] = views[2u * s + 1u].Get();
+    b.sampler[0] = clamp.Get();
+    b.sampler[1] = border.Get();
+    tables[s] = tablesDraw(s, b);
+    assert(tables[s].ok);
+  }
+
+  ID3D12DescriptorHeap* heaps[2];
+  tablesHeaps(heaps[0], heaps[1]);
+  list->SetDescriptorHeaps(2, heaps);
+  list->SetGraphicsRootSignature(root.Get());
+  list->SetPipelineState(pso.Get());
+
+  for (uint32_t i = 0; i < 2u * RootTables; i++)
+    list->SetGraphicsRootDescriptorTable(i, tables[i / RootTables].table[i % RootTables]);
+
+  D3D12_VIEWPORT viewport = { 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f };
+  D3D12_RECT scissor = { 0, 0, 1, 1 };
+  list->RSSetViewports(1, &viewport);
+  list->RSSetScissorRects(1, &scissor);
+  list->OMSetRenderTargets(1, &target, FALSE, nullptr);
+  list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  list->DrawInstanced(3, 1, 0, 0);
+  barrier(textures[0].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+
+  D3D12_TEXTURE_COPY_LOCATION from = { textures[0].Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+  D3D12_TEXTURE_COPY_LOCATION to = { readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
+  to.PlacedFootprint.Footprint = { Format, 1u, 1u, 1u, 256u };
+  list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+  assert(SUCCEEDED(list->Close()));
+  ID3D12CommandList* lists[] = { list.Get() };
+  queue->ExecuteCommandLists(1, lists);
+  assert(SUCCEEDED(queue->Signal(fence.Get(), 1)) && SUCCEEDED(fence->SetEventOnCompletion(1, nullptr)));
+
+  const float* pixel = nullptr;
+  assert(SUCCEEDED(readback->Map(0, nullptr, reinterpret_cast<void**>(const_cast<float**>(&pixel)))));
+  const float want[] = { 2.0f, 4.0f, 8.0f + 16.0f, 1.0f };   // VS buffer, VS texture, PS buffer + texture, PS sampler
+
+  for (int i = 0; i < 4; i++)
+    assert(std::fabs(pixel[i] - want[i]) < 0.001f);
+
+  g_copies.clear();
+  g_kinds.clear();
 }
 
 void testTables(ID3D12Device* device, IDXGIAdapter* warp) {
@@ -160,4 +348,5 @@ void testTables(ID3D12Device* device, IDXGIAdapter* warp) {
 
   g_copies.clear();
   g_kinds.clear();
+  testTableContents(device, d3d11.Get());
 }

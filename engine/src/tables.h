@@ -5,6 +5,7 @@
 #include <vector>
 
 #include <d3d12.h>
+#include <wrl/client.h>
 
 namespace nier {
 
@@ -39,6 +40,9 @@ namespace nier {
     ID3D12Resource*             writes[8];
     uint32_t                    writeCount = 0;
   };
+
+  // The root signature every game shader gets (graphics: VS and PS tables, or compute), null if it failed. Any thread
+  Microsoft::WRL::ComPtr<ID3D12RootSignature> tablesRootSignature(ID3D12Device* device, bool compute);
 
   void tablesBegin();   // the next part of the descriptor heap (a third of it)
   TableHandles tablesDraw(uint32_t stage, const StageBindings& b, bool sample = false);   // sample: time this call (the report scales)

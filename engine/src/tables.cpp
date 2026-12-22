@@ -451,6 +451,56 @@ namespace nier {
   }
 
 
+  ComPtr<ID3D12RootSignature> tablesRootSignature(ID3D12Device* device, bool compute) {
+    auto range = [](D3D12_DESCRIPTOR_RANGE_TYPE type, UINT count) {
+      D3D12_DESCRIPTOR_RANGE r = { };
+      r.RangeType = type;
+      r.NumDescriptors = count;
+      r.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+      return r;
+    };
+    D3D12_DESCRIPTOR_RANGE cbvs[] = { range(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, TableCbv) };
+    D3D12_DESCRIPTOR_RANGE srvs[] = { range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, TableSrv), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, TableUav) };
+    D3D12_DESCRIPTOR_RANGE samplers[] = { range(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, TableSamplers) };
+
+    D3D12_ROOT_PARAMETER params[2u * RootTables] = { };
+    auto stage = [&](D3D12_ROOT_PARAMETER* p, D3D12_SHADER_VISIBILITY v) {
+      auto table = [&](RootTable t, const D3D12_DESCRIPTOR_RANGE* r, UINT n) {
+        p[t].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        p[t].DescriptorTable = { n, r };
+        p[t].ShaderVisibility = v;
+      };
+      table(RootCbvs, cbvs, 1);
+      // No UAVs for the VS: below binding tier 3 they would have to be written, and tier 1 allows 8 over all stages
+      table(RootSrvs, srvs, v == D3D12_SHADER_VISIBILITY_VERTEX ? 1u : 2u);
+      table(RootSamplers, samplers, 1);
+    };
+
+    D3D12_ROOT_SIGNATURE_DESC desc = { };
+    desc.pParameters = params;
+
+    if (compute) {
+      stage(params, D3D12_SHADER_VISIBILITY_ALL);
+      desc.NumParameters = RootTables;
+    } else {
+      stage(params, D3D12_SHADER_VISIBILITY_VERTEX);
+      stage(params + RootTables, D3D12_SHADER_VISIBILITY_PIXEL);
+      desc.NumParameters = 2u * RootTables;
+      desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+    }
+
+    ComPtr<ID3DBlob> blob, error;
+    ComPtr<ID3D12RootSignature> root;
+
+    if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error))
+     || FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root))))
+      log("dx12: %s root signature FAILED%s%s", compute ? "compute" : "graphics", error ? ": " : "",
+        error ? static_cast<const char*>(error->GetBufferPointer()) : "");
+
+    return root;
+  }
+
+
   void tablesBegin() {
     static UINT part = 0;   // counts our frames, not the game's: its number can jump and land on a part still in use
     g_cbvTables.clear();
