@@ -77,7 +77,7 @@ namespace nier {
 
     // A compared target, copied on both sides: one of the first MaxCompared depth views drawn (scene depth, shadow
     // cascades) when its pass ends, or a colour target (dsv null) when the frame ends
-    constexpr size_t MaxCompared = 4u, MaxColors = 16u;
+    constexpr size_t MaxCompared = 4u, MaxColors = 32u;
 
     struct Compare {
       ComPtr<ID3D11Resource>  game;
@@ -94,7 +94,7 @@ namespace nier {
       D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = { };
       uint64_t                fence = 0;        // our frame that holds the copy
       const char*             endedBy = "the end of the census frame";
-      std::vector<uint8_t>    gameBytes;        // width * 4 bytes per row, once the game's copy is read
+      std::vector<uint8_t>    gameBytes;        // rows without padding, once the game's copy is read
       bool                    read = false;
     };
     std::vector<Compare> g_cmps, g_colors;   // g_colors: in the order the frame first draws on them
@@ -480,7 +480,7 @@ namespace nier {
       c.captured = true;
       c.endedBy = endedBy;
 
-      if (!fourBytes(c.format) && !colorLayout(c.format))
+      if (c.dsv ? !fourBytes(c.format) : !texelLayout(c.format))
         return;
 
       D3D12_RESOURCE_DESC rd = c.ours->GetDesc();
@@ -626,22 +626,31 @@ namespace nier {
       }
     }
 
-    void compareColor(const Compare& c, const uint8_t* ours, const ColorLayout& layout) {
-      uint64_t pixels = uint64_t(c.width) * c.height, same = 0, gameLit = 0, oursLit = 0;
+    void compareColor(const Compare& c, const uint8_t* ours, const TexelLayout& layout) {
+      uint64_t pixels = uint64_t(c.width) * c.height, same = 0, gameLit = 0, oursLit = 0, darker = 0;
       UINT x0 = c.width, y0 = c.height, x1 = 0, y1 = 0;
+      double sumGame[3] = { }, sumOurs[3] = { };   // over the differing pixels: which way the whole picture is off
+      const float black[3] = { };
 
       for (UINT y = 0; y < c.height; y++) {
         for (UINT x = 0; x < c.width; x++) {
-          uint32_t a, b;
-          std::memcpy(&a, c.gameBytes.data() + (size_t(y) * c.width + x) * 4u, 4);
-          std::memcpy(&b, ours + size_t(y) * c.footprint.Footprint.RowPitch + x * 4u, 4);
-          gameLit += !isBlack(a, layout);
-          oursLit += !isBlack(b, layout);
+          float a[3], b[3];
+          readTexel(c.gameBytes.data() + (size_t(y) * c.width + x) * layout.bytes, layout, a);
+          readTexel(ours + size_t(y) * c.footprint.Footprint.RowPitch + size_t(x) * layout.bytes, layout, b);
+          gameLit += !sameTexel(a, black, layout);
+          oursLit += !sameTexel(b, black, layout);
 
-          if (sameColor(a, b, layout)) {
+          if (sameTexel(a, b, layout)) {
             same++;
-          } else {
-            x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y);
+            continue;
+          }
+
+          x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y);
+          darker += b[0] + b[1] + b[2] < a[0] + a[1] + a[2];
+
+          for (int k = 0; k < 3; k++) {
+            sumGame[k] += std::isfinite(a[k]) ? a[k] : 0.0f;
+            sumOurs[k] += std::isfinite(b[k]) ? b[k] : 0.0f;
           }
         }
       }
@@ -650,14 +659,18 @@ namespace nier {
         uint32_t(c.format), c.draws, 100.0 * double(same) / double(pixels), 100.0 * double(gameLit) / double(pixels),
         100.0 * double(oursLit) / double(pixels));
 
-      if (same < pixels)
-        log("      differing pixels in x %u-%u, y %u-%u", x0, x1, y0, y1);
+      if (same < pixels) {
+        double n = double(pixels - same);
+        log("      differing pixels in x %u-%u, y %u-%u; their mean: game %.4g %.4g %.4g, ours %.4g %.4g %.4g; ours darker in %.1f%%",
+          x0, x1, y0, y1, sumGame[0] / n, sumGame[1] / n, sumGame[2] / n, sumOurs[0] / n, sumOurs[1] / n, sumOurs[2] / n,
+          100.0 * double(darker) / n);
+      }
     }
 
     // One compared target: both copies are in, count the pixels that match
     void compare(Compare& c) {
       const auto& game = c.gameBytes;
-      const ColorLayout* color = c.dsv ? nullptr : colorLayout(c.format);
+      const TexelLayout* color = c.dsv ? nullptr : texelLayout(c.format);
 
       if ((c.dsv ? !fourBytes(c.format) : !color) || game.empty() || !c.readback) {
         log("    target %ux%u format %u, %u samples, %u draws: NOT compared (format, samples or copy failed)", c.width, c.height,
@@ -1437,11 +1450,11 @@ namespace nier {
       c.read = true;
 
       if (SUCCEEDED(hr)) {
-        c.gameBytes.resize(size_t(c.width) * c.height * 4u);
+        const size_t row = size_t(c.width) * (c.dsv ? 4u : texelLayout(c.format)->bytes);   // capture() let no other format in
+        c.gameBytes.resize(row * c.height);
 
         for (UINT y = 0; y < c.height; y++)
-          std::memcpy(c.gameBytes.data() + size_t(y) * c.width * 4u, static_cast<const uint8_t*>(m.pData) + size_t(y) * m.RowPitch,
-            size_t(c.width) * 4u);
+          std::memcpy(c.gameBytes.data() + y * row, static_cast<const uint8_t*>(m.pData) + size_t(y) * m.RowPitch, row);
 
         d3d->Unmap(c.staging.Get(), 0);
       }

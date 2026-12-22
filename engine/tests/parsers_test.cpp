@@ -297,12 +297,26 @@ int main() {
   assert(raw->Release() == 0);                      // ours was the last reference
 
   // Colour comparison: each channel on its own, small steps pass, alpha does not count
-  const ColorLayout& rgba8 = *colorLayout(DXGI_FORMAT_R8G8B8A8_UNORM);
-  const ColorLayout& hdr = *colorLayout(DXGI_FORMAT_R11G11B10_FLOAT);
-  assert(sameColor(0xFF102030u, 0x00112231u, rgba8) && !sameColor(0xFF102030u, 0xFF102330u, rgba8) && !sameColor(0x000100u, 0x0000FFu, rgba8));
-  assert(sameColor(0x3C0u, 0x3C2u, hdr) && !sameColor(0x3C0u, 0x3C3u, hdr));                       // red, 1.0 and up
-  assert(sameColor(0x1E0u << 22, 0x1E1u << 22, hdr) && !sameColor(0x1E0u << 22, 0x1E2u << 22, hdr));   // blue
-  assert(isBlack(0xFF000000u, rgba8) && !isBlack(0x00100000u, rgba8) && !colorLayout(DXGI_FORMAT_R16G16B16A16_FLOAT));
+  auto same = [](DXGI_FORMAT f, uint64_t x, uint64_t y) {
+    const TexelLayout& l = *texelLayout(f);
+    float a[3], b[3];
+    readTexel(reinterpret_cast<const uint8_t*>(&x), l, a);
+    readTexel(reinterpret_cast<const uint8_t*>(&y), l, b);
+    return sameTexel(a, b, l);
+  };
+  constexpr auto rgba8 = DXGI_FORMAT_R8G8B8A8_UNORM, hdr = DXGI_FORMAT_R11G11B10_FLOAT, half4 = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  assert(same(rgba8, 0xFF102030u, 0x00112231u) && !same(rgba8, 0xFF102030u, 0xFF102330u) && !same(rgba8, 0x000100u, 0x0000FFu));
+  assert(same(hdr, 0x3C0u, 0x3C2u) && !same(hdr, 0x3C0u, 0x3C3u));                       // red, 1.0 and up
+  assert(same(hdr, 0x1E0u << 22, 0x1E1u << 22) && !same(hdr, 0x1E0u << 22, 0x1E2u << 22));   // blue
+  assert(same(half4, 0x3C0000003C00ull, 0xFFFF3C0000003C00ull) && !same(half4, 0x3C0000003C00ull, 0x380000003C00ull)
+    && !same(half4, 0x3C00u, 0xBC00u) && !same(half4, 0x7E00u, 0x3C00u) && same(half4, 0x7E00u, 0x7E01u));   // alpha, blue, sign, NaN
+  assert(same(DXGI_FORMAT_R8_UNORM, 0xFF80u, 0x0081u) && !same(DXGI_FORMAT_R8_UNORM, 0x80u, 0x90u));
+  assert(same(DXGI_FORMAT_R16_FLOAT, 0xFFFF3C00u, 0x3C01u) && !same(DXGI_FORMAT_R16G16_FLOAT, 0xFFFF3C00u, 0x3C01u));
+  assert(!same(DXGI_FORMAT_R32_FLOAT, 0x3F800000u, 0x3F900000u) && !texelLayout(DXGI_FORMAT_D32_FLOAT));
+  float rgb[3];
+  const uint32_t oneTwoHalf = 0x3C0u | 0x400u << 11 | 0x1C0u << 22;
+  readTexel(reinterpret_cast<const uint8_t*>(&oneTwoHalf), *texelLayout(hdr), rgb);
+  assert(rgb[0] == 1.0f && rgb[1] == 2.0f && rgb[2] == 0.5f);
 
   testTables(device.Get(), warp.Get());
   testShaders();
