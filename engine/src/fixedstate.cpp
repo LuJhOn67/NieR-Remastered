@@ -13,7 +13,7 @@ namespace nier {
   namespace {
 
     // Context slots that change render targets or fixed-function state without going through the state cache
-    constexpr uint32_t WatchedSlots[] = { 18u, 33u, 38u, 39u, 40u };
+    constexpr uint32_t WatchedSlots[] = { 16u, 33u, 38u, 39u, 40u };
 
     const uint64_t*                      g_counts = nullptr;
     std::mutex                           g_lock;

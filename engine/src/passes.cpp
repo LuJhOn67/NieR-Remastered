@@ -87,7 +87,11 @@ namespace nier {
 
     int __fastcall copyHook(void* context, void* dst, int index, const int* rect, uint8_t flag) {
       bindCensusCopy(context, dst, index, rect);
-      return g_copyOriginal(context, dst, index, rect, flag);
+      // Between different formats the game draws the copy: it binds dst, draws, then binds the old targets again.
+      g_targetChanges.fetch_add(1, std::memory_order_relaxed);
+      int result = g_copyOriginal(context, dst, index, rect, flag);
+      g_targetChanges.fetch_add(1, std::memory_order_relaxed);
+      return result;
     }
 
     int __fastcall clearHook(void* context, const uint32_t* desc) {
