@@ -108,13 +108,22 @@ namespace nier {
     const char* const KindName[size_t(BindKind::Count)] = { "texture", "static", "immutable CB", "dynamic CB (ring)",
       "dynamic VB/IB", "structured (ring)", "GPU resource", "texture copied empty" };
 
+    // g_lock held
+    void enroll(const void* obj, const void* key, BindKind kind) {
+      // Uploads register the same view every time: nothing new, and the caches stay
+      if (auto it = g_objects.find(obj); it != g_objects.end() && it->second.key == key && it->second.kind == kind)
+        return;
+
+      g_objects[obj] = { key, kind };
+      g_copyVersion++;
+      g_byKey.emplace(key, obj);
+    }
+
     // g_lock held. One watcher per resource: a second one on a later view would release the first, which looks like
     // a destruction and unregisters every view of it.
     void remember(const void* obj, ID3D11Resource* res, BindKind kind) {
       bool first = g_byKey.find(res) == g_byKey.end();
-      g_objects[obj] = { res, kind };
-      g_copyVersion++;
-      g_byKey.emplace(res, obj);
+      enroll(obj, res, kind);
 
       if (first)
         watchRelease(res, BindWatchId, [res] { dx12ReleaseBuffer(res); bindUnregisterKey(res); });
@@ -539,9 +548,7 @@ namespace nier {
       return;
 
     std::lock_guard lock(g_lock);
-    g_objects[d3dObject] = { key, kind };
-    g_copyVersion++;
-    g_byKey.emplace(key, d3dObject);
+    enroll(d3dObject, key, kind);
   }
 
 

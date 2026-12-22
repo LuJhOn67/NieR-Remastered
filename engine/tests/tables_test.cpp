@@ -1,4 +1,4 @@
-// The descriptor tables against a software D3D11 / D3D12 device, with made-up copies instead of the game's
+// The descriptor tables and the recorded compute work against a software D3D11 / D3D12 device, with made-up copies instead of the game's
 #undef NDEBUG
 #include <cassert>
 #include <cmath>
@@ -11,7 +11,10 @@
 #include <wrl/client.h>
 
 #include "../src/bindings.h"
+#include "../src/drawpath.h"
 #include "../src/dx12.h"
+#include "../src/fixedstate.h"
+#include "../src/frame.h"
 #include "../src/tables.h"
 
 using Microsoft::WRL::ComPtr;
@@ -20,14 +23,16 @@ namespace {
 
   ID3D12Device* g_device = nullptr;
   std::map<const void*, nier::BindKind> g_kinds;
-  std::map<const void*, nier::DxCopy> g_copies;
+  std::map<const void*, nier::DxCopy> g_copies, g_ring;
+  ComPtr<ID3D12RootSignature> g_csRoot;
+  ComPtr<ID3D12PipelineState> g_csPso;
   int g_lookups = 0;
 
 }
 
 namespace nier {
 
-  // What tables.cpp asks the rest of the engine
+  // What tables.cpp and drawpath.cpp ask the rest of the engine
   ID3D12Device* dx12Device() {
     return g_device;
   }
@@ -43,8 +48,14 @@ namespace nier {
     return true;
   }
 
-  DxFind dx12FindCopy(BindKind, const void* key, DxCopy& copy) {
+  DxFind dx12FindCopy(BindKind kind, const void* key, DxCopy& copy) {
     g_lookups++;
+
+    if (kind == BindKind::DynamicCB && g_ring.count(key)) {
+      copy = g_ring[key];
+      return DxFind::Ok;
+    }
+
     auto it = g_copies.find(key);
 
     if (it == g_copies.end())
@@ -54,6 +65,103 @@ namespace nier {
     return dx12Filled(copy);
   }
 
+  // The ring: one upload buffer per write here, the data not at its start
+  void dx12DynamicWrite(const void* key, const void* data, uint32_t size, uint32_t) {
+    D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_UPLOAD };
+    D3D12_RESOURCE_DESC d = { D3D12_RESOURCE_DIMENSION_BUFFER, 0u, 256u + size, 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN, { 1u, 0u }, D3D12_TEXTURE_LAYOUT_ROW_MAJOR };
+    DxCopy& c = g_ring[key];
+    uint8_t* p = nullptr;
+    assert(SUCCEEDED(g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&c.resource))));
+    assert(SUCCEEDED(c.resource->Map(0, nullptr, reinterpret_cast<void**>(&p))));
+    std::memcpy(p + 256u, data, size);
+    c.offset = 256u;
+    c.size = size;
+  }
+
+  void dx12ReleaseBuffer(const void* key) {
+    frameRetire(g_ring[key].resource);
+    g_ring.erase(key);
+  }
+
+  bool dx12EnsureGpuResource(void* key) { return g_copies.count(key) != 0; }
+  ID3D12RootSignature* dx12ComputeRootSignature() { return g_csRoot.Get(); }
+  ID3D12PipelineState* dx12ComputePipeline(const void*, const std::vector<uint8_t>*) { return g_csPso.Get(); }
+
+  // Draws are not recorded here
+  DxPso dx12FindPipeline(uint64_t, ComPtr<ID3D12PipelineState>*) { return DxPso(); }
+  std::shared_ptr<const FixedState> currentFixedState(void*) { return nullptr; }
+  uint64_t drawStateVersion() { return 0; }
+
+}
+
+// The compute work of a frame through our own command list: args the CPU filled, an indirect dispatch that appends, its
+// counter copied into the args of the next one
+static void testDispatches(ID3D12Device* device, ID3D11Device* d3d11) {
+  using namespace nier;
+  const char* hlsl = "AppendStructuredBuffer<uint> o : register(u1); [numthreads(5, 1, 1)] void main() { o.Append(7); }";
+  ComPtr<ID3DBlob> code;
+  assert(SUCCEEDED(D3DCompile(hlsl, std::strlen(hlsl), nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &code, nullptr)));
+  g_csRoot = tablesRootSignature(device, true);
+  D3D12_COMPUTE_PIPELINE_STATE_DESC pd = { };
+  pd.pRootSignature = g_csRoot.Get();
+  pd.CS = { code->GetBufferPointer(), code->GetBufferSize() };
+  assert(SUCCEEDED(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g_csPso))));
+
+  constexpr uint32_t Bytes = 512u;
+  D3D11_BUFFER_DESC bd = { Bytes, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0u, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4u };
+  D3D12_RESOURCE_DESC rd = { D3D12_RESOURCE_DIMENSION_BUFFER, 0u, Bytes, 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN, { 1u, 0u }, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS };
+  D3D12_HEAP_PROPERTIES gpu = { D3D12_HEAP_TYPE_DEFAULT }, back = { D3D12_HEAP_TYPE_READBACK };
+  ComPtr<ID3D11Buffer> buffers[4];
+  const auto& [list, args, result, lone] = buffers;     // lone: the game's buffer we have no copy of
+
+  for (auto& b : buffers) {
+    assert(SUCCEEDED(d3d11->CreateBuffer(&bd, nullptr, &b)));
+    DxCopy& c = g_copies[b.Get()];
+    c.size = Bytes;
+    c.flags = rd.Flags;
+    assert(SUCCEEDED(device->CreateCommittedResource(&gpu, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&c.resource))));
+  }
+
+  g_copies.erase(lone.Get());
+  D3D11_UNORDERED_ACCESS_VIEW_DESC vd = { DXGI_FORMAT_UNKNOWN, D3D11_UAV_DIMENSION_BUFFER };
+  vd.Buffer = { 0u, Bytes / 4u, D3D11_BUFFER_UAV_FLAG_APPEND };
+  ComPtr<ID3D11UnorderedAccessView> uav;
+  assert(SUCCEEDED(d3d11->CreateUnorderedAccessView(list.Get(), &vd, &uav)));
+  StageBindings b;
+  b.uav[1] = uav.Get();
+  const std::vector<uint8_t> bytecode(1);
+  const uint32_t groups[6] = { 99u, 99u, 99u, 2u, 1u, 1u };
+
+  drawPathBegin(true);
+  TableHandles tables = tablesDraw(2u, b);
+  assert(tables.ok && tables.writeCount == 1u);
+  drawPathFill(args.Get(), groups, sizeof(groups));
+  drawPathCounterSet(list.Get(), 3u);
+  drawPathDispatch(&bytecode, &bytecode, tables, 0u, 0u, 0u, args.Get(), 12u);     // 3 + 2 groups of 5 = 13
+  drawPathDispatch(&bytecode, &bytecode, tables, 0u, 0u, 0u, lone.Get(), 0u);      // args unknown: skipped
+  drawPathCounterCopy(args.Get(), 12u, list.Get());
+  drawPathDispatch(&bytecode, &bytecode, tables, 0u, 0u, 0u, args.Get(), 12u);     // 13 + 13 groups of 5 = 78
+  drawPathDispatch(&bytecode, &bytecode, tables, 1u, 2u, 1u, nullptr, 0u);         // direct: + 10 = 88
+  drawPathCounterCopy(result.Get(), 4u, list.Get());
+  drawPathCounterCopy(result.Get(), Bytes, list.Get());                            // past the end: ignored
+  drawPathEnd(nullptr);
+
+  ComPtr<ID3D12Resource> readback;
+  rd.Flags = D3D12_RESOURCE_FLAG_NONE;
+  assert(SUCCEEDED(device->CreateCommittedResource(&back, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))));
+  frameList().list->CopyResource(readback.Get(), g_copies[result.Get()].resource.Get());
+  uint64_t fence = frameFence();
+  frameNext(device, nullptr, 5);
+
+  for (int i = 0; i < 200 && !frameDone(fence); i++)
+    Sleep(10);
+
+  const uint32_t* got = nullptr;
+  assert(frameDone(fence) && SUCCEEDED(readback->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint32_t**>(&got)))));
+  assert(got[0] == 0u && got[1] == 88u && got[2] == 0u);
+  assert(SUCCEEDED(device->GetDeviceRemovedReason()));
+  g_copies.clear();
 }
 
 // Draws one pixel with the engine's root signature and tables. The shaders read slot 1 of everything, slot 0 holds wrong
@@ -436,4 +544,5 @@ void testTables(ID3D12Device* device, IDXGIAdapter* warp) {
   g_copies.clear();
   g_kinds.clear();
   testTableContents(device, d3d11.Get());
+  testDispatches(device, d3d11.Get());
 }

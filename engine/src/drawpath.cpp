@@ -100,6 +100,7 @@ namespace nier {
     std::vector<Compare> g_cmps, g_colors;   // g_colors: in the order the frame first draws on them
     std::vector<Compare> g_pending;          // of an ended frame, until the game's copies are read
     std::atomic<bool>    g_compareOn{ true };
+    bool                 g_chained = false;   // drawing every frame: only then do colour targets hold what the game's hold
     // The targets, viewport, scissor and references of the last recorded draw, kept while drawStateVersion() stays: most
     // draws change none of them, and reading them back from D3D11 every time costs calls. Drawing every frame only
     struct DrawState {
@@ -764,6 +765,7 @@ namespace nier {
     std::memset(g_skipped, 0, sizeof(g_skipped));
     g_cmps.clear();
     g_colors.clear();
+    g_chained = chained;
     static const uint32_t cuts[4] = { 256u, 512u, 1024u, 0u };   // 1, 16, 128 matched the shadow maps exactly
     g_cutoff = chained ? 0u : cuts[g_censusNo++ % 4u];
     g_lastDsv = nullptr;
@@ -1165,7 +1167,7 @@ namespace nier {
         if (!rt || !copyOf(rt.Get(), st.rt[i]))
           return skip(SkipTarget);
 
-        if (g_compareOn.load(std::memory_order_relaxed))
+        if (g_chained && g_compareOn.load(std::memory_order_relaxed))
           noteColor(rt.Get(), st.rt[i]);
       }
 
