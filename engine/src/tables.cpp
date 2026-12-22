@@ -152,7 +152,9 @@ namespace nier {
     }
 
     // Whether the copy is in the ring, so its place changes with every write
-    bool lookup(const void* obj, Found& f) {
+    // compute: may read a buffer no dispatch wrote yet (zeros). The game fills some from the CPU (particle emission) and
+    // eye adaptation reads last frame's result: waiting for a first write would stop those dispatches for good
+    bool lookup(const void* obj, Found& f, bool compute = false) {
       f = { REmpty, D3D12_RESOURCE_FLAG_NONE, nullptr, 0, 0 };
 
       if (!obj)
@@ -181,7 +183,14 @@ namespace nier {
 
       switch (dx12FindCopy(k.kind, k.key, copy)) {
         case DxFind::Ok:    f = { ROk, copy.flags, copy.resource.Get(), copy.offset, copy.size }; break;
-        case DxFind::Stale: f.r = RStale; break;
+        case DxFind::Stale:
+          if (compute && copy.resource) {
+            f = { ROk, copy.flags, copy.resource.Get(), copy.offset, copy.size };
+            return k.ring;   // not kept: a draw must still see it as not written
+          }
+
+          f.r = RStale;
+          break;
         default:            f.r = RNoCopy; break;
       }
 
@@ -608,7 +617,7 @@ namespace nier {
 
     for (uint32_t m = same ? 0u : srvUsed; m; m &= m - 1u) {
       UINT i = std::countr_zero(m);
-      bool ring = lookup(b.srv[i], srvs[i]);
+      bool ring = lookup(b.srv[i], srvs[i], stage == 2u);
       steady = steady && !ring && (srvs[i].r == ROk || srvs[i].r == REmpty);
       srvKey = slotKey(srvKey, b.srv[i], srvs[i]);
 

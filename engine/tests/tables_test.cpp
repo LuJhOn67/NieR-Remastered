@@ -362,6 +362,9 @@ void testTables(ID3D12Device* device, IDXGIAdapter* warp) {
 
   StageBindings reader = b;
   reader.srv[0] = listSrv.Get();
+  StageBindings feedback;
+  feedback.srv[0] = listSrv.Get();
+  assert(tablesDraw(2u, feedback).ok);   // compute may read it before (last frame's result), without making it readable for draws
   assert(!tablesDraw(1u, reader).ok);
 
   // An output that does not fit (a counter) does not stop the dispatch's other outputs
