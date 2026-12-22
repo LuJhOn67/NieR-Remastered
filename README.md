@@ -111,6 +111,8 @@ It is a preview for developers and **does not change the picture yet**: the game
 
 </details>
 
+9S with one hand raised · [English](.github/remaster-progress-one-hand.gif) · [نسخة 9S بإيد وحدة مرفوعة](.github/remaster-progress-one-hand-ar.gif)
+
 **Full game recompile** (after the remaster: the whole game translated to C and rebuilt, for other platforms such as Android; you bring your own copy of the game)
 
 - Done: the exe decompiled, the rendering layer and the main loop mapped, the main file formats read, and the new renderer (it goes over as it is)
