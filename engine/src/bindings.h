@@ -1,5 +1,6 @@
 #pragma once
 
+#include <d3d11.h>
 #include <cstdint>
 
 #include "hooks.h"
@@ -17,8 +18,8 @@ namespace nier {
     DynamicBuffer,    // dynamic VB / IB: not on DX12 yet (copied per draw in stage 3)
     Structured,       // key = structured buffer impl (dx12DynamicWrite ring versions)
     GpuResource,      // key = ID3D11Resource* (dx12EnsureGpuResource: render targets, depth, compute buffers)
-    EmptyTexture,     // key = ID3D11Resource*: a texture outside the hooks copied empty (filled by a GPU copy, or by the
-                      // CPU through a path not hooked yet: the census keeps counting them so that stays visible)
+    OutsideTexture,   // key = ID3D11Resource*: a texture made outside the Hw hooks (Enlighten's light maps): read back once,
+                      // then bindTextureUpdate keeps it up to date
     Count
   };
 
@@ -27,6 +28,8 @@ namespace nier {
   // What a bound D3D11 object (buffer, view) was registered as; false if nobody registered it
   bool bindFind(const void* d3dObject, const void*& key, BindKind& kind);
   void bindUnregisterKey(const void* key);
+  // Any thread, before the game's UpdateSubresource: the same data onto our copy, if `res` is a texture that has one
+  void bindTextureUpdate(ID3D11Resource* res, UINT sub, const D3D11_BOX* box, const void* data, UINT rowPitch);
 
   // A buffer made with its data by Device vf16 / vf19 / vf28 and mirrored keyed by the ID3D11Buffer itself: registers
   // the buffer and its SRV (may be null); copy and registration go when D3D11 destroys the buffer

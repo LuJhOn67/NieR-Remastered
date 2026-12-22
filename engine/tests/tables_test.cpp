@@ -66,15 +66,15 @@ namespace nier {
   }
 
   // The ring: one upload buffer per write here, the data not at its start
-  void dx12DynamicWrite(const void* key, const void* data, uint32_t size, uint32_t) {
+  void dx12DynamicWrite(const void* key, const void* data, uint32_t size, uint32_t align) {
     D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_UPLOAD };
-    D3D12_RESOURCE_DESC d = { D3D12_RESOURCE_DIMENSION_BUFFER, 0u, 256u + size, 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN, { 1u, 0u }, D3D12_TEXTURE_LAYOUT_ROW_MAJOR };
+    D3D12_RESOURCE_DESC d = { D3D12_RESOURCE_DIMENSION_BUFFER, 0u, std::max(256u, align) + size, 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN, { 1u, 0u }, D3D12_TEXTURE_LAYOUT_ROW_MAJOR };
     DxCopy& c = g_ring[key];
     uint8_t* p = nullptr;
     assert(SUCCEEDED(g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&c.resource))));
     assert(SUCCEEDED(c.resource->Map(0, nullptr, reinterpret_cast<void**>(&p))));
-    std::memcpy(p + 256u, data, size);
-    c.offset = 256u;
+    c.offset = std::max(256u, align);
+    std::memcpy(p + c.offset, data, size);
     c.size = size;
   }
 
@@ -160,6 +160,57 @@ static void testDispatches(ID3D12Device* device, ID3D11Device* d3d11) {
   const uint32_t* got = nullptr;
   assert(frameDone(fence) && SUCCEEDED(readback->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint32_t**>(&got)))));
   assert(got[0] == 0u && got[1] == 88u && got[2] == 0u);
+  assert(SUCCEEDED(device->GetDeviceRemovedReason()));
+  g_copies.clear();
+}
+
+// The CPU's writes into a light map (texture array): all of a big slice, then a box of it. Only that box changes
+static void testTextureUpdate(ID3D12Device* device, ID3D11Device* d3d11) {
+  using namespace nier;
+  constexpr UINT Size = 512u, Bytes = Size * Size * 8u;
+  D3D12_HEAP_PROPERTIES gpu = { D3D12_HEAP_TYPE_DEFAULT }, back = { D3D12_HEAP_TYPE_READBACK };
+  D3D12_RESOURCE_DESC rd = { D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0u, Size, Size, 2u, 1u, DXGI_FORMAT_R16G16B16A16_FLOAT, { 1u, 0u },
+    D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET };
+  D3D11_BUFFER_DESC kd = { 256u, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE };
+  ComPtr<ID3D11Buffer> key;                       // only its address is used
+  assert(SUCCEEDED(d3d11->CreateBuffer(&kd, nullptr, &key)));
+  DxCopy& c = g_copies[key.Get()];
+  c.flags = rd.Flags;
+  assert(SUCCEEDED(device->CreateCommittedResource(&gpu, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&c.resource))));
+
+  std::vector<uint64_t> whole(Size * Size, 1u), part(20u * 4u, 2u);
+  D3D11_BOX box = { 7u, 9u, 0u, 17u, 13u, 1u };   // 10 x 4, rows 20 texels apart in memory
+  drawPathTexture(key.Get(), 1u, nullptr, whole.data(), Size * 8u, true);
+  drawPathTexture(key.Get(), 1u, &box, part.data(), 20u * 8u, false);
+
+  ComPtr<ID3D12Resource> readback;
+  D3D12_RESOURCE_DESC bd = { D3D12_RESOURCE_DIMENSION_BUFFER, 0u, Bytes, 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN, { 1u, 0u }, D3D12_TEXTURE_LAYOUT_ROW_MAJOR };
+  assert(SUCCEEDED(device->CreateCommittedResource(&back, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))));
+  D3D12_RESOURCE_BARRIER b = { };
+  b.Transition = { c.resource.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE };
+  D3D12_TEXTURE_COPY_LOCATION dl = { readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT }, sl = { c.resource.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+  sl.SubresourceIndex = 1u;
+  dl.PlacedFootprint.Footprint = { rd.Format, Size, Size, 1u, Size * 8u };
+  {
+    auto frame = frameList();
+    assert(frame.list);
+    frame.list->ResourceBarrier(1, &b);
+    frame.list->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
+  }
+  uint64_t fence = frameFence();
+  frameNext(device, nullptr, 6);
+
+  for (int i = 0; i < 200 && !frameDone(fence); i++)
+    Sleep(10);
+
+  const uint64_t* got = nullptr;
+  assert(frameDone(fence) && SUCCEEDED(readback->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint64_t**>(&got)))));
+
+  for (UINT y = 0; y < Size; y++) {
+    for (UINT x = 0; x < Size; x++)
+      assert(got[y * Size + x] == (x >= 7u && x < 17u && y >= 9u && y < 13u ? 2u : 1u));
+  }
+
   assert(SUCCEEDED(device->GetDeviceRemovedReason()));
   g_copies.clear();
 }
@@ -559,4 +610,5 @@ void testTables(ID3D12Device* device, IDXGIAdapter* warp) {
   g_kinds.clear();
   testTableContents(device, d3d11.Get());
   testDispatches(device, d3d11.Get());
+  testTextureUpdate(device, d3d11.Get());
 }

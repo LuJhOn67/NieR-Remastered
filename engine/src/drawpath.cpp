@@ -1034,6 +1034,84 @@ namespace nier {
   }
 
 
+  void drawPathTexture(ID3D11Resource* game, UINT sub, const D3D11_BOX* box, const void* data, UINT rowPitch, bool fresh) {
+    auto device = dx12Device();
+    DxCopy to, from;
+
+    if (!device || dx12FindCopy(BindKind::GpuResource, game, to) != DxFind::Ok || !to.resource)
+      return;
+
+    ID3D12Resource* d = to.resource.Get();
+    D3D12_RESOURCE_DESC rd = d->GetDesc();
+
+    // The states of a plain copy are not tracked: only safe before its first use
+    if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || (!fresh && homeOf(d) == D3D12_RESOURCE_STATE_COMMON))
+      return;
+
+    const UINT mip = sub % rd.MipLevels, x = box ? box->left : 0u, y = box ? box->top : 0u;
+    rd.Width = box ? box->right - x : std::max<UINT64>(rd.Width >> mip, 1u);
+    rd.Height = box ? box->bottom - y : std::max(rd.Height >> mip, 1u);
+    rd.DepthOrArraySize = rd.MipLevels = 1u;
+    rd.Flags = D3D12_RESOURCE_FLAG_NONE;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = { };
+    UINT rows = 0;
+    UINT64 rowSize = 0, total = 0;
+    device->GetCopyableFootprints(&rd, 0, 1, 0, &fp, &rows, &rowSize, &total);
+
+    if (!total || total == UINT64_MAX)
+      return;
+
+    static std::vector<uint8_t> packed;           // the bindings lock guards it
+    packed.resize(size_t(total));
+
+    for (UINT r = 0; r < rows; r++)
+      std::memcpy(packed.data() + size_t(r) * fp.Footprint.RowPitch, static_cast<const uint8_t*>(data) + size_t(r) * rowPitch, size_t(rowSize));
+
+    // Small ones go through the ring, like drawPathFill; a whole light map gets a buffer of its own
+    if (total <= 1u << 20) {
+      dx12DynamicWrite(game, packed.data(), uint32_t(total), D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+
+      if (dx12FindCopy(BindKind::DynamicCB, game, from) != DxFind::Ok)
+        from = DxCopy();
+
+      dx12ReleaseBuffer(game);
+    }
+
+    if (!from.resource) {
+      D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_UPLOAD };
+      D3D12_RESOURCE_DESC bd = { D3D12_RESOURCE_DIMENSION_BUFFER, 0u, total, 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN, { 1u, 0u }, D3D12_TEXTURE_LAYOUT_ROW_MAJOR };
+      void* p = nullptr;
+
+      if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&from.resource)))
+       || FAILED(from.resource->Map(0, nullptr, &p)))
+        return;
+
+      std::memcpy(p, packed.data(), packed.size());
+      from.resource->Unmap(0, nullptr);
+      frameRetire(from.resource);
+    }
+
+    auto frame = frameList();
+
+    if (!frame.list)
+      return;
+
+    fp.Offset = from.offset;
+    D3D12_TEXTURE_COPY_LOCATION dl = { d, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+    dl.SubresourceIndex = sub;
+    D3D12_TEXTURE_COPY_LOCATION sl = { from.resource.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
+    sl.PlacedFootprint = fp;
+
+    if (static std::atomic<uint32_t> logged; !fresh && logged++ < 8u)
+      log("dx12: the CPU changed %llux%u of a texture made outside the hooks (format %u, subresource %u)",
+        static_cast<unsigned long long>(rd.Width), rd.Height, uint32_t(rd.Format), sub);
+
+    moveTo(frame.list, d, D3D12_RESOURCE_STATE_COPY_DEST);
+    frame.list->CopyTextureRegion(&dl, x, y, 0, &sl, nullptr);
+    moveTo(frame.list, d, homeOf(d));
+  }
+
+
   void drawPathCounterSet(ID3D11Resource* game, uint32_t count) {
     auto frame = frameList();
     DxCopy copy;

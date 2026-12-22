@@ -32,6 +32,9 @@ namespace nier {
     ID3D11Resource* args, UINT offset);
   // Same: contents the CPU gave a buffer that compute can write, onto our copy of it
   void drawPathFill(ID3D11Resource* game, const void* data, uint32_t size);
+  // Any frame, bindings lock held: the CPU's data onto (a box of) one subresource of our copy of a texture.
+  // fresh: the copy was made just now, nothing has read it
+  void drawPathTexture(ID3D11Resource* game, UINT sub, const D3D11_BOX* box, const void* data, UINT rowPitch, bool fresh);
   // Same: the hidden counter of the game's append buffer is set / copied to byte `offset` of another buffer
   void drawPathCounterSet(ID3D11Resource* game, uint32_t count);
   void drawPathCounterCopy(ID3D11Resource* dst, UINT offset, ID3D11Resource* src);

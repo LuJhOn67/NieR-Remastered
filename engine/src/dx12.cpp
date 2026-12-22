@@ -1097,7 +1097,7 @@ namespace nier {
       }
 
       case BindKind::GpuResource:
-      case BindKind::EmptyTexture: {
+      case BindKind::OutsideTexture: {
         std::lock_guard lock(g_gpuLock);
         auto it = g_gpu.find(key);
 
@@ -1140,6 +1140,15 @@ namespace nier {
       if (it != g_gpu.end() && it->second.descHash == hash)
         return true;
     }
+
+    // A plain texture is made as a render target: those have their state tracked, so it can be written between draws that
+    // read it. Block-compressed formats cannot be one, they stay plain
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT fs = { rd.Format };
+
+    if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && !rd.Flags
+     && SUCCEEDED(g_device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof(fs)))
+     && (fs.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET))
+      rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
 
     D3D12_HEAP_PROPERTIES heap = { };
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;

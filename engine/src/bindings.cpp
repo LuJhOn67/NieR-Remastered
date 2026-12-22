@@ -106,7 +106,7 @@ namespace nier {
     std::mutex             g_resultLock;
 
     const char* const KindName[size_t(BindKind::Count)] = { "texture", "static", "immutable CB", "dynamic CB (ring)",
-      "dynamic VB/IB", "structured (ring)", "GPU resource", "texture copied empty" };
+      "dynamic VB/IB", "structured (ring)", "GPU resource", "texture outside the hooks" };
 
     // g_lock held
     void enroll(const void* obj, const void* key, BindKind kind) {
@@ -172,6 +172,41 @@ namespace nier {
       return MissReadQueued;
     }
 
+    // g_lock held: what a texture made outside the hooks holds now, onto our new copy of it (one wait for the game's GPU)
+    void fillTexture(ID3D11Resource* res) {
+      ComPtr<ID3D11Texture2D> tex, staging;
+      D3D11_TEXTURE2D_DESC td;
+
+      if (FAILED(res->QueryInterface(IID_PPV_ARGS(&tex))) || !g_d3d || g_d3d->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+        return;
+
+      tex->GetDesc(&td);
+
+      if (td.SampleDesc.Count != 1u || (td.BindFlags & ~UINT(D3D11_BIND_SHADER_RESOURCE)))
+        return;                                   // written on the GPU: our own draws fill it
+
+      watchTextureUpdates(g_d3d);
+      td.Usage = D3D11_USAGE_STAGING;
+      td.BindFlags = td.MiscFlags = 0u;
+      td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      ComPtr<ID3D11Device> device;
+      res->GetDevice(&device);
+
+      if (FAILED(device->CreateTexture2D(&td, nullptr, &staging)))
+        return;
+
+      g_d3d->CopyResource(staging.Get(), res);
+
+      for (UINT sub = 0; sub < td.MipLevels * td.ArraySize; sub++) {
+        D3D11_MAPPED_SUBRESOURCE m;
+
+        if (SUCCEEDED(g_d3d->Map(staging.Get(), sub, D3D11_MAP_READ, 0, &m))) {
+          drawPathTexture(res, sub, nullptr, m.pData, m.RowPitch, true);
+          g_d3d->Unmap(staging.Get(), sub);
+        }
+      }
+    }
+
     constexpr UINT FillMax = 4u << 20;   // bigger ones (the 118 MB light lists) are all written by compute
 
     // g_lock held, before the game's call that uses it: our copy of a GPU-written resource. A new copy of a buffer is zero,
@@ -186,6 +221,7 @@ namespace nier {
       if (!dx12EnsureGpuResource(res))
         return false;
 
+      fillTexture(res);
       ComPtr<ID3D11Buffer> buffer, staging;
       D3D11_BUFFER_DESC bd;
 
@@ -253,9 +289,9 @@ namespace nier {
       char line[200];
 
       if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D)   // td is only filled for 2D textures
-        snprintf(line, sizeof(line), "    copied empty %s: texture of dimension %u (not 2D)", CategoryName[cat], uint32_t(dim));
+        snprintf(line, sizeof(line), "    outside the hooks, %s: texture of dimension %u (not 2D, copied empty)", CategoryName[cat], uint32_t(dim));
       else
-        snprintf(line, sizeof(line), "    copied empty %s: texture %ux%u, format %u, mips %u, usage %u, bind %X, cpu %X, misc %X",
+        snprintf(line, sizeof(line), "    outside the hooks, %s: texture %ux%u, format %u, mips %u, usage %u, bind %X, cpu %X, misc %X",
         CategoryName[cat], td.Width, td.Height, uint32_t(td.Format), td.MipLevels, uint32_t(td.Usage), td.BindFlags,
         td.CPUAccessFlags, td.MiscFlags);
       g_census.samples.push_back(line);
@@ -322,7 +358,7 @@ namespace nier {
         // (and the draw path) finds it
         // ...and other textures (filled by GPU copies, e.g. the pause menu's picture of the frame)
         if ((m == MissRenderTarget || m == MissTexture || m == MissBuffer) && ensureGpu(res)) {
-          remember(obj, res, m == MissTexture ? BindKind::EmptyTexture : BindKind::GpuResource);
+          remember(obj, res, m == MissTexture ? BindKind::OutsideTexture : BindKind::GpuResource);
           g_census.made[cat]++;
 
           if (m == MissTexture)
@@ -786,6 +822,20 @@ namespace nier {
       g_census.lap[2] += uint64_t(l2.QuadPart - l1.QuadPart);
       g_census.ticks += uint64_t(t1.QuadPart - t0.QuadPart);
     }
+  }
+
+
+  void bindTextureUpdate(ID3D11Resource* res, UINT sub, const D3D11_BOX* box, const void* data, UINT rowPitch) {
+    D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+
+    if (res && data)
+      res->GetType(&dim);
+
+    if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+      return;
+
+    std::lock_guard lock(g_lock);
+    drawPathTexture(res, sub, box, data, rowPitch, false);
   }
 
 
