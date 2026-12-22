@@ -91,6 +91,7 @@ BC7 replacements of BC1/BC3 originals are supported; the game's sRGB choice is k
 - With our own upscaled textures, the desert ground can show one flat colour with a white band moving over it. Not fixed yet.
   - **Possible solution (untested):** take the desert ground textures of our set out of `nier_textures` (move them to another folder) and play in the desert again. If the white band goes, those files are the cause. If it stays, the cause is not a texture (maybe a shader or a shadow).
 - Small trees can turn white now and then, and some models show "vertex explosions" (stretched shapes). Seen without ReShade, with the engine on. The cause is not known yet: it may be our upscaled textures (the leaves' transparency), the modified DXVK, or the engine. Not fixed yet.
+- Some textures flicker, at times to black. It was seen just after loading a save, without ReShade, and went away by itself; it has been reported again since. The cause is not known yet. Not fixed yet.
 
 ## NieR Recomp engine (in development)
 
@@ -222,6 +223,7 @@ To try it, build it (see below) and copy `engine\build\dinput8.dll` next to `Nie
 - مع خاماتنا المكبّرة قد تظهر أرض الصحراء بلون واحد مسطّح ويمرّ فوقها شريط أبيض متحرك. لم تُصلح بعد.
   - **حل ممكن (غير مُجرَّب):** أخرج خامات أرض الصحراء الخاصة بمجموعتنا من `nier_textures` (انقلها إلى مجلد آخر) ثم العب في الصحراء مجدداً. إن زال الشريط الأبيض فهذه الملفات هي السبب، وإن بقي فالسبب ليس خامة (ربما شيدر أو ظل).
 - قد تتحول الأشجار الصغيرة إلى اللون الأبيض بين حين وآخر، وتظهر في بعض النماذج «انفجارات رؤوس» (أشكال ممطوطة). شوهدت دون ReShade والمحرك يعمل. السبب غير معروف بعد: قد يكون خاماتنا المكبّرة (شفافية الأوراق) أو DXVK المعدَّل أو المحرك. لم تُصلح بعد.
+- تومض بعض الخامات (فليكر)، وأحياناً باللون الأسود. شوهد ذلك بعد تحميل الحفظ مباشرة دون ReShade ثم اختفى وحده، وأُبلغ عنه مجدداً بعدها. السبب غير معروف بعد. لم تُصلح بعد.
 
 ### محرك NieR Recomp (قيد التطوير)
 
