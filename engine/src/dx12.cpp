@@ -1116,10 +1116,7 @@ namespace nier {
     out.size = rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? rd.Width : 0;
     out.flags = rd.Flags;
 
-    if (out.size && (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && !dx12Written(out.resource.Get()))
-      return DxFind::Stale;
-
-    return DxFind::Ok;
+    return dx12Filled(out);
   }
 
 

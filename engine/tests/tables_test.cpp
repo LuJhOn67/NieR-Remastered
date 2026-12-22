@@ -51,7 +51,7 @@ namespace nier {
       return DxFind::NoCopy;
 
     copy = it->second;
-    return DxFind::Ok;
+    return dx12Filled(copy);
   }
 
 }
@@ -336,9 +336,42 @@ void testTables(ID3D12Device* device, IDXGIAdapter* warp) {
   assert(!missing.ok);   // the draw is skipped: a null light list hangs the GPU
   g_copies[late.Get()] = copy;
   assert(tablesDraw(1u, b).ok);
-  assert(!dx12Written(ring.Get()));
-  dx12MarkWritten(ring.Get());
-  assert(dx12Written(ring.Get()));
+
+  // A buffer compute fills: a dispatch can write it from the start, a draw can read it only after that
+  D3D11_BUFFER_DESC ld = { 256u, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, 0u,
+    D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4u };
+  ComPtr<ID3D11Buffer> list;
+  ComPtr<ID3D11ShaderResourceView> listSrv;
+  ComPtr<ID3D11UnorderedAccessView> listUav, counterUav;
+  D3D11_UNORDERED_ACCESS_VIEW_DESC cd = { DXGI_FORMAT_UNKNOWN, D3D11_UAV_DIMENSION_BUFFER };
+  cd.Buffer = { 0u, 64u, D3D11_BUFFER_UAV_FLAG_COUNTER };
+  assert(SUCCEEDED(d3d11->CreateBuffer(&ld, nullptr, &list)) && SUCCEEDED(d3d11->CreateShaderResourceView(list.Get(), nullptr, &listSrv)));
+  assert(SUCCEEDED(d3d11->CreateUnorderedAccessView(list.Get(), nullptr, &listUav)));
+  assert(SUCCEEDED(d3d11->CreateUnorderedAccessView(list.Get(), &cd, &counterUav)));
+  D3D12_RESOURCE_DESC wd = bd;
+  wd.Width = 256u;
+  wd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  D3D12_HEAP_PROPERTIES gpu = { };
+  gpu.Type = D3D12_HEAP_TYPE_DEFAULT;
+  DxCopy filled;
+  filled.size = 256u;
+  filled.flags = wd.Flags;
+  assert(SUCCEEDED(device->CreateCommittedResource(&gpu, D3D12_HEAP_FLAG_NONE, &wd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&filled.resource))));
+  g_copies[list.Get()] = g_copies[listSrv.Get()] = filled;
+  g_kinds[listSrv.Get()] = BindKind::GpuResource;
+
+  StageBindings reader = b;
+  reader.srv[0] = listSrv.Get();
+  assert(!tablesDraw(1u, reader).ok);
+
+  // An output that does not fit (a counter) does not stop the dispatch's other outputs
+  StageBindings cs;
+  cs.uav[0] = counterUav.Get();
+  cs.uav[1] = listUav.Get();
+  TableHandles dispatch = tablesDraw(2u, cs);
+  assert(dispatch.ok && dispatch.writeCount == 1u && dispatch.writes[0] == filled.resource.Get());
+  dx12MarkWritten(dispatch.writes[0]);
+  assert(tablesDraw(1u, reader).ok);
 
   // A new frame writes into another part of the heap
   tablesBegin();

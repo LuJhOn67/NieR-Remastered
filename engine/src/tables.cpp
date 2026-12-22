@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "bindings.h"
 #include "dx12.h"
@@ -45,7 +46,7 @@ namespace nier {
     UINT                               g_inc = 0, g_samplerInc = 0, g_used = 0, g_segmentEnd = 0;
     std::vector<SamplerSet>            g_samplerSets;     // the tables in the sampler heap, kept from census to census
     bool                               g_failed = false;
-    uint32_t                           g_missLogged = 0;
+    std::unordered_set<uint32_t>       g_missLogged;           // each kind of miss is logged once
     bool                               g_skipUnused = false;   // binding tier 3: slots a shader never reads can stay unwritten
     std::vector<TableCb> g_cbsOf[FrameSegments];   // per part of the heap, for a GPU hang report
     UINT g_part = 0;
@@ -629,13 +630,14 @@ namespace nier {
         missing = true;
         g_results[slot][f[i].r]++;
 
-        if (g_missLogged++ < 20u)
+        if (g_missLogged.insert(stage << 24 | slot << 16 | i << 8 | f[i].r).second)
           log("dx12 tables: %s skipped, %s slot %u: %s", stage == 2u ? "dispatch" : stage ? "draw (PS)" : "draw (VS)",
             SlotName[slot], i, ResultName[f[i].r]);
       }
     };
-    check(cbUsed, cbs, SlotCbv);
-    check(same ? 0u : srvUsed, srvs, SlotSrv);
+    // Below tier 3 the slots the shader never reads are filled too: a miss there does not matter
+    check(cbUsed & b.cbUsed, cbs, SlotCbv);
+    check(same ? 0u : srvUsed & uint32_t(b.srvUsed), srvs, SlotSrv);
 
     if (missing)
       return out;
@@ -713,8 +715,6 @@ namespace nier {
 
         if (written)
           out.writes[out.writeCount++] = written;
-        else if (b.uav[i])
-          missing = true;
       }
     }
 
@@ -728,7 +728,7 @@ namespace nier {
       std::copy_n(out.reads, out.readCount, last->reads);
     }
 
-    out.ok = samplersOk && !missing && cbvs != UINT_MAX && views != UINT_MAX;
+    out.ok = samplersOk && cbvs != UINT_MAX && views != UINT_MAX;
 
     if (out.ok) {
       out.table[RootCbvs] = gpuAt(g_heap.Get(), g_inc, cbvs);
