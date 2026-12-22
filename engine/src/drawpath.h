@@ -10,10 +10,10 @@ namespace nier {
 
   // Stage 3, draws on DX12: on the census frame every draw the census found ready (any pass: render targets, a depth
   // target or both) and the game's clears are recorded into our own command list with the game's shaders, buffers,
-  // tables and states. Up to four depth targets are copied back on both sides when their pass ends, and the report
-  // says how many pixels match.
+  // tables and states. Up to four depth targets (when their pass ends) and the frame's colour targets (when it ends) are
+  // copied back on both sides, and the report says how many pixels match.
   void drawPathBegin(bool chained);   // chained: the frame before was drawn too
-  void drawPathCompare(bool on);   // off: no depth copies and no read-backs (every-frame drawing, nothing to compare)
+  void drawPathCompare(bool on);   // off: no target copies and no read-backs. Every-frame drawing: on for the asked frame only
   // Render thread, census frame, bindings lock held. slot / desc / instances as bindCensusDraw has them
   // ready = the census found everything this draw needs on DX12. Every census draw comes here: one that is not
   // recorded but draws onto the compared depth target ends the comparison before it

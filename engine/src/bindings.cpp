@@ -88,7 +88,6 @@ namespace nier {
     struct Readback {
       ComPtr<ID3D11Buffer> buffer, staging;
       std::vector<const void*> objs;                  // what the state cache holds (the buffer and / or views of it)
-      bool fill = false;                              // compute can write it: the contents go onto our GPU copy
     };
 
     std::vector<Readback>         g_reads;
@@ -98,7 +97,8 @@ namespace nier {
     const uint64_t*        g_frame = nullptr;
     std::atomic<bool>      g_request;
     uint64_t               g_contFrames = 0;
-    std::atomic<bool>      g_continuous;               // nier_engine\continuous exists: a census on every frame, no compares
+    bool                   g_compared = false;         // drawing every frame: this frame's pictures are compared (it was asked for)
+    std::atomic<bool>      g_continuous;               // nier_engine\continuous exists: a census on every frame, compared only when asked
     uint64_t               g_censusFrame = ~0ull;      // frame being checked
     bool                   g_armed = false;
     Census                 g_census;
@@ -120,6 +120,22 @@ namespace nier {
         watchRelease(res, BindWatchId, [res] { dx12ReleaseBuffer(res); bindUnregisterKey(res); });
     }
 
+    // The buffer's contents now, on g_d3d's timeline
+    ComPtr<ID3D11Buffer> stagingCopy(ID3D11Buffer* buffer, const D3D11_BUFFER_DESC& bd) {
+      ComPtr<ID3D11Device> device;
+      buffer->GetDevice(&device);
+      D3D11_BUFFER_DESC sd = { };
+      sd.ByteWidth = bd.ByteWidth;
+      sd.Usage = D3D11_USAGE_STAGING;
+      sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      ComPtr<ID3D11Buffer> staging;
+
+      if (SUCCEEDED(device->CreateBuffer(&sd, nullptr, &staging)))
+        g_d3d->CopyResource(staging.Get(), buffer);
+
+      return staging;
+    }
+
     // shortcut: one copy at first sight; a DEFAULT buffer the game later rewrites with UpdateSubresource goes stale
     // (none seen so far), hook ID3D11DeviceContext::UpdateSubresource if a pass shows old data
     Missing queueReadback(ID3D11Buffer* buffer, const D3D11_BUFFER_DESC& bd, const void* obj, Category cat) {
@@ -133,18 +149,12 @@ namespace nier {
         }
       }
 
-      ComPtr<ID3D11Device> device;
-      buffer->GetDevice(&device);
-      D3D11_BUFFER_DESC sd = { };
-      sd.ByteWidth = bd.ByteWidth;
-      sd.Usage = D3D11_USAGE_STAGING;
-      sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
       Readback r;
+      r.staging = stagingCopy(buffer, bd);
 
-      if (FAILED(device->CreateBuffer(&sd, nullptr, &r.staging)))
+      if (!r.staging)
         return MissBuffer;
 
-      g_d3d->CopyResource(r.staging.Get(), buffer);
       r.buffer = buffer;
       r.objs.push_back(obj);
       g_readCtx = g_d3d;
@@ -155,9 +165,10 @@ namespace nier {
 
     constexpr UINT FillMax = 4u << 20;   // bigger ones (the 118 MB light lists) are all written by compute
 
-    // g_lock held: our copy of a GPU-written resource. A new copy of a buffer is zero, the game's may already hold
-    // something (indirect args, particle data made by the CPU): it is read back and copied over next frame
-    bool ensureGpu(ID3D11Resource* res, Category cat) {
+    // g_lock held, before the game's call that uses it: our copy of a GPU-written resource. A new copy of a buffer is zero,
+    // the game's may already hold something (indirect args, particle data made by the CPU). That is read here and now,
+    // one wait for the game's GPU per new buffer: a frame later it would land on top of what our dispatches wrote
+    bool ensureGpu(ID3D11Resource* res) {
       DxCopy copy;
 
       if (dx12FindCopy(BindKind::GpuResource, res, copy) != DxFind::NoCopy && copy.resource)
@@ -166,13 +177,28 @@ namespace nier {
       if (!dx12EnsureGpuResource(res))
         return false;
 
-      ComPtr<ID3D11Buffer> buffer;
+      ComPtr<ID3D11Buffer> buffer, staging;
       D3D11_BUFFER_DESC bd;
 
-      if (SUCCEEDED(res->QueryInterface(IID_PPV_ARGS(&buffer))) && (buffer->GetDesc(&bd), bd.ByteWidth <= FillMax)
-       && queueReadback(buffer.Get(), bd, buffer.Get(), cat) == MissReadQueued)
-        g_reads.back().fill = true;
+      if (FAILED(res->QueryInterface(IID_PPV_ARGS(&buffer))) || !g_d3d || g_d3d->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+        return true;
 
+      buffer->GetDesc(&bd);
+      D3D11_MAPPED_SUBRESOURCE m;
+
+      if (bd.ByteWidth <= FillMax)
+        staging = stagingCopy(buffer.Get(), bd);
+
+      if (!staging || FAILED(g_d3d->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m)))
+        return true;
+
+      // All zero is what our copy holds already. Not marked written: a light list without its end mark hangs the GPU
+      auto bytes = static_cast<const uint8_t*>(m.pData);
+
+      if (std::any_of(bytes, bytes + bd.ByteWidth, [](uint8_t v) { return v != 0u; }))
+        drawPathFill(buffer.Get(), m.pData, bd.ByteWidth);
+
+      g_d3d->Unmap(staging.Get(), 0);
       return true;
     }
 
@@ -187,19 +213,9 @@ namespace nier {
         D3D11_BUFFER_DESC bd;
         r.staging->GetDesc(&bd);
 
-        // All zero is what our copy holds already. Not marked written: a light list without its end mark hangs the GPU
-        if (r.fill) {
-          auto bytes = static_cast<const uint8_t*>(m.pData);
-
-          if (std::any_of(bytes, bytes + bd.ByteWidth, [](uint8_t v) { return v != 0u; }))
-            drawPathFill(r.buffer.Get(), m.pData, bd.ByteWidth);
-        } else
-          dx12MirrorBuffer(r.buffer.Get(), m.pData, bd.ByteWidth);
+        dx12MirrorBuffer(r.buffer.Get(), m.pData, bd.ByteWidth);
 
         g_readCtx->Unmap(r.staging.Get(), 0);
-
-        if (r.fill)
-          continue;
 
         for (auto obj : r.objs)
           remember(obj, r.buffer.Get(), BindKind::StaticBuffer);
@@ -296,7 +312,7 @@ namespace nier {
         // Render targets, depth buffers and buffers written on the GPU: make the DX12 copy now, so the next census
         // (and the draw path) finds it
         // ...and other textures (filled by GPU copies, e.g. the pause menu's picture of the frame)
-        if ((m == MissRenderTarget || m == MissTexture || m == MissBuffer) && ensureGpu(res, cat)) {
+        if ((m == MissRenderTarget || m == MissTexture || m == MissBuffer) && ensureGpu(res)) {
           remember(obj, res, m == MissTexture ? BindKind::EmptyTexture : BindKind::GpuResource);
           g_census.made[cat]++;
 
@@ -602,17 +618,21 @@ namespace nier {
 
     drawPathEnd(d3d);
 
-    // Only one report in 600 frames when drawing every frame
+    // Only one report in 600 frames when drawing every frame, and one for each compared frame
     bool continuous = g_continuous.load(std::memory_order_relaxed);
 
-    if (!continuous || ++g_contFrames % 600u == 0u)
+    if (!continuous || ++g_contFrames % 600u == 0u || g_compared)
       publish();
 
     g_armed = false;
-    g_request = false;
+    bool asked = g_request.exchange(false);
 
-    if (!continuous)
+    if (!continuous) {
+      g_compared = false;
       return false;
+    }
+
+    drawPathCompare(g_compared = asked);
 
     // Our list of the new frame is opened first: that waits for the GPU to be done with the heap part taken next
     dynamicNoteFrame();
@@ -854,7 +874,7 @@ namespace nier {
       g_census.uavs++;
 
       // Like render targets: a GPU-written resource gets its DX12 copy during the census
-      if (!res || !ensureGpu(res.Get(), CatSrv))
+      if (!res || !ensureGpu(res.Get()))
         g_census.uavMissing++;
     }
 
@@ -923,8 +943,6 @@ namespace nier {
         return;
 
       std::lock_guard lock(g_lock);
-      // Contents read back earlier are older than these
-      std::erase_if(g_reads, [&](const Readback& r) { return r.fill && r.buffer.Get() == buffer; });
 
       if (dx12EnsureGpuResource(buffer)) {
         drawPathFill(buffer, field<const void*>(impl, 0x30), uint32_t(field<int32_t>(hw, 0x14)) * uint32_t(field<int32_t>(hw, 0x18)));
@@ -943,12 +961,18 @@ namespace nier {
       computeUpload(ctx, hw);
 
       // Append (2) / counter (3) view: binding it sets the hidden counter, -1 keeps it
-      if (ID3D11Resource* buffer = bufferOf(hw, 0x38); buffer && field<uint32_t>(hw, 0x28) - 2u < 2u && field<int32_t>(hw, 0x30) != -1) {
-        if (auto d3d = field<ID3D11DeviceContext*>(ctx, 8); d3d && inCensus(d3d)) {
+      if (ID3D11Resource* buffer = bufferOf(hw, 0x38); buffer && field<uint32_t>(hw, 0x28) - 2u < 2u) {
+        if (field<int32_t>(hw, 0x30) == -1) {
+          // shortcut: ours then lacks what was counted before we recorded; CopyStructureCount at first sight if this shows
+          static std::atomic<bool> logged;
+
+          if (!logged.exchange(true))
+            log("append counter kept (-1) by the game: ours starts at 0");
+        } else if (auto d3d = field<ID3D11DeviceContext*>(ctx, 8); d3d && inCensus(d3d)) {
           std::lock_guard lock(g_lock);
           g_d3d = d3d;
 
-          if (ensureGpu(buffer, CatSrv))
+          if (ensureGpu(buffer))
             drawPathCounterSet(buffer, field<uint32_t>(hw, 0x30));
         }
       }

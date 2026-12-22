@@ -12,6 +12,7 @@
 #include "../src/frame.h"
 #include "../src/srvdesc.h"
 #include "../src/samplerset.h"
+#include "../src/texeldiff.h"
 
 #include <dxgi1_4.h>
 
@@ -293,6 +294,14 @@ int main() {
     Sleep(10);
   }
   assert(raw->Release() == 0);                      // ours was the last reference
+
+  // Colour comparison: each channel on its own, small steps pass, alpha does not count
+  const ColorLayout& rgba8 = *colorLayout(DXGI_FORMAT_R8G8B8A8_UNORM);
+  const ColorLayout& hdr = *colorLayout(DXGI_FORMAT_R11G11B10_FLOAT);
+  assert(sameColor(0xFF102030u, 0x00112231u, rgba8) && !sameColor(0xFF102030u, 0xFF102330u, rgba8) && !sameColor(0x000100u, 0x0000FFu, rgba8));
+  assert(sameColor(0x3C0u, 0x3C2u, hdr) && !sameColor(0x3C0u, 0x3C3u, hdr));                       // red, 1.0 and up
+  assert(sameColor(0x1E0u << 22, 0x1E1u << 22, hdr) && !sameColor(0x1E0u << 22, 0x1E2u << 22, hdr));   // blue
+  assert(isBlack(0xFF000000u, rgba8) && !isBlack(0x00100000u, rgba8) && !colorLayout(DXGI_FORMAT_R16G16B16A16_FLOAT));
 
   testTables(device.Get(), warp.Get());
 

@@ -23,6 +23,7 @@
 #include "frame.h"
 #include "hooks.h"
 #include "log.h"
+#include "texeldiff.h"
 
 namespace nier {
 
@@ -74,15 +75,15 @@ namespace nier {
       "tables not built or input missing", "reads a copy it writes", "indirect args without copy" };
     uint64_t                                        g_dispatches = 0, g_dispatchSkipped[DsCount] = { };
 
-    // A compared depth target: one of the first MaxCompared depth views drawn (scene depth, shadow cascades),
-    // copied on both sides when its pass ends
-    constexpr size_t MaxCompared = 4u;
+    // A compared target, copied on both sides: one of the first MaxCompared depth views drawn (scene depth, shadow
+    // cascades) when its pass ends, or a colour target (dsv null) when the frame ends
+    constexpr size_t MaxCompared = 4u, MaxColors = 16u;
 
     struct Compare {
       ComPtr<ID3D11Resource>  game;
       ComPtr<ID3D12Resource>  ours;
       const void*             dsv = nullptr;   // the view its draws used
-      UINT                    sub = 0, width = 0, height = 0, draws = 0;
+      UINT                    sub = 0, width = 0, height = 0, draws = 0, samples = 1;
       UINT                    bySlot[6] = { };  // the draws by kind: Draw, DrawIndexed, 2 instanced, 2 indirect
       DXGI_FORMAT             format = DXGI_FORMAT_UNKNOWN;
       float                   clear = 1.0f;
@@ -96,7 +97,8 @@ namespace nier {
       std::vector<uint8_t>    gameBytes;        // width * 4 bytes per row, once the game's copy is read
       bool                    read = false;
     };
-    std::vector<Compare> g_cmps;
+    std::vector<Compare> g_cmps, g_colors;   // g_colors: in the order the frame first draws on them
+    std::vector<Compare> g_pending;          // of an ended frame, until the game's copies are read
     std::atomic<bool>    g_compareOn{ true };
     // The targets, viewport, scissor and references of the last recorded draw, kept while drawStateVersion() stays: most
     // draws change none of them, and reading them back from D3D11 every time costs calls. Drawing every frame only
@@ -477,7 +479,7 @@ namespace nier {
       c.captured = true;
       c.endedBy = endedBy;
 
-      if (!fourBytes(c.format))
+      if (!fourBytes(c.format) && !colorLayout(c.format))
         return;
 
       D3D12_RESOURCE_DESC rd = c.ours->GetDesc();
@@ -523,6 +525,48 @@ namespace nier {
 
       d3d->CopySubresourceRegion(c.staging.Get(), 0, 0, 0, 0, c.game.Get(), c.sub, nullptr);
       c.stagingCtx = d3d;
+    }
+
+    void noteColor(ID3D11Resource* game, const DxCopy& ours) {
+      for (auto& c : g_colors) {
+        if (c.game.Get() == game) {
+          c.draws++;
+          return;
+        }
+      }
+
+      if (g_colors.size() >= MaxColors)
+        return;
+
+      Compare c;
+      c.game = game;
+      c.ours = ours.resource;
+      c.draws = 1u;
+      g_colors.push_back(std::move(c));
+    }
+
+    // Both sides are at the end of the frame here, whatever was drawn on a target in between
+    void captureColors(ID3D12Device* device, ID3D12GraphicsCommandList* list, ID3D11DeviceContext* d3d) {
+      for (auto& c : g_colors) {
+        ComPtr<ID3D11Texture2D> tex;
+        D3D11_TEXTURE2D_DESC td;
+
+        if (FAILED(c.game.As(&tex)))
+          continue;
+
+        tex->GetDesc(&td);
+        c.width = td.Width;
+        c.height = td.Height;
+        c.format = td.Format;
+        c.samples = td.SampleDesc.Count;
+
+        if (c.samples == 1u)
+          capture(c, "the end of the frame", device, list, d3d);
+
+        g_cmps.push_back(std::move(c));
+      }
+
+      g_colors.clear();
     }
 
     // A depth target this census draws to becomes a compared one
@@ -581,12 +625,42 @@ namespace nier {
       }
     }
 
+    void compareColor(const Compare& c, const uint8_t* ours, const ColorLayout& layout) {
+      uint64_t pixels = uint64_t(c.width) * c.height, same = 0, gameLit = 0, oursLit = 0;
+      UINT x0 = c.width, y0 = c.height, x1 = 0, y1 = 0;
+
+      for (UINT y = 0; y < c.height; y++) {
+        for (UINT x = 0; x < c.width; x++) {
+          uint32_t a, b;
+          std::memcpy(&a, c.gameBytes.data() + (size_t(y) * c.width + x) * 4u, 4);
+          std::memcpy(&b, ours + size_t(y) * c.footprint.Footprint.RowPitch + x * 4u, 4);
+          gameLit += !isBlack(a, layout);
+          oursLit += !isBlack(b, layout);
+
+          if (sameColor(a, b, layout)) {
+            same++;
+          } else {
+            x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y);
+          }
+        }
+      }
+
+      log("    colour %ux%u format %u, %u draws: %.2f%% of pixels match; not black: game %.2f%%, ours %.2f%%", c.width, c.height,
+        uint32_t(c.format), c.draws, 100.0 * double(same) / double(pixels), 100.0 * double(gameLit) / double(pixels),
+        100.0 * double(oursLit) / double(pixels));
+
+      if (same < pixels)
+        log("      differing pixels in x %u-%u, y %u-%u", x0, x1, y0, y1);
+    }
+
     // One compared target: both copies are in, count the pixels that match
     void compare(Compare& c) {
       const auto& game = c.gameBytes;
+      const ColorLayout* color = c.dsv ? nullptr : colorLayout(c.format);
 
-      if (!fourBytes(c.format) || game.empty() || !c.readback) {
-        log("    target %ux%u format %u, %u draws: NOT compared (format or copy failed)", c.width, c.height, uint32_t(c.format), c.draws);
+      if ((c.dsv ? !fourBytes(c.format) : !color) || game.empty() || !c.readback) {
+        log("    target %ux%u format %u, %u samples, %u draws: NOT compared (format, samples or copy failed)", c.width, c.height,
+          uint32_t(c.format), c.samples, c.draws);
         return;
       }
 
@@ -600,6 +674,14 @@ namespace nier {
 
       if (FAILED(c.readback->Map(0, &all, &p))) {
         log("    target %ux%u: our readback could not be mapped", c.width, c.height);
+        return;
+      }
+
+      D3D12_RANGE none = { 0, 0 };
+
+      if (color) {
+        compareColor(c, static_cast<const uint8_t*>(p) + c.footprint.Offset, *color);
+        c.readback->Unmap(0, &none);
         return;
       }
 
@@ -637,7 +719,6 @@ namespace nier {
         }
       }
 
-      D3D12_RANGE none = { 0, 0 };
       c.readback->Unmap(0, &none);
       log("    target %ux%u format %u sub %u, %u draws: %.2f%% of pixels match (max difference %.6f); drawn on: game %.2f%%, "
         "ours %.2f%% (clear %.0f), copied at %s", c.width, c.height, uint32_t(c.format), c.sub, c.draws, 100.0 * double(same) / double(pixels),
@@ -681,12 +762,12 @@ namespace nier {
     g_dispatches = 0;
     std::memset(g_dispatchSkipped, 0, sizeof(g_dispatchSkipped));
     std::memset(g_skipped, 0, sizeof(g_skipped));
-    g_cmps.clear();         // the last census's copies: its frame finished long ago
+    g_cmps.clear();
+    g_colors.clear();
     static const uint32_t cuts[4] = { 256u, 512u, 1024u, 0u };   // 1, 16, 128 matched the shadow maps exactly
-    g_cutoff = cuts[g_censusNo++ % 4u];
+    g_cutoff = chained ? 0u : cuts[g_censusNo++ % 4u];
     g_lastDsv = nullptr;
     g_states.clear();
-    g_waiting = false;      // a result still waiting for the game's GPU is dropped
   }
 
 
@@ -920,6 +1001,8 @@ namespace nier {
       frame.list->CopyBufferRegion(to.resource.Get(), 0, from.resource.Get(), from.offset, std::min<uint64_t>(size, to.size));
       moveTo(frame.list, to.resource.Get(), homeOf(to.resource.Get()));   // readers of a copy without the UAV flag do not move it
       dx12MarkWritten(to.resource.Get());
+    } else if (static std::atomic<uint32_t> logged; logged++ < 8u) {
+      log("dx12: %u bytes for a buffer compute writes did not fit in the ring: our copy lacks them", size);
     }
 
     dx12ReleaseBuffer(game);
@@ -1081,6 +1164,9 @@ namespace nier {
 
         if (!rt || !copyOf(rt.Get(), st.rt[i]))
           return skip(SkipTarget);
+
+        if (g_compareOn.load(std::memory_order_relaxed))
+          noteColor(rt.Get(), st.rt[i]);
       }
 
       for (uint32_t i = st.rtCount; i < 8u; i++) {
@@ -1268,6 +1354,9 @@ namespace nier {
         capture(c, "the end of the census frame", device, list, d3d);
     }
 
+    if (device && list && d3d)
+      captureColors(device, list, d3d);
+
     restoreStates(list);   // every target copy back to its own state (or just forgotten if no list is open)
 
     char line[2048];
@@ -1308,8 +1397,14 @@ namespace nier {
         s & 0xFu, (s >> 4) & 0xFFu, (s >> 12) & 0xFFu, (s >> 20) & 0xFFFFu, (s >> 36) & 0xFFFFu);
     }
 
-    g_line = line;
-    g_waiting = true;
+    // Drawing every frame: a compared frame waits for the game's copies while the next frames are drawn, their lines are dropped
+    if (!g_waiting) {
+      g_line = line;
+      g_pending = std::move(g_cmps);
+      g_waiting = true;
+    }
+
+    g_cmps.clear();
     drawPathPoll(d3d);
   }
 
@@ -1323,7 +1418,7 @@ namespace nier {
     if (!g_waiting)
       return;
 
-    for (auto& c : g_cmps) {
+    for (auto& c : g_pending) {
       if (c.read || !c.staging)
         continue;
 
@@ -1352,10 +1447,14 @@ namespace nier {
 
     g_waiting = false;
     std::lock_guard lock(g_outLock);
+
+    if (g_pending.empty() && g_outReady && !g_out.empty())
+      return;                                     // a comparison the reporter has not logged yet
+
     g_summary.assign(g_line.begin(), g_line.end());
     g_summary.push_back('\0');
-    g_out = std::move(g_cmps);
-    g_cmps.clear();
+    g_out = std::move(g_pending);
+    g_pending.clear();
     g_outReady = true;
     ::QueryPerformanceCounter(&g_outTime);
   }
