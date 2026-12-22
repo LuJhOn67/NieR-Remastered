@@ -21,13 +21,17 @@ namespace nier {
   };
 
   // Census frames (render thread, bindings lock held): every draw's VS / PS bindings become DX12 descriptor
-  // tables laid out like the root signature (14 CBV + 32 SRV [+ 8 UAV for PS], 16 samplers) in shader-visible heaps.
+  // tables laid out like the root signature (14 CBV; 32 SRV + 8 UAV; 16 samplers) in shader-visible heaps. The constant
+  // buffers have a table of their own: the game writes new ones for nearly every draw, the textures mostly stay.
   // Identical tables are built once. Each slot is counted by what it found, so the report says how far a real draw
   // would get.
-  // Where a stage's tables are in the shader-visible heaps (ok = both built, heap not full)
+  // The root signature's tables of one stage, in this order: graphics has VS then PS, compute only its own
+  enum RootTable : uint32_t { RootCbvs, RootSrvs, RootSamplers, RootTables };
+
+  // Where a stage's tables are in the shader-visible heaps (ok = all built, heap not full)
   struct TableHandles {
     bool                        ok = false;
-    D3D12_GPU_DESCRIPTOR_HANDLE table = { }, samplers = { };
+    D3D12_GPU_DESCRIPTOR_HANDLE table[RootTables] = { };
     // Render / depth target copies this stage reads: they live in target states, the draw path moves them
     ID3D12Resource*             reads[32];        // readCount of them, the rest is not set
     uint32_t                    readCount = 0;

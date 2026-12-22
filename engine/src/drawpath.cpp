@@ -63,6 +63,8 @@ namespace nier {
     uint32_t                                        g_depthOld = 0;
     std::string                                     g_depthOldList;    // the first few
     uint64_t                                        g_heapsList = 0;   // the list id our heaps were set on
+    uint64_t                                        g_bound[2u * RootTables] = { };   // the graphics tables bound on list g_boundList
+    uint64_t                                        g_boundList = 0;
     // Census draws by target set (RT count, first RT format, DSV format, viewport size): where the passes are
     std::unordered_map<uint64_t, uint64_t>          g_targetSets;
     uint64_t                                        g_recorded = 0, g_skipped[SkipCount] = { };
@@ -855,8 +857,10 @@ namespace nier {
     setHeaps(list, frame.id);
     list->SetComputeRootSignature(root);
     list->SetPipelineState(pso);
-    list->SetComputeRootDescriptorTable(0, tables.table);
-    list->SetComputeRootDescriptorTable(1, tables.samplers);
+
+    for (uint32_t t = 0; t < RootTables; t++)
+      list->SetComputeRootDescriptorTable(t, tables.table[t]);
+
     list->Dispatch(x, y, z);
     frameNote({ reinterpret_cast<uintptr_t>(cs), FrameNoteDispatch, x, y * z });
     g_dispatches++;
@@ -1092,10 +1096,22 @@ namespace nier {
 
     setHeaps(list, frame.id);
     list->SetPipelineState(state.Get());
-    list->SetGraphicsRootDescriptorTable(0, tables[0].table);
-    list->SetGraphicsRootDescriptorTable(1, tables[0].samplers);
-    list->SetGraphicsRootDescriptorTable(2, tables[1].table);
-    list->SetGraphicsRootDescriptorTable(3, tables[1].samplers);
+
+    // Tables bound earlier in this list stay bound (a dispatch has its own)
+    if (g_boundList != frame.id) {
+      std::memset(g_bound, 0, sizeof(g_bound));
+      g_boundList = frame.id;
+    }
+
+    for (uint32_t i = 0; i < 2u * RootTables; i++) {
+      auto table = tables[i / RootTables].table[i % RootTables];
+
+      if (g_bound[i] != table.ptr) {
+        list->SetGraphicsRootDescriptorTable(i, table);
+        g_bound[i] = table.ptr;
+      }
+    }
+
     list->IASetVertexBuffers(0, 8, vbs);
 
     if (indexed)

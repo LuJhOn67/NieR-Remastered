@@ -17,6 +17,8 @@
 
 using namespace nier;
 
+void testTables(ID3D12Device* device, IDXGIAdapter* warp);   // tables_test.cpp
+
 static std::vector<uint8_t> dds(uint32_t w, uint32_t h, uint32_t mips, const char* fourcc, uint32_t bits, size_t total) {
   std::vector<uint8_t> d(total, 0);
   std::memcpy(d.data(), "DDS ", 4);
@@ -291,6 +293,8 @@ int main() {
     Sleep(10);
   }
   assert(raw->Release() == 0);                      // ours was the last reference
+
+  testTables(device.Get(), warp.Get());
 
   // A removed device: the hang report runs through (no log file here), a healthy queue does not count as stopped
   Microsoft::WRL::ComPtr<ID3D12Device5> device5;

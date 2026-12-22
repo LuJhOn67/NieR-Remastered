@@ -100,7 +100,7 @@ namespace nier {
   inline std::atomic<uint32_t> g_copyVersion{ 0 };
   DxFind dx12FindCopy(BindKind kind, const void* key, DxCopy& out);
   ID3D12Device* dx12Device();   // null until the worker made it, or after it failed
-  // Compute: root signature {CBV 14 + SRV 32 + UAV 8 table, 16 samplers table}; a PSO per game compute shader
+  // Compute: root signature {14 CBVs; 32 SRVs + 8 UAVs; 16 samplers}; a PSO per game compute shader
   // (key: its ID3D11ComputeShader*), made on first use from its DXBC; null if it failed (kept failed)
   ID3D12RootSignature* dx12ComputeRootSignature();
   ID3D12PipelineState* dx12ComputePipeline(const void* cs, const std::vector<uint8_t>* bytecode);

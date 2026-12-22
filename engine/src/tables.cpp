@@ -28,7 +28,7 @@ namespace nier {
     constexpr UINT TableCbv = 14u, TableSrv = 32u, TableUav = 8u, TableSamplers = 16u;
     constexpr UINT ResourceDescriptors = 1000000u;   // D3D12 tier 2 max
     constexpr UINT FrameSegments = 3u;               // one part per frame in flight: the GPU may still read the last two
-    constexpr UINT SegmentSize = ResourceDescriptors / FrameSegments;   // 333333: one census frame needs ~290000 (~5300 x 54 worst seen)
+    constexpr UINT SegmentSize = ResourceDescriptors / FrameSegments;   // 333333: one frame needed 119424 at 3726 draws with CBVs and SRVs in one table
     constexpr UINT SamplerDescriptors = 2048u;       // the D3D12 limit of a shader-visible sampler heap
 
     enum Result : uint32_t { ROk, REmpty, RUnregistered, RNoCopy, RStale, RUnaligned, RBadView, RFormat, RSrgb,
@@ -46,7 +46,18 @@ namespace nier {
     std::vector<SamplerSet>            g_samplerSets;     // the tables in the sampler heap, kept from census to census
     bool                               g_failed = false;
     bool                               g_skipUnused = false;   // binding tier 3: slots a shader never reads can stay unwritten
-    std::unordered_map<uint64_t, UINT> g_tables;          // content -> first descriptor (this census)
+    std::unordered_map<uint64_t, UINT> g_cbvTables, g_srvTables;   // content -> first descriptor (this census), all stages
+    // The SRV table each stage had last. The next draw mostly has the same textures: then nothing is looked up or hashed.
+    // Kept only when every view's copy was found and none is in the ring; good until g_copyVersion moves or the frame ends
+    struct LastSrvs {
+      bool            valid = false;
+      uint32_t        srvUsed, uavUsed;
+      const void*     srv[TableSrv];
+      UINT            first;
+      ID3D12Resource* reads[TableSrv];
+      uint32_t        readCount;
+    };
+    LastSrvs                           g_lastSrvs[2];
     std::unordered_map<uint64_t, UINT> g_samplerTableOf;  // used slots + sampler objects -> first descriptor (this census: the objects can be freed)
     // Per-frame caches (cleared in tablesBegin): frameRetire keeps every ID3D12Resource alive across the whole
     // frame, and D3D11 sampler states are ~10 immutable objects; avoids repeating GetDesc on every draw
@@ -71,7 +82,7 @@ namespace nier {
     std::unordered_map<const void*, Known>                   g_found;
     uint32_t                                                 g_foundVersion = 0;
     uint64_t                           g_results[SlotCount][ResultCount];
-    uint64_t                           g_draws, g_built, g_reused, g_samplerBuilt;
+    uint64_t                           g_draws, g_cbvBuilt, g_cbvReused, g_srvBuilt, g_srvReused, g_srvSame, g_samplerBuilt;
     uint64_t                           g_ticks[3];             // QueryPerformanceCounter time: sampler table, lookups + hash, find or build
     char                               g_firstBad[160];   // the first view that did not fit, for the log
     char                               g_firstFormat[160]; // the first view whose format the copy cannot take
@@ -136,11 +147,12 @@ namespace nier {
       return h;
     }
 
-    void lookup(const void* obj, Found& f) {
+    // Whether the copy is in the ring, so its place changes with every write
+    bool lookup(const void* obj, Found& f) {
       f = { REmpty, D3D12_RESOURCE_FLAG_NONE, nullptr, 0, 0 };
 
       if (!obj)
-        return;
+        return false;
 
       auto it = g_found.find(obj);
       Known k = { };
@@ -150,12 +162,12 @@ namespace nier {
 
         if (!k.ring) {
           f = k.found;
-          return;
+          return false;
         }
       } else {
         if (!bindFind(obj, k.key, k.kind)) {
           f.r = RUnregistered;
-          return;
+          return false;
         }
 
         k.ring = k.kind == BindKind::DynamicCB || k.kind == BindKind::DynamicBuffer || k.kind == BindKind::Structured;
@@ -174,6 +186,13 @@ namespace nier {
         k.found = f;
         g_found.emplace(obj, k);
       }
+
+      return k.ring;
+    }
+
+    // The copy is part of the key: an object whose copy was made again needs a new descriptor
+    uint64_t slotKey(uint64_t h, const void* obj, const Found& f) {
+      return hashMix(hashMix(hashMix(h, reinterpret_cast<uintptr_t>(obj)), reinterpret_cast<uintptr_t>(f.resource)), f.offset ^ f.r);
     }
 
     Result writeCbv(ID3D12Device* device, const Found& f, D3D12_CPU_DESCRIPTOR_HANDLE dst) {
@@ -434,14 +453,16 @@ namespace nier {
 
   void tablesBegin() {
     static UINT part = 0;   // counts our frames, not the game's: its number can jump and land on a part still in use
-    g_tables.clear();
+    g_cbvTables.clear();
+    g_srvTables.clear();
+    g_lastSrvs[0].valid = g_lastSrvs[1].valid = false;
     g_resDesc.clear();
     g_samplerCache.clear();
     g_samplerTableOf.clear();
     g_found.clear();
     g_used = part++ % FrameSegments * SegmentSize;
     g_segmentEnd = g_used + SegmentSize;
-    g_draws = g_built = g_reused = g_samplerBuilt = 0;
+    g_draws = g_cbvBuilt = g_cbvReused = g_srvBuilt = g_srvReused = g_srvSame = g_samplerBuilt = 0;
     std::memset(g_ticks, 0, sizeof(g_ticks));
     std::memset(g_results, 0, sizeof(g_results));
     g_firstBad[0] = g_firstFormat[0] = 0;
@@ -470,42 +491,56 @@ namespace nier {
     bool samplersOk = samplers != UINT_MAX;
 
     if (samplersOk)
-      out.samplers = gpuAt(g_samplerHeap.Get(), g_samplerInc, samplers);
+      out.table[RootSamplers] = gpuAt(g_samplerHeap.Get(), g_samplerInc, samplers);
 
     stamp(t1);
 
     // Read before any lookup: a change during this draw clears the cache on the next one
     if (uint32_t version = g_copyVersion.load(); version != g_foundVersion) {
       g_found.clear();
+      g_lastSrvs[0].valid = g_lastSrvs[1].valid = false;
       g_foundVersion = version;
     }
 
     // Identical tables are built once: same objects and, for ring copies, the same version (the game rewrites a
     // constant buffer between draws, each write lands somewhere else in the ring)
     Found cbs[TableCbv], srvs[TableSrv];
-    uint64_t h = stage + 1u;
 
     // Tier 3: a slot the shader never reads is neither looked up, hashed nor written (it stays as it was)
     const uint32_t cbUsed = (g_skipUnused ? b.cbUsed : ~0u) & ((1u << TableCbv) - 1u);
     const uint32_t srvUsed = g_skipUnused ? uint32_t(b.srvUsed) : ~0u;
-    const uint32_t uavUsed = (g_skipUnused ? uint32_t(b.uavUsed) : ~0u) & ((1u << TableUav) - 1u);
+    const uint32_t uavUsed = stage == 0u ? 0u : (g_skipUnused ? uint32_t(b.uavUsed) : ~0u) & ((1u << TableUav) - 1u);
 
-    // Which slots the shader reads is part of the key: a table that skipped a slot must not serve a shader that reads it
-    h = hashMix(hashMix(h, cbUsed), srvUsed);
-
-    if (stage == 1u)
-      h = hashMix(h, uavUsed);
+    // Which slots the shader reads is part of the keys: a table that skipped a slot must not serve a shader that reads it
+    uint64_t cbvKey = hashMix(0, cbUsed);
 
     for (uint32_t m = cbUsed; m; m &= m - 1u) {
       UINT i = std::countr_zero(m);
       lookup(b.cb[i], cbs[i]);
-      h = hashMix(hashMix(h, reinterpret_cast<uintptr_t>(b.cb[i])), cbs[i].offset ^ cbs[i].r);
+      cbvKey = slotKey(cbvKey, b.cb[i], cbs[i]);
     }
 
-    for (uint32_t m = srvUsed; m; m &= m - 1u) {
+    LastSrvs* last = stage < 2u ? &g_lastSrvs[stage] : nullptr;
+    bool same = last && last->valid && last->srvUsed == srvUsed && last->uavUsed == uavUsed;
+
+    for (uint32_t m = srvUsed; m && same; m &= m - 1u) {
       UINT i = std::countr_zero(m);
-      lookup(b.srv[i], srvs[i]);
-      h = hashMix(hashMix(h, reinterpret_cast<uintptr_t>(b.srv[i])), srvs[i].offset ^ srvs[i].r);
+      same = last->srv[i] == b.srv[i];
+    }
+
+    uint64_t srvKey = hashMix(hashMix(0, srvUsed), uavUsed);
+    bool steady = true;   // every view's copy is found and stays where it is
+
+    if (same) {
+      out.readCount = last->readCount;
+      std::copy_n(last->reads, last->readCount, out.reads);
+    }
+
+    for (uint32_t m = same ? 0u : srvUsed; m; m &= m - 1u) {
+      UINT i = std::countr_zero(m);
+      bool ring = lookup(b.srv[i], srvs[i]);
+      steady = steady && !ring && (srvs[i].r == ROk || srvs[i].r == REmpty);
+      srvKey = slotKey(srvKey, b.srv[i], srvs[i]);
 
       // Target and UAV copies change state during a census: the draw path moves the ones this stage reads
       if (srvs[i].flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
@@ -513,78 +548,103 @@ namespace nier {
         out.reads[out.readCount++] = srvs[i].resource;
     }
 
-    if (stage == 2u) {
-      for (UINT i = 0; i < TableUav; i++)
-        h = hashMix(h, reinterpret_cast<uintptr_t>(b.uav[i]));
+    stamp(t2);
+
+    // The table's first descriptor, UINT_MAX when this frame's part of the heap is full; fresh: it has to be written
+    auto tableFor = [](std::unordered_map<uint64_t, UINT>& tables, uint64_t key, UINT size, bool& fresh) {
+      if (auto it = tables.find(key); it != tables.end()) {
+        fresh = false;
+        return it->second;
+      }
+
+      fresh = g_used + size <= g_segmentEnd;
+
+      if (!fresh)
+        return UINT_MAX;
+
+      UINT first = g_used;
+      g_used += size;
+      tables.emplace(key, first);
+      return first;
+    };
+
+    bool fresh = false;
+    const UINT cbvs = tableFor(g_cbvTables, cbvKey, TableCbv, fresh);
+
+    if (fresh) {
+      g_cbvBuilt++;
+
+      // The slots skipped above stay as they were
+      for (uint32_t m = cbUsed; m; m &= m - 1u) {
+        UINT i = std::countr_zero(m);
+        g_results[SlotCbv][writeCbv(device, cbs[i], at(g_heap.Get(), g_inc, cbvs + i))]++;
+      }
+    } else if (cbvs == UINT_MAX) {
+      g_results[SlotCbv][RHeapFull]++;
+    } else {
+      g_cbvReused++;
     }
 
-    stamp(t2);
-    auto timed = [&] {
-      if (!sample)
-        return;
+    UINT views;
 
+    if (same) {
+      views = last->first;
+      fresh = false;
+      g_srvSame++;
+    } else {
+      // shortcut: compute's SRV / UAV tables are never reused (their written copies are found while writing the UAVs);
+      // dispatches are a few hundred per frame. The heap position makes their keys one of a kind
+      views = tableFor(g_srvTables, stage == 2u ? hashMix(srvKey, g_used + 1u) : srvKey, TableSrv + TableUav, fresh);
+
+      if (views == UINT_MAX)
+        g_results[SlotSrv][RHeapFull]++;
+      else
+        (fresh ? g_srvBuilt : g_srvReused)++;
+    }
+
+    if (fresh) {
+      for (uint32_t m = srvUsed; m; m &= m - 1u) {
+        UINT i = std::countr_zero(m);
+        g_results[SlotSrv][writeSrv(device, b.srv[i], srvs[i], at(g_heap.Get(), g_inc, views + i))]++;
+      }
+
+      // The Hw state cache keeps no pixel shader UAVs (none seen bound): null ones keep the table valid
+      for (uint32_t m = stage == 1u ? uavUsed : 0u; m; m &= m - 1u)
+        nullUav(device, at(g_heap.Get(), g_inc, views + TableSrv + std::countr_zero(m)));
+
+      for (UINT i = 0; i < (stage == 2u ? TableUav : 0u); i++) {
+        ID3D12Resource* written = nullptr;
+        g_results[SlotUav][writeUav(device, b.uav[i], at(g_heap.Get(), g_inc, views + TableSrv + i), written)]++;
+
+        if (written)
+          out.writes[out.writeCount++] = written;
+      }
+    }
+
+    if (last && !same) {
+      last->valid = steady && views != UINT_MAX;
+      last->srvUsed = srvUsed;
+      last->uavUsed = uavUsed;
+      last->first = views;
+      last->readCount = out.readCount;
+      std::copy_n(b.srv, TableSrv, last->srv);
+      std::copy_n(out.reads, out.readCount, last->reads);
+    }
+
+    out.ok = samplersOk && cbvs != UINT_MAX && views != UINT_MAX;
+
+    if (out.ok) {
+      out.table[RootCbvs] = gpuAt(g_heap.Get(), g_inc, cbvs);
+      out.table[RootSrvs] = gpuAt(g_heap.Get(), g_inc, views);
+    }
+
+    if (sample) {
       ::QueryPerformanceCounter(&t3);
       g_ticks[0] += uint64_t(t1.QuadPart - t0.QuadPart);
       g_ticks[1] += uint64_t(t2.QuadPart - t1.QuadPart);
       g_ticks[2] += uint64_t(t3.QuadPart - t2.QuadPart);
-    };
-
-    if (auto it = g_tables.find(h); it != g_tables.end() && stage != 2u) {
-      g_reused++;
-      out.table = gpuAt(g_heap.Get(), g_inc, it->second);
-      out.ok = samplersOk;
-      timed();
-      return out;
     }
 
-    // shortcut: compute tables are never reused (their written copies are found while writing the UAVs); dispatches
-    // are a few hundred per frame
-    UINT size = TableCbv + TableSrv + (stage >= 1u ? TableUav : 0u);
-
-    if (g_used + size > g_segmentEnd) {
-      for (auto cb : b.cb)
-        g_results[SlotCbv][cb ? RHeapFull : REmpty]++;
-
-      for (auto srv : b.srv)
-        g_results[SlotSrv][srv ? RHeapFull : REmpty]++;
-
-      return out;
-    }
-
-    UINT first = g_used;
-    g_used += size;
-
-    if (stage != 2u)
-      g_tables.emplace(h, first);
-
-    g_built++;
-
-    // The slots skipped above stay as they were: a table writes about 8 of its 46 slots instead of all of them
-    for (uint32_t m = cbUsed; m; m &= m - 1u) {
-      UINT i = std::countr_zero(m);
-      g_results[SlotCbv][writeCbv(device, cbs[i], at(g_heap.Get(), g_inc, first + i))]++;
-    }
-
-    for (uint32_t m = srvUsed; m; m &= m - 1u) {
-      UINT i = std::countr_zero(m);
-      g_results[SlotSrv][writeSrv(device, b.srv[i], srvs[i], at(g_heap.Get(), g_inc, first + TableCbv + i))]++;
-    }
-
-    // The Hw state cache keeps no pixel shader UAVs (none seen bound): null ones keep the table valid
-    for (uint32_t m = stage == 1u ? uavUsed : 0u; m; m &= m - 1u)
-      nullUav(device, at(g_heap.Get(), g_inc, first + TableCbv + TableSrv + std::countr_zero(m)));
-
-    for (UINT i = 0; i < (stage == 2u ? TableUav : 0u); i++) {
-      ID3D12Resource* written = nullptr;
-      g_results[SlotUav][writeUav(device, b.uav[i], at(g_heap.Get(), g_inc, first + TableCbv + TableSrv + i), written)]++;
-
-      if (written)
-        out.writes[out.writeCount++] = written;
-    }
-
-    out.table = gpuAt(g_heap.Get(), g_inc, first);
-    out.ok = samplersOk;
-    timed();
     return out;
   }
 
@@ -600,9 +660,11 @@ namespace nier {
       return;
 
     char buf[700];
-    snprintf(buf, sizeof(buf), "  tables: %llu draws -> %llu VS / PS tables built, %llu reused, %u of %u descriptors; "
-      "%u sampler tables (%llu new)", static_cast<unsigned long long>(g_draws), static_cast<unsigned long long>(g_built),
-      static_cast<unsigned long long>(g_reused), g_used % SegmentSize, SegmentSize, uint32_t(g_samplerSets.size()),
+    snprintf(buf, sizeof(buf), "  tables: %llu draws -> CBV %llu built, %llu reused; SRV %llu built, %llu reused, %llu same as the "
+      "last draw's; %u of %u descriptors; %u sampler tables (%llu new)", static_cast<unsigned long long>(g_draws),
+      static_cast<unsigned long long>(g_cbvBuilt), static_cast<unsigned long long>(g_cbvReused),
+      static_cast<unsigned long long>(g_srvBuilt), static_cast<unsigned long long>(g_srvReused),
+      static_cast<unsigned long long>(g_srvSame), g_used % SegmentSize, SegmentSize, uint32_t(g_samplerSets.size()),
       static_cast<unsigned long long>(g_samplerBuilt));
     lines.push_back(buf);
 
