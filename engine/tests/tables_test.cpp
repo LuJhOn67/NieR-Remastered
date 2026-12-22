@@ -85,7 +85,7 @@ namespace nier {
 
   bool dx12EnsureGpuResource(void* key) { return g_copies.count(key) != 0; }
   ID3D12RootSignature* dx12ComputeRootSignature() { return g_csRoot.Get(); }
-  ID3D12PipelineState* dx12ComputePipeline(const void*, const std::vector<uint8_t>*) { return g_csPso.Get(); }
+  ID3D12PipelineState* dx12ComputePipeline(const std::shared_ptr<const std::vector<uint8_t>>&) { return g_csPso.Get(); }
 
   // Draws are not recorded here
   DxPso dx12FindPipeline(uint64_t, ComPtr<ID3D12PipelineState>*) { return DxPso(); }
@@ -130,7 +130,7 @@ static void testDispatches(ID3D12Device* device, ID3D11Device* d3d11) {
   assert(SUCCEEDED(d3d11->CreateUnorderedAccessView(list.Get(), &vd, &uav)));
   StageBindings b;
   b.uav[1] = uav.Get();
-  const std::vector<uint8_t> bytecode(1);
+  const auto bytecode = std::make_shared<const std::vector<uint8_t>>(1);
   const uint32_t groups[6] = { 99u, 99u, 99u, 2u, 1u, 1u };
 
   drawPathBegin(true);
@@ -138,11 +138,11 @@ static void testDispatches(ID3D12Device* device, ID3D11Device* d3d11) {
   assert(tables.ok && tables.writeCount == 1u);
   drawPathFill(args.Get(), groups, sizeof(groups));
   drawPathCounterSet(list.Get(), 3u);
-  drawPathDispatch(&bytecode, &bytecode, tables, 0u, 0u, 0u, args.Get(), 12u);     // 3 + 2 groups of 5 = 13
-  drawPathDispatch(&bytecode, &bytecode, tables, 0u, 0u, 0u, lone.Get(), 0u);      // args unknown: skipped
+  drawPathDispatch(&bytecode, bytecode, tables, 0u, 0u, 0u, args.Get(), 12u);     // 3 + 2 groups of 5 = 13
+  drawPathDispatch(&bytecode, bytecode, tables, 0u, 0u, 0u, lone.Get(), 0u);      // args unknown: skipped
   drawPathCounterCopy(args.Get(), 12u, list.Get());
-  drawPathDispatch(&bytecode, &bytecode, tables, 0u, 0u, 0u, args.Get(), 12u);     // 13 + 13 groups of 5 = 78
-  drawPathDispatch(&bytecode, &bytecode, tables, 1u, 2u, 1u, nullptr, 0u);         // direct: + 10 = 88
+  drawPathDispatch(&bytecode, bytecode, tables, 0u, 0u, 0u, args.Get(), 12u);     // 13 + 13 groups of 5 = 78
+  drawPathDispatch(&bytecode, bytecode, tables, 1u, 2u, 1u, nullptr, 0u);         // direct: + 10 = 88
   drawPathCounterCopy(result.Get(), 4u, list.Get());
   drawPathCounterCopy(result.Get(), Bytes, list.Get());                            // past the end: ignored
   drawPathEnd(nullptr);

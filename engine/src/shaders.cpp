@@ -37,7 +37,8 @@ namespace nier {
 
     using Blob = std::shared_ptr<const std::vector<uint8_t>>;
     using Layout = std::shared_ptr<const std::vector<PipelineElement>>;
-    using Triple = std::tuple<const void*, const void*, const void*, uint64_t, uint32_t>;   // + fixed state hash, topology
+    // + fixed state hash, topology, g_replaced
+    using Triple = std::tuple<const void*, const void*, const void*, uint64_t, uint32_t, uint64_t>;
 
     CreateLayoutFn         g_createLayout = nullptr;
     CreateVsFn             g_createVs = nullptr;
@@ -54,15 +55,16 @@ namespace nier {
     std::map<uint32_t, uint32_t>               g_versions;   // DXBC version token -> shaders
 
     std::atomic<uint64_t>  g_vsCount, g_psCount, g_csCount, g_layoutCount, g_pipelines, g_unknown;
-    // shortcut: a shader / layout made at an address the game used before keeps the old combination's PSO (g_seen
-    // and the PSO map are keyed by address). Counted here; fix before the draw path uses the PSOs if it is not 0
+    // Shaders / layouts made with other contents at an address the game used before. Part of every key (they hold only
+    // addresses), so the old PSOs are not used again.
+    // shortcut: each one makes all pipelines anew (about one a session); an id per shader if it gets frequent
     std::atomic<uint64_t>  g_replaced;
     thread_local Triple    t_last;
     thread_local uint64_t  t_lastKey = 0;
 
     uint64_t keyOf(const Triple& t) {
-      uint64_t v[5] = { uint64_t(std::get<0>(t)), uint64_t(std::get<1>(t)), uint64_t(std::get<2>(t)), std::get<3>(t),
-        std::get<4>(t) };
+      uint64_t v[6] = { uint64_t(std::get<0>(t)), uint64_t(std::get<1>(t)), uint64_t(std::get<2>(t)), std::get<3>(t),
+        std::get<4>(t), std::get<5>(t) };
       uint64_t h = 0xCBF29CE484222325ull;
 
       for (uint64_t x : v)
@@ -80,7 +82,7 @@ namespace nier {
       std::lock_guard lock(g_lock);
       auto& slot = map[impl];
 
-      if (slot)
+      if (slot && *slot != *blob)
         g_replaced.fetch_add(1, std::memory_order_relaxed);
 
       slot = std::move(blob);
@@ -150,7 +152,7 @@ namespace nier {
       std::lock_guard lock(g_lock);
       auto& slot = g_layouts[field<void*>(hw, 0x130)];
 
-      if (slot)
+      if (slot && *slot != *layout)
         g_replaced.fetch_add(1, std::memory_order_relaxed);
 
       slot = std::move(layout);
@@ -225,7 +227,8 @@ namespace nier {
                   : hwType == 5u ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH
                   : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
 
-    Triple key(vsImpl, psImpl, layoutImpl, fixed ? fixed->hash : 0ull, uint32_t(topology));
+    Triple key(vsImpl, psImpl, layoutImpl, fixed ? fixed->hash : 0ull, uint32_t(topology),
+      g_replaced.load(std::memory_order_relaxed));
 
     // Consecutive draws usually share their shaders
     if (key == t_last)
@@ -293,8 +296,8 @@ namespace nier {
       }
     }
 
-    log("%3us shaders: +%llu VS, +%llu PS, +%llu CS, +%llu layouts | new pipelines %llu (unknown shaders %llu, made at a "
-      "reused address %llu) | totals%s", seconds, static_cast<unsigned long long>(vs), static_cast<unsigned long long>(ps),
+    log("%3us shaders: +%llu VS, +%llu PS, +%llu CS, +%llu layouts | new pipelines %llu (unknown shaders %llu, other "
+      "contents at a reused address %llu) | totals%s", seconds, static_cast<unsigned long long>(vs), static_cast<unsigned long long>(ps),
       static_cast<unsigned long long>(cs),
       static_cast<unsigned long long>(layouts), static_cast<unsigned long long>(pipelines),
       static_cast<unsigned long long>(unknown), static_cast<unsigned long long>(g_replaced.load(std::memory_order_relaxed)),

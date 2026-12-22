@@ -912,13 +912,13 @@ namespace nier {
   }
 
 
-  void drawPathDispatch(const void* cs, const std::vector<uint8_t>* bytecode, const TableHandles& tables, UINT x, UINT y, UINT z,
+  void drawPathDispatch(const void* cs, const std::shared_ptr<const std::vector<uint8_t>>& bytecode, const TableHandles& tables, UINT x, UINT y, UINT z,
       ID3D11Resource* argsBuffer, UINT offset) {
     if (!bytecode)
       return void(g_dispatchSkipped[DsShader]++);
 
     // Before the list lock: a first use compiles the PSO, and the game's main thread waits on that lock to change frames
-    ID3D12PipelineState* pso = dx12ComputePipeline(cs, bytecode);
+    ID3D12PipelineState* pso = dx12ComputePipeline(bytecode);
     ID3D12RootSignature* root = dx12ComputeRootSignature();
 
     if (!pso || !root)

@@ -19,6 +19,7 @@
 using namespace nier;
 
 void testTables(ID3D12Device* device, IDXGIAdapter* warp);   // tables_test.cpp
+void testShaders();   // shaders_test.cpp
 
 static std::vector<uint8_t> dds(uint32_t w, uint32_t h, uint32_t mips, const char* fourcc, uint32_t bits, size_t total) {
   std::vector<uint8_t> d(total, 0);
@@ -304,6 +305,7 @@ int main() {
   assert(isBlack(0xFF000000u, rgba8) && !isBlack(0x00100000u, rgba8) && !colorLayout(DXGI_FORMAT_R16G16B16A16_FLOAT));
 
   testTables(device.Get(), warp.Get());
+  testShaders();
 
   // A removed device: the hang report runs through (no log file here), a healthy queue does not count as stopped
   Microsoft::WRL::ComPtr<ID3D12Device5> device5;

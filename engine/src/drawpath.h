@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
+#include <vector>
 
 #include <d3d11.h>
 
@@ -26,7 +28,7 @@ namespace nier {
   void drawPathCopy(ID3D11DeviceContext* d3d, ID3D11Resource* src, ID3D11Resource* dst, const int* rect);
   // Same, a compute dispatch: the game's CS (ID3D11ComputeShader*, its DXBC) with its tables (stage 2)
   // args: the game's buffer with the group counts at byte `offset` (indirect), null = x, y, z
-  void drawPathDispatch(const void* cs, const std::vector<uint8_t>* bytecode, const TableHandles& tables, UINT x, UINT y, UINT z,
+  void drawPathDispatch(const void* cs, const std::shared_ptr<const std::vector<uint8_t>>& bytecode, const TableHandles& tables, UINT x, UINT y, UINT z,
     ID3D11Resource* args, UINT offset);
   // Same: contents the CPU gave a buffer that compute can write, onto our copy of it
   void drawPathFill(ID3D11Resource* game, const void* data, uint32_t size);

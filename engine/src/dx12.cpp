@@ -78,7 +78,7 @@ namespace nier {
     ComPtr<ID3D12RootSignature>       g_rootSignature, g_computeRoot;
     std::atomic<bool>                 g_computeRootReady{ false };
     std::mutex                        g_csLock;
-    std::unordered_map<const void*, ComPtr<ID3D12PipelineState>> g_csPsos;   // ID3D11ComputeShader* -> PSO (null = failed)
+    std::unordered_map<std::shared_ptr<const std::vector<uint8_t>>, ComPtr<ID3D12PipelineState>> g_csPsos;   // DXBC -> PSO (null = failed)
     std::atomic<uint64_t>             g_csOk, g_csFailed;
 
     std::atomic<uint64_t>             g_psoOk, g_psoFailed;
@@ -974,20 +974,20 @@ namespace nier {
   }
 
 
-  ID3D12PipelineState* dx12ComputePipeline(const void* cs, const std::vector<uint8_t>* bytecode) {
+  ID3D12PipelineState* dx12ComputePipeline(const std::shared_ptr<const std::vector<uint8_t>>& bytecode) {
     ID3D12RootSignature* root = dx12ComputeRootSignature();
 
-    if (!cs || !root || !g_device || g_broken)
+    if (!bytecode || !root || !g_device || g_broken)
       return nullptr;
 
     std::lock_guard lock(g_csLock);
-    auto it = g_csPsos.find(cs);
+    auto it = g_csPsos.find(bytecode);
 
     if (it == g_csPsos.end()) {
       // Made on first use (census only, render thread): the game's DXBC as it is, D3D12 takes it like D3D11
       ComPtr<ID3D12PipelineState> pso;
 
-      if (bytecode && !bytecode->empty()) {
+      if (!bytecode->empty()) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC d = { };
         d.pRootSignature = root;
         d.CS = { bytecode->data(), bytecode->size() };
@@ -998,7 +998,7 @@ namespace nier {
       }
 
       (pso ? g_csOk : g_csFailed).fetch_add(1, std::memory_order_relaxed);
-      it = g_csPsos.emplace(cs, std::move(pso)).first;
+      it = g_csPsos.emplace(bytecode, std::move(pso)).first;
     }
 
     return it->second.Get();

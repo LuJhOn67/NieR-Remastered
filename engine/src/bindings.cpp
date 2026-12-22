@@ -898,9 +898,9 @@ namespace nier {
     if (args) {
       g_census.indirect++;
       count(CatVb, args);
-      drawPathDispatch(cs.Get(), bytecode.get(), tables, 0u, 0u, 0u, args, offset);
+      drawPathDispatch(cs.Get(), bytecode, tables, 0u, 0u, 0u, args, offset);
     } else {
-      drawPathDispatch(cs.Get(), bytecode.get(), tables, desc[0], desc[1], desc[2], nullptr, 0u);
+      drawPathDispatch(cs.Get(), bytecode, tables, desc[0], desc[1], desc[2], nullptr, 0u);
     }
   }
 

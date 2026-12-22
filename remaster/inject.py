@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -49,6 +50,13 @@ def first_mip(dds):
     return fourcc, width, height, dds[DDS_HEADER:DDS_HEADER + size]
 
 
+def note_key(owners, shared, key, mip0):
+    """The key samples only parts of a texture: one that two different textures have goes into shared."""
+    digest = hashlib.sha1(mip0).digest()
+    if owners.setdefault(key, digest) != digest:
+        shared.add(key)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--catalog", default=os.path.join(ROOT, "catalog.json"))
@@ -57,29 +65,34 @@ def main():
 
     os.makedirs(args.out, exist_ok=True)
     written = skipped = 0
+    owners, shared = {}, set()
 
     for entry in json.load(open(args.catalog)):
-        # Every texture of the container that has an upscaled version in the cache
+        # Every texture of the container that has an upscaled version in the cache; the others only for their keys
         ids = set(entry.get("textures", {}))
-        if not ids:
-            continue
         rel = entry["container"]
-        light, _, _ = dat.read(os.path.join(RAW, rel + ".dat"))
-        heavy, _, _ = dat.read(os.path.join(RAW, rel + ".dtt"))
+        try:
+            light, _, _ = dat.read(os.path.join(RAW, rel + ".dat"))
+            heavy, _, _ = dat.read(os.path.join(RAW, rel + ".dtt"))
+        except struct.error:                     # an empty container
+            continue
         wta = next((d for n, d in light if n.endswith(".wta")), None)
         wtp_data = next((d for n, d in heavy if n.endswith(".wtp")), None)
         if wta is None or wtp_data is None:
             continue
         _, textures = wtp.unpack(wta, wtp_data)
 
-        for tid in ids & set(textures):
-            src = textures[tid]
-            cached = os.path.join(CACHE, hashlib.sha1(src).hexdigest()[:20] + ".dds")
+        for tid, src in textures.items():
             info = first_mip(src)
-            if info is None or not os.path.exists(cached):
+            if info is None:
                 continue
             fourcc, width, height, mip0 = info
-            dst = os.path.join(args.out, f"{texture_key(mip0, width, height):016x}.dds")
+            key = f"{texture_key(mip0, width, height):016x}"
+            note_key(owners, shared, key, mip0)
+            cached = os.path.join(CACHE, hashlib.sha1(src).hexdigest()[:20] + ".dds")
+            if tid not in ids or not os.path.exists(cached):
+                continue
+            dst = os.path.join(args.out, key + ".dds")
             if os.path.exists(dst):
                 skipped += 1
                 continue
@@ -90,7 +103,15 @@ def main():
             shutil.copyfile(cached, dst)
             written += 1
 
-    print(f"{written} textures written to {args.out} ({skipped} shared)")
+    removed = 0
+    for key in shared:
+        dst = os.path.join(args.out, key + ".dds")
+        if os.path.exists(dst):
+            os.remove(dst)
+            removed += 1
+
+    print(f"{written} textures written to {args.out} ({skipped} already there, {removed} removed: "
+          "their key fits two different textures)")
 
 
 if __name__ == "__main__":

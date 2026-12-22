@@ -37,6 +37,8 @@ namespace nier {
     uint32_t    format = 0;             // DXGI_FORMAT
     uint32_t    slot = 0;
     uint32_t    offset = 0;
+
+    bool operator==(const PipelineElement&) const = default;
   };
 
   struct PipelineJob {
@@ -135,10 +137,10 @@ namespace nier {
     return c.size && (c.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && !dx12Written(c.resource.Get()) ? DxFind::Stale : DxFind::Ok;
   }
   ID3D12Device* dx12Device();   // null until the worker made it, or after it failed
-  // Compute: root signature {14 CBVs; 32 SRVs + 8 UAVs; 16 samplers}; a PSO per game compute shader
-  // (key: its ID3D11ComputeShader*), made on first use from its DXBC; null if it failed (kept failed)
+  // Compute: root signature {14 CBVs; 32 SRVs + 8 UAVs; 16 samplers}; a PSO per game compute shader,
+  // made on first use from its DXBC (the key: held, so its address is not used again); null if it failed (kept failed)
   ID3D12RootSignature* dx12ComputeRootSignature();
-  ID3D12PipelineState* dx12ComputePipeline(const void* cs, const std::vector<uint8_t>* bytecode);
+  ID3D12PipelineState* dx12ComputePipeline(const std::shared_ptr<const std::vector<uint8_t>>& bytecode);
 
   void dx12Report(uint32_t seconds);
 

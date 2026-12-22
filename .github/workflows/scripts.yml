@@ -1,0 +1,17 @@
+name: Installer and tools
+
+on:
+  push:
+    branches: [main]
+    paths: ["install/**", "remaster/**", ".github/workflows/scripts.yml"]
+  pull_request:
+    paths: ["install/**", "remaster/**", ".github/workflows/scripts.yml"]
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install numpy pillow
+      - run: python install/test_install.py
+      - run: python remaster/test_inject.py
