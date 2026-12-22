@@ -40,8 +40,12 @@ namespace nier {
     uint64_t pso;                                 // the game's PSO hash, or its compute shader
     uint32_t kind;                                // Hw draw slot 0-5, FrameNoteDispatch for a dispatch
     uint32_t count, instances;                    // vertices or indices and instances; groups x and y * z for a dispatch
+    uint64_t cbvs[2] = { };                       // a draw's VS and PS constant buffer tables
   };
   constexpr uint32_t FrameNoteDispatch = 6u;
+
+  // Called at the end of the hang report (on its thread) to save what the draws from `finished` to `started` used
+  inline void (*g_hangDump)(const std::vector<FrameNote>& notes, uint32_t finished, uint32_t started) = nullptr;
 
   // Render thread, frameList()'s lock held: call right after recording the draw or dispatch
   void frameNote(const FrameNote& note);

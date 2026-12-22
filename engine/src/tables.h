@@ -44,6 +44,11 @@ namespace nier {
   // The root signature every game shader gets (graphics: VS and PS tables, or compute), null if it failed. Any thread
   Microsoft::WRL::ComPtr<ID3D12RootSignature> tablesRootSignature(ID3D12Device* device, bool compute);
 
+  // The constant buffers written into the table at GPU handle `table` (last FrameSlots frames). After a GPU hang only:
+  // nothing records then
+  struct TableCb { uint64_t table; ID3D12Resource* resource; uint64_t offset, size; uint32_t slot; };
+  std::vector<TableCb> tablesCbs(uint64_t table);
+
   void tablesBegin();   // the next part of the descriptor heap (a third of it)
   TableHandles tablesDraw(uint32_t stage, const StageBindings& b, bool sample = false);   // sample: time this call (the report scales)
   void tablesReport(std::vector<std::string>& lines, double scale);

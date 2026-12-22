@@ -84,7 +84,9 @@ namespace nier {
     std::atomic<uint64_t>             g_psoOk, g_psoFailed;
     std::mutex                        g_psoLock;
     // null = failed. shortcut: kept for the whole run (hundreds to a few thousand); free per area if memory gets tight
+    using ShaderCode = std::shared_ptr<const std::vector<uint8_t>>;
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> g_psos;
+    std::unordered_map<uint64_t, std::pair<ShaderCode, ShaderCode>> g_psoCode;   // same lock, for hangDump
     std::unordered_map<uint64_t, std::pair<DxbcUse, DxbcUse>> g_psoUse;   // under g_psoLock too: VS and PS slots
     std::atomic<uint32_t>             g_psoLogged;
 
@@ -256,6 +258,57 @@ namespace nier {
       return bd;
     }
 
+    // After a GPU hang: nier_engine\hang\ gets the shaders of the draws that may hang (<pso>.vs / .ps) and what the
+    // first 16 of them had in their constant buffers (<draw>.<vs|ps>.b<slot>)
+    void hangDump(const std::vector<FrameNote>& notes, uint32_t finished, uint32_t started) {
+      const std::wstring dir = engineDir() + L"hang\\";
+      ::CreateDirectoryW(dir.c_str(), nullptr);
+      uint32_t files = 0;
+
+      auto save = [&](const std::wstring& name, const void* data, size_t size) {
+        FILE* f = nullptr;
+
+        if (!_wfopen_s(&f, (dir + name).c_str(), L"wb") && f) {
+          files += fwrite(data, 1, size, f) == size;
+          fclose(f);
+        }
+      };
+
+      for (size_t i = finished; i < notes.size() && i <= started; i++) {
+        const FrameNote& n = notes[i];
+
+        if (n.kind == FrameNoteDispatch)
+          continue;
+
+        wchar_t pso[20];
+        swprintf_s(pso, L"%llX", static_cast<unsigned long long>(n.pso));
+        std::lock_guard lock(g_psoLock);
+
+        if (auto it = g_psoCode.find(n.pso); it != g_psoCode.end()) {
+          if (auto& vs = it->second.first)
+            save(std::wstring(pso) + L".vs", vs->data(), vs->size());
+
+          if (auto& ps = it->second.second)
+            save(std::wstring(pso) + L".ps", ps->data(), ps->size());
+        }
+
+        for (uint32_t s = 0; s < 2u && i < finished + 16u; s++) {
+          for (auto& cb : tablesCbs(n.cbvs[s])) {
+            const wchar_t* stage = s ? L".ps.b" : L".vs.b";
+            const std::wstring name = std::to_wstring(i) + stage + std::to_wstring(cb.slot);
+
+            // Only the ring can be read by the CPU; an empty file is a missing buffer, ".gpu" a static one
+            if (cb.resource && cb.resource == g_ring.Get())
+              save(name, g_ringCpu + cb.offset, size_t(cb.size));
+            else
+              save(cb.resource ? name + L".gpu" : name, "", 0);
+          }
+        }
+      }
+
+      log("  %u files saved in nier_engine\\hang", files);
+    }
+
     bool createDevice() {
       ComPtr<IDXGIFactory6> factory;
       ComPtr<IDXGIAdapter1> adapter;
@@ -265,6 +318,7 @@ namespace nier {
         return false;
 
       frameTraceHangs();
+      g_hangDump = hangDump;
 
       if (FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&g_device))))
         return false;
@@ -599,6 +653,7 @@ namespace nier {
       {
         std::lock_guard lock(g_psoLock);
         g_psos[job.key] = SUCCEEDED(hr) ? pso : nullptr;
+        g_psoCode[job.key] = { job.vs, job.ps };
 
         if (known)
           g_psoUse[job.key] = { vsUse, psUse };

@@ -46,6 +46,8 @@ namespace nier {
     std::vector<SamplerSet>            g_samplerSets;     // the tables in the sampler heap, kept from census to census
     bool                               g_failed = false;
     bool                               g_skipUnused = false;   // binding tier 3: slots a shader never reads can stay unwritten
+    std::vector<TableCb> g_cbsOf[FrameSegments];   // per part of the heap, for a GPU hang report
+    UINT g_part = 0;
     std::unordered_map<uint64_t, UINT> g_cbvTables, g_srvTables;   // content -> first descriptor (this census), all stages
     // The SRV table each stage had last. The next draw mostly has the same textures: then nothing is looked up or hashed.
     // Kept only when every view's copy was found and none is in the ring; good until g_copyVersion moves or the frame ends
@@ -501,6 +503,20 @@ namespace nier {
   }
 
 
+  std::vector<TableCb> tablesCbs(uint64_t table) {
+    std::vector<TableCb> out;
+
+    for (auto& part : g_cbsOf) {
+      for (auto& cb : part) {
+        if (cb.table == table)
+          out.push_back(cb);
+      }
+    }
+
+    return out;
+  }
+
+
   void tablesBegin() {
     static UINT part = 0;   // counts our frames, not the game's: its number can jump and land on a part still in use
     g_cbvTables.clear();
@@ -510,7 +526,9 @@ namespace nier {
     g_samplerCache.clear();
     g_samplerTableOf.clear();
     g_found.clear();
-    g_used = part++ % FrameSegments * SegmentSize;
+    g_part = part++ % FrameSegments;
+    g_cbsOf[g_part].clear();
+    g_used = g_part * SegmentSize;
     g_segmentEnd = g_used + SegmentSize;
     g_draws = g_cbvBuilt = g_cbvReused = g_srvBuilt = g_srvReused = g_srvSame = g_samplerBuilt = 0;
     std::memset(g_ticks, 0, sizeof(g_ticks));
@@ -628,6 +646,8 @@ namespace nier {
       for (uint32_t m = cbUsed; m; m &= m - 1u) {
         UINT i = std::countr_zero(m);
         g_results[SlotCbv][writeCbv(device, cbs[i], at(g_heap.Get(), g_inc, cbvs + i))]++;
+        g_cbsOf[g_part].push_back({ g_heap->GetGPUDescriptorHandleForHeapStart().ptr + uint64_t(cbvs) * g_inc,
+          cbs[i].r == ROk ? cbs[i].resource : nullptr, cbs[i].offset, cbs[i].size, i });
       }
     } else if (cbvs == UINT_MAX) {
       g_results[SlotCbv][RHeapFull]++;

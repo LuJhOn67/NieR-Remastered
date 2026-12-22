@@ -1158,7 +1158,8 @@ namespace nier {
       list->DrawIndexedInstanced(countOf(type, desc[4]), inst, UINT(field<int32_t>(ctx, IndexStart) + desc[2]), desc[1], 0);
 
     // An indirect draw's counts are on the GPU: 0 here
-    frameNote({ pso, slot, indirect ? 0u : countOf(type, desc[indexed ? 4 : 2]), indirect ? 0u : inst });
+    frameNote({ pso, slot, indirect ? 0u : countOf(type, desc[indexed ? 4 : 2]), indirect ? 0u : inst,
+      { tables[0].table[RootCbvs].ptr, tables[1].table[RootCbvs].ptr } });
     g_recorded++;
 
     if (Compare* c = view ? cmpOf(view.Get()) : nullptr; c && !c->captured)

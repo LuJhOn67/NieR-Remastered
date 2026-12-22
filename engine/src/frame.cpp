@@ -446,6 +446,9 @@ namespace nier {
       log("    %s #%zu: kind %u, PSO %llX, count %u, instances %u", i < finished ? "done    " : i <= started ? "RUNNING " : "not yet ",
         i, notes[i].kind, static_cast<unsigned long long>(notes[i].pso), notes[i].count, notes[i].instances);
 
+    if (g_hangDump)
+      g_hangDump(notes, finished, started);
+
     log("  end of the GPU hang report");
   }
 
