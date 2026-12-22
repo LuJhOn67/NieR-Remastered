@@ -230,6 +230,20 @@ int main() {
     }
   }
 
+  // A ruined row of the HDR target: huge or infinite values in more than 1 of 16 pixels
+  {
+    const TexelLayout& hdr = *texelLayout(DXGI_FORMAT_R11G11B10_FLOAT);
+    std::vector<uint32_t> row(32u, 0x3C0u | 0x3C0u << 11 | 0x1E0u << 22);              // 1, 1, 1
+    auto blown = [&](uint32_t& x) { return blownRow(reinterpret_cast<const uint8_t*>(row.data()), 32u, hdr, x); };
+    uint32_t x = 0;
+    assert(!blown(x));
+    row[5] = 0x7BFu << 11;                         // green 65024
+    row[9] = 0x3E0u << 22;                         // blue infinite
+    assert(!blown(x));                             // 2 of 32: a few sparks
+    row[20] = 0x7C1u;                              // red not a number
+    assert(blown(x) && x == 5u);
+  }
+
   // Dynamic VB map: only written pages come back, adjacent ones merged, the last clipped to the buffer size
   const uint32_t vbSize = 3u * 4096u + 100u;       // 4 pages, the last one partly past the buffer
   auto mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, vbSize, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE));

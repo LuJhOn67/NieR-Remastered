@@ -528,6 +528,97 @@ namespace nier {
       c.stagingCtx = d3d;
     }
 
+    // Of a compared frame, the middle row of the HDR target before every draw onto one (R11G11B10): finds the draw that
+    // first ruins the colours (green and blue at ~65000 in a frame of 2026-12-23)
+    // shortcut: diagnosis only, remove once that is fixed
+    struct Trace {
+      struct Row { ID3D12Resource* target; UINT64 offset; UINT width; FrameNote next; };
+      ComPtr<ID3D12Resource> readback;
+      std::vector<Row>       rows;
+      UINT64                 used = 0;
+      uint64_t               fence = 0;
+      bool                   ended = false;
+    };
+    Trace            g_trace;
+    constexpr UINT64 TraceBytes = 32u << 20;
+
+    void traceRow(ID3D12Device* device, ID3D12GraphicsCommandList* list, ID3D12Resource* target, const FrameNote& next) {
+      D3D12_RESOURCE_DESC rd = target->GetDesc();
+      UINT64 pitch = (rd.Width * 4u + 511u) & ~UINT64(511u);
+
+      if (rd.Format != DXGI_FORMAT_R11G11B10_FLOAT || g_trace.ended || g_trace.used + pitch > TraceBytes)
+        return;
+
+      if (!g_trace.readback) {
+        D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_READBACK };
+        D3D12_RESOURCE_DESC bd = { D3D12_RESOURCE_DIMENSION_BUFFER, 0u, TraceBytes, 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN, { 1u, 0u },
+          D3D12_TEXTURE_LAYOUT_ROW_MAJOR };
+
+        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+              IID_PPV_ARGS(&g_trace.readback))))
+          return;
+      }
+
+      moveTo(list, target, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      D3D12_TEXTURE_COPY_LOCATION dst = { g_trace.readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
+      D3D12_TEXTURE_COPY_LOCATION src = { target, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+      dst.PlacedFootprint = { g_trace.used, { rd.Format, UINT(rd.Width), 1u, 1u, UINT(pitch) } };
+      D3D12_BOX box = { 0u, rd.Height / 2u, 0u, UINT(rd.Width), rd.Height / 2u + 1u, 1u };
+      list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+      g_trace.rows.push_back({ target, g_trace.used, UINT(rd.Width), next });
+      g_trace.used += pitch;
+      g_trace.fence = frameFence();
+    }
+
+    // Once the GPU is past the traced frame, while the ring still holds its constant buffers (3 frames)
+    void traceReport() {
+      if (!g_trace.ended || !frameDone(g_trace.fence))
+        return;
+
+      Trace t = std::move(g_trace);
+      g_trace = Trace();
+      const uint8_t* p = nullptr;
+
+      if (!t.readback || FAILED(t.readback->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint8_t**>(&p)))))
+        return;
+
+      const TexelLayout& layout = *texelLayout(DXGI_FORMAT_R11G11B10_FLOAT);
+      size_t bad = 0;
+      uint32_t x = 0;
+
+      while (bad < t.rows.size() && !blownRow(p + t.rows[bad].offset, t.rows[bad].width, layout, x))
+        bad++;
+
+      if (bad == t.rows.size()) {
+        log("  colour trace: %zu rows, none ruined", bad);
+      } else {
+        size_t draw = bad;
+
+        while (draw && t.rows[draw - 1u].target != t.rows[bad].target)
+          draw--;
+
+        float now[3], was[3];
+        readTexel(p + t.rows[bad].offset + size_t(x) * 4u, layout, now);
+
+        if (!draw) {
+          log("  colour trace: a %u wide target was ruined before the frame's first draw onto it (row %zu, x %u: %.4g %.4g %.4g)",
+            t.rows[bad].width, bad, x, now[0], now[1], now[2]);
+        } else {
+          const FrameNote& n = t.rows[--draw].next;
+          readTexel(p + t.rows[draw].offset + size_t(x) * 4u, layout, was);
+          log("  colour trace: ruined by draw #%zu of %zu: kind %u, PSO %llX, count %u, instances %u, target %u wide; x %u: "
+            "%.4g %.4g %.4g -> %.4g %.4g %.4g", draw, t.rows.size(), n.kind, static_cast<unsigned long long>(n.pso), n.count,
+            n.instances, t.rows[bad].width, x, was[0], was[1], was[2], now[0], now[1], now[2]);
+
+          if (g_hangDump)
+            g_hangDump({ n }, 0u, 0u);
+        }
+      }
+
+      D3D12_RANGE none = { };
+      t.readback->Unmap(0, &none);
+    }
+
     void noteColor(ID3D11Resource* game, const DxCopy& ours) {
       for (auto& c : g_colors) {
         if (c.game.Get() == game) {
@@ -1352,6 +1443,15 @@ namespace nier {
     if (Compare* c = view ? cmpOf(view.Get()) : nullptr; c && !c->captured && g_cutoff && c->draws >= g_cutoff)
       capture(*c, "the draw-count cutoff", device, list, d3d);
 
+    const uint32_t type = uint32_t(desc[0]);
+    const UINT inst = slot >= 2u ? UINT(a3) : 1u;
+    // An indirect draw's counts are on the GPU: 0 here
+    const FrameNote note = { pso, slot, indirect ? 0u : countOf(type, desc[indexed ? 4 : 2]), indirect ? 0u : inst,
+      { tables[0].table[RootCbvs].ptr, tables[1].table[RootCbvs].ptr } };
+
+    if (g_chained && st.rtCount && g_compareOn.load(std::memory_order_relaxed))
+      traceRow(device, list, st.rt[0].resource.Get(), note);
+
     // Targets into their target states (cleared on their first use this census), then what this draw samples
     if (st.hasDepth) {
       moveTo(list, st.depth.resource.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE);
@@ -1422,9 +1522,6 @@ namespace nier {
 
     // Hw draw descs (FINDINGS: vf45-vf48): Draw {type, first vertex, prims}; DrawIndexed {type, base vertex,
     // first index (+ ctx+0x150), ?, prims}; the instanced slots take the instance count as their third argument
-    uint32_t type = uint32_t(desc[0]);
-    UINT inst = slot >= 2u ? UINT(a3) : 1u;
-
     if (indirect) {
       // The args as D3D11 reads them (no index start added); the args buffer moves like a VB that compute writes
       ID3D12CommandSignature* sig = signatureFor(device, indexed ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW);
@@ -1440,9 +1537,7 @@ namespace nier {
     else
       list->DrawIndexedInstanced(countOf(type, desc[4]), inst, UINT(field<int32_t>(ctx, IndexStart) + desc[2]), desc[1], 0);
 
-    // An indirect draw's counts are on the GPU: 0 here
-    frameNote({ pso, slot, indirect ? 0u : countOf(type, desc[indexed ? 4 : 2]), indirect ? 0u : inst,
-      { tables[0].table[RootCbvs].ptr, tables[1].table[RootCbvs].ptr } });
+    frameNote(note);
     g_recorded++;
 
     if (Compare* c = view ? cmpOf(view.Get()) : nullptr; c && !c->captured)
@@ -1462,8 +1557,15 @@ namespace nier {
         capture(c, "the end of the census frame", device, list, d3d);
     }
 
-    if (device && list && d3d)
+    if (device && list && d3d) {
+      for (auto& c : g_colors)                  // after each target's last draw
+        traceRow(device, list, c.ours.Get(), { });
+
       captureColors(device, list, d3d);
+    }
+
+    traceReport();                              // of an earlier frame
+    g_trace.ended = !g_trace.rows.empty();
 
     restoreStates(list);   // every target copy back to its own state (or just forgotten if no list is open)
 

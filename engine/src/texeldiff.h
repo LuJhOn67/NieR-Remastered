@@ -81,6 +81,22 @@ namespace nier {
     }
   }
 
+  // Is a row of pixels ruined by huge, infinite or not-a-number values? 1 in 16 pixels, so that a few sparks do not count.
+  // at = the first such pixel
+  inline bool blownRow(const uint8_t* row, uint32_t width, const TexelLayout& l, uint32_t& at) {
+    uint32_t bad = 0;
+
+    for (uint32_t x = 0; x < width; x++) {
+      float v[3];
+      readTexel(row + size_t(x) * l.bytes, l, v);
+
+      if (!(v[0] <= 1e4f && v[1] <= 1e4f && v[2] <= 1e4f) && !bad++)
+        at = x;
+    }
+
+    return bad * 16u > width;
+  }
+
   inline bool sameTexel(const float (&a)[3], const float (&b)[3], const TexelLayout& l) {
     for (int c = 0; c < l.channels; c++) {
       if (a[c] == b[c] || (std::isnan(a[c]) && std::isnan(b[c])))
