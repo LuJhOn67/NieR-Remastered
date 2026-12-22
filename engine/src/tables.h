@@ -29,10 +29,10 @@ namespace nier {
     bool                        ok = false;
     D3D12_GPU_DESCRIPTOR_HANDLE table = { }, samplers = { };
     // Render / depth target copies this stage reads: they live in target states, the draw path moves them
-    ID3D12Resource*             reads[32] = { };
+    ID3D12Resource*             reads[32];        // readCount of them, the rest is not set
     uint32_t                    readCount = 0;
     // Copies this stage writes through UAVs (CS)
-    ID3D12Resource*             writes[8] = { };
+    ID3D12Resource*             writes[8];
     uint32_t                    writeCount = 0;
   };
 

@@ -5,6 +5,7 @@
 #include <d3d11.h>
 
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -670,6 +671,8 @@ namespace nier {
     // the others stay empty. All of them when the PSO or its shaders' slots are not known yet.
     DxbcUse use[2];
     bool known = dx12PipelineUse(pso, use[0], use[1]);
+    // A PSO still being built cannot draw. Its tables would claim every slot, left-over samplers of other draws included
+    bool build = known || dx12FindPipeline(pso) == DxPso::Ok;
 
     for (uint32_t s = 0; s < 2u; s++) {
       StageBindings b;
@@ -681,24 +684,26 @@ namespace nier {
         b.uavUsed = use[s].uav;
       }
 
-      for (uint32_t i = 0; i < 14u; i++) {
-        if (dxbcReads(known, use[s].cb, i))
-          count(CatCb, b.cb[i] = field<const void*>(ctx, ConstantBuffers[s] + 8u * i));
+      for (uint32_t m = b.cbUsed & 0x3FFFu; m; m &= m - 1u) {
+        uint32_t i = std::countr_zero(m);
+        count(CatCb, b.cb[i] = field<const void*>(ctx, ConstantBuffers[s] + 8u * i));
       }
 
-      for (uint32_t i = 0; i < 32u; i++) {
-        if (dxbcReads(known, use[s].srv, i))
-          count(CatSrv, b.srv[i] = field<const void*>(ctx, ShaderResources[s] + 8u * i));
+      for (uint32_t m = uint32_t(b.srvUsed); m; m &= m - 1u) {
+        uint32_t i = std::countr_zero(m);
+        count(CatSrv, b.srv[i] = field<const void*>(ctx, ShaderResources[s] + 8u * i));
       }
 
-      for (uint32_t i = 0; i < 16u; i++) {
-        if (dxbcReads(known, use[s].sampler, i))
-          count(CatSampler, b.sampler[i] = field<const void*>(ctx, Samplers[s] + 8u * i));
+      for (uint32_t m = b.samplerUsed & 0xFFFFu; m; m &= m - 1u) {
+        uint32_t i = std::countr_zero(m);
+        count(CatSampler, b.sampler[i] = field<const void*>(ctx, Samplers[s] + 8u * i));
       }
 
       LARGE_INTEGER a = { }, c = { };
       stamp(a);
-      tables[s] = tablesDraw(s, b, sample);   // after count: objects it just registered translate too
+
+      if (build)
+        tables[s] = tablesDraw(s, b, sample);   // after count: objects it just registered translate too
       stamp(c);
       tablesTicks += uint64_t(c.QuadPart - a.QuadPart);
     }

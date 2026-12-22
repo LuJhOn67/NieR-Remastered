@@ -6,6 +6,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <bit>
 #include <cfloat>
 #include <climits>
 #include <cstdio>
@@ -51,14 +52,23 @@ namespace nier {
     // frame, and D3D11 sampler states are ~10 immutable objects; avoids repeating GetDesc on every draw
     std::unordered_map<ID3D12Resource*, D3D12_RESOURCE_DESC> g_resDesc;
     std::unordered_map<const void*, D3D12_SAMPLER_DESC>      g_samplerCache;
-    // A bound object and what was found for it: looked up before the table is hashed, since a ring copy's place
-    // changes with every write while the object stays the same
+    // What was found for a bound object: looked up before the table is hashed, since a ring copy's place changes with
+    // every write while the object stays the same. No initializers: a draw has arrays of these and fills a few. The
+    // resource is not held: a released copy is retired, so it outlives the frame
     struct Found {
-      Result r = REmpty;
-      DxCopy copy;
+      Result               r;
+      D3D12_RESOURCE_FLAGS flags;
+      ID3D12Resource*      resource;
+      uint64_t             offset, size;
     };
-    // The ones found for textures, static buffers and targets, until g_copyVersion moves (or the frame ends)
-    std::unordered_map<const void*, Found>                   g_found;
+    // Until g_copyVersion moves (or the frame ends): the copy, or for the ring kinds only what the object is
+    struct Known {
+      Found       found;
+      const void* key;
+      BindKind    kind;
+      bool        ring;
+    };
+    std::unordered_map<const void*, Known>                   g_found;
     uint32_t                                                 g_foundVersion = 0;
     uint64_t                           g_results[SlotCount][ResultCount];
     uint64_t                           g_draws, g_built, g_reused, g_samplerBuilt;
@@ -127,37 +137,47 @@ namespace nier {
     }
 
     void lookup(const void* obj, Found& f) {
-      f = Found();
+      f = { REmpty, D3D12_RESOURCE_FLAG_NONE, nullptr, 0, 0 };
 
       if (!obj)
         return;
 
-      if (auto it = g_found.find(obj); it != g_found.end()) {
-        f = it->second;
-        return;
+      auto it = g_found.find(obj);
+      Known k = { };
+
+      if (it != g_found.end()) {
+        k = it->second;
+
+        if (!k.ring) {
+          f = k.found;
+          return;
+        }
+      } else {
+        if (!bindFind(obj, k.key, k.kind)) {
+          f.r = RUnregistered;
+          return;
+        }
+
+        k.ring = k.kind == BindKind::DynamicCB || k.kind == BindKind::DynamicBuffer || k.kind == BindKind::Structured;
       }
 
-      const void* key = nullptr;
-      BindKind kind;
+      DxCopy copy;
 
-      if (!bindFind(obj, key, kind)) {
-        f.r = RUnregistered;
-        return;
-      }
-
-      switch (dx12FindCopy(kind, key, f.copy)) {
-        case DxFind::Ok:    f.r = ROk; break;
+      switch (dx12FindCopy(k.kind, k.key, copy)) {
+        case DxFind::Ok:    f = { ROk, copy.flags, copy.resource.Get(), copy.offset, copy.size }; break;
         case DxFind::Stale: f.r = RStale; break;
         default:            f.r = RNoCopy; break;
       }
 
-      // Not the ring kinds: their place changes with every write. Not a miss: the copy may come later in the frame
-      if (f.r == ROk && kind != BindKind::DynamicCB && kind != BindKind::DynamicBuffer && kind != BindKind::Structured)
-        g_found.emplace(obj, f);
+      // A miss is not kept: the copy may come later in the frame
+      if (it == g_found.end() && (k.ring || f.r == ROk)) {
+        k.found = f;
+        g_found.emplace(obj, k);
+      }
     }
 
     Result writeCbv(ID3D12Device* device, const Found& f, D3D12_CPU_DESCRIPTOR_HANDLE dst) {
-      Result r = f.r == ROk && !f.copy.size ? RBadView : f.r;   // a texture where a constant buffer belongs
+      Result r = f.r == ROk && !f.size ? RBadView : f.r;   // a texture where a constant buffer belongs
 
       if (r != ROk) {
         device->CreateConstantBufferView(nullptr, dst);
@@ -165,9 +185,9 @@ namespace nier {
       }
 
       D3D12_CONSTANT_BUFFER_VIEW_DESC d = { };
-      d.BufferLocation = f.copy.resource->GetGPUVirtualAddress() + f.copy.offset;
+      d.BufferLocation = f.resource->GetGPUVirtualAddress() + f.offset;
       // copies are 256-byte aligned in size (mirrors) or in the ring, so rounding up stays inside them
-      d.SizeInBytes = UINT(std::min<uint64_t>((f.copy.size + 255u) & ~uint64_t(255u), 65536u));
+      d.SizeInBytes = UINT(std::min<uint64_t>((f.size + 255u) & ~uint64_t(255u), 65536u));
       device->CreateConstantBufferView(&d, dst);
       return ROk;
     }
@@ -197,7 +217,7 @@ namespace nier {
       auto view = static_cast<ID3D11ShaderResourceView*>(const_cast<void*>(obj));
       D3D11_SHADER_RESOURCE_VIEW_DESC vd;
       view->GetDesc(&vd);
-      const D3D12_RESOURCE_DESC& rd = resDescOf(f.copy.resource.Get());
+      const D3D12_RESOURCE_DESC& rd = resDescOf(f.resource);
       D3D11_BUFFER_DESC bd = { };
 
       if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
@@ -212,16 +232,16 @@ namespace nier {
       D3D12_SHADER_RESOURCE_VIEW_DESC d;
       const char* why = "";
 
-      switch (srvDescFor(vd, rd, bd, f.copy.offset, f.copy.size, d, why)) {
+      switch (srvDescFor(vd, rd, bd, f.offset, f.size, d, why)) {
         case SrvFit::Ok:
-          device->CreateShaderResourceView(f.copy.resource.Get(), &d, dst);
+          device->CreateShaderResourceView(f.resource, &d, dst);
           return ROk;
         case SrvFit::Format:
           note(g_firstFormat, vd, rd, "format");
-          device->CreateShaderResourceView(f.copy.resource.Get(), &d, dst);
+          device->CreateShaderResourceView(f.resource, &d, dst);
           return RFormat;
         case SrvFit::Srgb:
-          device->CreateShaderResourceView(f.copy.resource.Get(), &d, dst);
+          device->CreateShaderResourceView(f.resource, &d, dst);
           return RSrgb;
         case SrvFit::Unaligned:
           nullSrv(device, dst);
@@ -354,7 +374,7 @@ namespace nier {
     }
 
     // The sampler table's first descriptor, UINT_MAX when the heap is full (the draw is then skipped and counted)
-    UINT samplerTable(ID3D12Device* device, const StageBindings& b) {
+    UINT samplerTable(ID3D12Device* device, uint32_t stage, const StageBindings& b) {
       const uint32_t used = g_skipUnused ? b.samplerUsed & 0xFFFFu : 0xFFFFu;
       uint64_t key = hashMix(0, used);
 
@@ -376,7 +396,22 @@ namespace nier {
       const size_t before = g_samplerSets.size();
       uint32_t write = 0;
       UINT table = samplerSetFor(g_samplerSets, used, want, SamplerDescriptors / TableSamplers, write);
-      g_samplerBuilt += g_samplerSets.size() - before;
+
+      // At most 128 lines: which slots, and what they hold, make the game need so many tables
+      if (g_samplerSets.size() != before) {
+        g_samplerBuilt++;
+        char line[900];
+        int n = snprintf(line, sizeof(line), "dx12 sampler table #%zu: stage %u, slots %04X |", g_samplerSets.size(), stage, used);
+
+        for (UINT i = 0; i < TableSamplers && n < int(sizeof(line)) - 64; i++) {
+          if (used >> i & 1u)
+            n += snprintf(line + n, sizeof(line) - n, " %u%s: f%X a%u%u%u b%g m%g-%g x%u c%u", i, b.sampler[i] ? "" : " empty",
+              uint32_t(want[i].Filter), uint32_t(want[i].AddressU), uint32_t(want[i].AddressV), uint32_t(want[i].AddressW),
+              want[i].MipLODBias, want[i].MinLOD, want[i].MaxLOD, want[i].MaxAnisotropy, uint32_t(want[i].ComparisonFunc));
+        }
+
+        log("%s", line);
+      }
 
       for (UINT i = 0; i < TableSamplers; i++) {
         if (write >> i & 1u) {
@@ -431,7 +466,7 @@ namespace nier {
     };
 
     stamp(t0);
-    UINT samplers = samplerTable(device, b);
+    UINT samplers = samplerTable(device, stage, b);
     bool samplersOk = samplers != UINT_MAX;
 
     if (samplersOk)
@@ -450,37 +485,32 @@ namespace nier {
     Found cbs[TableCbv], srvs[TableSrv];
     uint64_t h = stage + 1u;
 
-    // Tier 3: a slot the shader never reads is neither looked up, hashed nor written (it stays empty here)
-    auto skip = [&](bool used) { return g_skipUnused && !used; };
+    // Tier 3: a slot the shader never reads is neither looked up, hashed nor written (it stays as it was)
+    const uint32_t cbUsed = (g_skipUnused ? b.cbUsed : ~0u) & ((1u << TableCbv) - 1u);
+    const uint32_t srvUsed = g_skipUnused ? uint32_t(b.srvUsed) : ~0u;
+    const uint32_t uavUsed = (g_skipUnused ? uint32_t(b.uavUsed) : ~0u) & ((1u << TableUav) - 1u);
 
     // Which slots the shader reads is part of the key: a table that skipped a slot must not serve a shader that reads it
-    h = hashMix(hashMix(h, b.cbUsed), b.srvUsed);
+    h = hashMix(hashMix(h, cbUsed), srvUsed);
 
     if (stage == 1u)
-      h = hashMix(h, b.uavUsed);
+      h = hashMix(h, uavUsed);
 
-    for (UINT i = 0; i < TableCbv; i++) {
-      if (skip(b.cbUsed >> i & 1u))
-        continue;
-
+    for (uint32_t m = cbUsed; m; m &= m - 1u) {
+      UINT i = std::countr_zero(m);
       lookup(b.cb[i], cbs[i]);
-      h = hashMix(hashMix(h, reinterpret_cast<uintptr_t>(b.cb[i])), cbs[i].copy.offset ^ cbs[i].r);
+      h = hashMix(hashMix(h, reinterpret_cast<uintptr_t>(b.cb[i])), cbs[i].offset ^ cbs[i].r);
     }
 
-    for (UINT i = 0; i < TableSrv; i++) {
-      if (skip(b.srvUsed >> i & 1u))
-        continue;
-
+    for (uint32_t m = srvUsed; m; m &= m - 1u) {
+      UINT i = std::countr_zero(m);
       lookup(b.srv[i], srvs[i]);
-      h = hashMix(hashMix(h, reinterpret_cast<uintptr_t>(b.srv[i])), srvs[i].copy.offset ^ srvs[i].r);
-    }
+      h = hashMix(hashMix(h, reinterpret_cast<uintptr_t>(b.srv[i])), srvs[i].offset ^ srvs[i].r);
 
-    // Target and UAV copies change state during a census: the draw path moves the ones this stage reads
-    for (UINT i = 0; i < TableSrv; i++) {
-      if (srvs[i].r == ROk && srvs[i].copy.resource
-       && (srvs[i].copy.flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
-                               | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
-        out.reads[out.readCount++] = srvs[i].copy.resource.Get();
+      // Target and UAV copies change state during a census: the draw path moves the ones this stage reads
+      if (srvs[i].flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+                         | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+        out.reads[out.readCount++] = srvs[i].resource;
     }
 
     if (stage == 2u) {
@@ -530,21 +560,19 @@ namespace nier {
     g_built++;
 
     // The slots skipped above stay as they were: a table writes about 8 of its 46 slots instead of all of them
-    for (UINT i = 0; i < TableCbv; i++) {
-      if (!skip(b.cbUsed >> i & 1u))
-        g_results[SlotCbv][writeCbv(device, cbs[i], at(g_heap.Get(), g_inc, first + i))]++;
+    for (uint32_t m = cbUsed; m; m &= m - 1u) {
+      UINT i = std::countr_zero(m);
+      g_results[SlotCbv][writeCbv(device, cbs[i], at(g_heap.Get(), g_inc, first + i))]++;
     }
 
-    for (UINT i = 0; i < TableSrv; i++) {
-      if (!skip(b.srvUsed >> i & 1u))
-        g_results[SlotSrv][writeSrv(device, b.srv[i], srvs[i], at(g_heap.Get(), g_inc, first + TableCbv + i))]++;
+    for (uint32_t m = srvUsed; m; m &= m - 1u) {
+      UINT i = std::countr_zero(m);
+      g_results[SlotSrv][writeSrv(device, b.srv[i], srvs[i], at(g_heap.Get(), g_inc, first + TableCbv + i))]++;
     }
 
     // The Hw state cache keeps no pixel shader UAVs (none seen bound): null ones keep the table valid
-    for (UINT i = 0; i < (stage == 1u ? TableUav : 0u); i++) {
-      if (!skip(b.uavUsed >> i & 1u))
-        nullUav(device, at(g_heap.Get(), g_inc, first + TableCbv + TableSrv + i));
-    }
+    for (uint32_t m = stage == 1u ? uavUsed : 0u; m; m &= m - 1u)
+      nullUav(device, at(g_heap.Get(), g_inc, first + TableCbv + TableSrv + std::countr_zero(m)));
 
     for (UINT i = 0; i < (stage == 2u ? TableUav : 0u); i++) {
       ID3D12Resource* written = nullptr;

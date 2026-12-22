@@ -96,15 +96,23 @@ namespace nier {
     };
     std::vector<Compare> g_cmps;
     std::atomic<bool>    g_compareOn{ true };
-    // Our copies of the last recorded draw's targets: most draws keep the targets of the one before. Drawing every frame
-    // only. The view pointers are compared, not held: a held back buffer would block the game's resolution change
-    struct LastTargets {
-      const void* views[9] = { };    // 8 render targets, depth
-      uint32_t    version = 0, rtCount = 0;
-      bool        valid = false;
-      DxCopy      depth, rt[8];
+    // The targets, viewport, scissor and references of the last recorded draw, kept while drawStateVersion() stays: most
+    // draws change none of them, and reading them back from D3D11 every time costs calls. Drawing every frame only
+    struct DrawState {
+      uint64_t                    key = 0;          // drawStateVersion(), 0 = not usable
+      uint32_t                    version = 0;      // g_copyVersion
+      uint64_t                    list = 0;         // the list they are set on
+      bool                        hasDepth = false, emptyScissor = false;
+      uint32_t                    rtCount = 0;
+      DxCopy                      depth, rt[8];
+      D3D12_CPU_DESCRIPTOR_HANDLE dsv = { }, rtvs[8] = { };
+      D3D12_VIEWPORT              viewport = { };
+      D3D12_RECT                  scissor = { };
+      UINT                        ref = 0;
+      FLOAT                       blend[4] = { };
     };
-    LastTargets          g_last;
+    DrawState            g_state;
+    uint64_t             g_stateReads = 0, g_stateChecks = 0, g_stateWrong = 0;
     const void*          g_lastDsv = nullptr;   // depth view of the last recorded draw
     uint32_t             g_cutoff = 0, g_censusNo = 0;   // diagnosis: compare each pass after its first K draws (0 = all)
 
@@ -368,6 +376,71 @@ namespace nier {
       len = n < 0 ? len : int(std::min<size_t>(size_t(len) + size_t(n), cap - 1u));
     }
 
+    // Viewport, scissor, stencil reference and blend factor: the Hw context applies them straight to D3D11
+    void readFixed(ID3D11DeviceContext* d3d, DrawState& s) {
+      D3D11_VIEWPORT vp = { };
+      UINT n = 1;
+      d3d->RSGetViewports(&n, &vp);
+      s.viewport = { vp.TopLeftX, vp.TopLeftY, vp.Width, vp.Height, vp.MinDepth, vp.MaxDepth };
+      s.scissor = { LONG(vp.TopLeftX), LONG(vp.TopLeftY), LONG(vp.TopLeftX + vp.Width), LONG(vp.TopLeftY + vp.Height) };
+      s.emptyScissor = false;
+      ComPtr<ID3D11RasterizerState> rs;
+      d3d->RSGetState(&rs);
+      D3D11_RASTERIZER_DESC rsd = { };
+
+      if (rs)
+        rs->GetDesc(&rsd);
+
+      if (rsd.ScissorEnable) {
+        D3D11_RECT r = { };
+        n = 1;
+        d3d->RSGetScissorRects(&n, &r);
+
+        if (!n)
+          r = { };            // scissor on with no rectangle: D3D11 draws nothing, so do we
+
+        s.scissor = r;
+        s.emptyScissor = r.right <= r.left || r.bottom <= r.top;
+      }
+
+      ComPtr<ID3D11DepthStencilState> dss;
+      d3d->OMGetDepthStencilState(&dss, &s.ref);
+      ComPtr<ID3D11BlendState> bs;
+      UINT sampleMask = 0;
+      d3d->OMGetBlendState(&bs, s.blend, &sampleMask);
+    }
+
+    // Does D3D11 still have what we kept? A state change that went around the counted Hw calls would show here
+    bool stateHolds(ID3D11DeviceContext* d3d, const DrawState& s) {
+      DrawState now;
+      readFixed(d3d, now);
+      ID3D11RenderTargetView* raw[8] = { };
+      ID3D11DepthStencilView* depth = nullptr;
+      d3d->OMGetRenderTargets(8, raw, &depth);
+      auto isCopy = [](ID3D11View* v, const DxCopy& ours) {
+        ComPtr<ID3D11Resource> res;
+        DxCopy copy;
+        v->GetResource(&res);
+        return res && dx12FindCopy(BindKind::GpuResource, res.Get(), copy) == DxFind::Ok && copy.resource == ours.resource;
+      };
+      bool same = !std::memcmp(&now.viewport, &s.viewport, sizeof(s.viewport)) && !std::memcmp(&now.scissor, &s.scissor, sizeof(s.scissor))
+        && now.ref == s.ref && !std::memcmp(now.blend, s.blend, sizeof(s.blend)) && !!depth == s.hasDepth;
+
+      for (uint32_t i = 0; i < 8u; i++) {
+        same = same && !!raw[i] == (i < s.rtCount) && (!raw[i] || isCopy(raw[i], s.rt[i]));
+
+        if (raw[i])
+          raw[i]->Release();
+      }
+
+      if (depth) {
+        same = same && isCopy(depth, s.depth);
+        depth->Release();
+      }
+
+      return same;
+    }
+
     // The shader-visible heaps go on every list we record into: a frame change mid-census opens a new one
     void setHeaps(ID3D12GraphicsCommandList* list, uint64_t id) {
       if (id == g_heapsList)
@@ -573,7 +646,8 @@ namespace nier {
   void drawPathBegin(bool chained) {
     g_dsvOf.clear();
     g_rtvOf.clear();
-    g_last = LastTargets();
+    g_state = DrawState();
+    g_stateReads = g_stateChecks = g_stateWrong = 0;
 
     // Drawing every frame, our targets hold what the last frame drew, and the game may read it: no guessed clear then
     if (!chained)
@@ -863,17 +937,34 @@ namespace nier {
         return skip(SkipBuffer);
     }
 
-    if (!tables[0].ok || !tables[1].ok)
-      return skip(SkipTables);
-
     ComPtr<ID3D12PipelineState> state;
 
     if (dx12FindPipeline(pso, &state) != DxPso::Ok)
       return skip(SkipPso);
 
+    if (!tables[0].ok || !tables[1].ok)
+      return skip(SkipTables);
+
+    // One reused state in 64 is checked against D3D11
+    const uint64_t key = g_compareOn.load(std::memory_order_relaxed) ? 0 : drawStateVersion();
+    const uint32_t version = g_copyVersion.load();
+    bool kept = key && g_state.key == key && g_state.version == version;
+
+    if (kept && (g_recorded & 63u) == 63u) {
+      g_stateChecks++;
+      kept = stateHolds(d3d, g_state);
+      g_stateWrong += !kept;
+    }
+
+    // Read from D3D11 when not kept; view / game stay null when kept (only the comparison needs them, which keeps nothing)
+    DrawState& st = g_state;
     ComPtr<ID3D11DepthStencilView> view;
     ComPtr<ID3D11RenderTargetView> rtViews[8];
-    {
+    ComPtr<ID3D11Resource> game;
+
+    if (!kept) {
+      st = DrawState();
+      g_stateReads++;
       ID3D11RenderTargetView* raw[8] = { };
       ID3D11DepthStencilView* depth = nullptr;
       d3d->OMGetRenderTargets(8, raw, &depth);
@@ -881,60 +972,39 @@ namespace nier {
 
       for (uint32_t i = 0; i < 8u; i++)
         rtViews[i].Attach(raw[i]);
-    }
-
-    ComPtr<ID3D11Resource> game;
-    DxCopy& ours = g_last.depth;
-    DxCopy (&oursRt)[8] = g_last.rt;
-    uint32_t& rtCount = g_last.rtCount;
-    const uint32_t version = g_copyVersion.load();
-    bool same = g_last.valid && g_last.version == version && g_last.views[8] == view.Get()
-      && !g_compareOn.load(std::memory_order_relaxed);
-
-    for (uint32_t i = 0; i < 8u; i++)
-      same = same && g_last.views[i] == rtViews[i].Get();
-
-    if (!same) {
-      g_last = LastTargets();
 
       if (view) {
         view->GetResource(&game);
+        st.hasDepth = true;
 
-        if (!game || !copyOf(game.Get(), ours))
+        if (!game || !copyOf(game.Get(), st.depth))
           return skip(SkipTarget);
       }
 
-      for (uint32_t i = 0; i < 8u && rtViews[i]; i++, rtCount++) {
+      for (uint32_t i = 0; i < 8u && rtViews[i]; i++, st.rtCount++) {
         ComPtr<ID3D11Resource> rt;
         rtViews[i]->GetResource(&rt);
 
-        if (!rt || !copyOf(rt.Get(), oursRt[i]))
+        if (!rt || !copyOf(rt.Get(), st.rt[i]))
           return skip(SkipTarget);
       }
 
-      for (uint32_t i = rtCount; i < 8u; i++) {
+      for (uint32_t i = st.rtCount; i < 8u; i++) {
         if (rtViews[i])
           return skip(SkipTarget);              // a gap in the render target slots: not handled
       }
 
-      if (!view && !rtCount)
+      if (!view && !st.rtCount)
         return skip(SkipTarget);
-
-      for (uint32_t i = 0; i < 8u; i++)
-        g_last.views[i] = rtViews[i].Get();
-
-      g_last.views[8] = view.Get();
-      g_last.version = version;
-      g_last.valid = true;
     }
 
     // A draw that samples a target it also draws to cannot be recorded with plain states
-    for (uint32_t st = 0; st < 2u; st++) {
-      for (uint32_t i = 0; i < tables[st].readCount; i++) {
-        bool own = view && tables[st].reads[i] == ours.resource.Get();
+    for (uint32_t stage = 0; stage < 2u; stage++) {
+      for (uint32_t i = 0; i < tables[stage].readCount; i++) {
+        bool own = st.hasDepth && tables[stage].reads[i] == st.depth.resource.Get();
 
-        for (uint32_t t = 0; t < rtCount; t++)
-          own = own || tables[st].reads[i] == oursRt[t].resource.Get();
+        for (uint32_t t = 0; t < st.rtCount; t++)
+          own = own || tables[stage].reads[i] == st.rt[t].resource.Get();
 
         if (own)
           return skip(SkipFeedback);
@@ -986,7 +1056,7 @@ namespace nier {
       g_lastDsv = view.Get();
 
       if (game && g_compareOn.load(std::memory_order_relaxed) && !cmpOf(view.Get()) && g_cmps.size() < MaxCompared)
-        pickTarget(view.Get(), game.Get(), ours, clear);
+        pickTarget(view.Get(), game.Get(), st.depth, clear);
     }
 
     // shortcut: diagnosis only. A mismatch already after K = 1 or 16 draws is per-frame data (camera, jitter); one that
@@ -995,26 +1065,24 @@ namespace nier {
       capture(*c, "the draw-count cutoff", device, list, d3d);
 
     // Targets into their target states (cleared on their first use this census), then what this draw samples
-    D3D12_CPU_DESCRIPTOR_HANDLE dsv = { }, rtvs[8] = { };
+    if (st.hasDepth) {
+      moveTo(list, st.depth.resource.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE);
 
-    if (view) {
-      moveTo(list, ours.resource.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE);
-
-      if (!dsvFor(device, list, view.Get(), ours.resource.Get(), clear, dsv))
+      if (!kept && !dsvFor(device, list, view.Get(), st.depth.resource.Get(), clear, st.dsv))
         return skip(SkipTarget);
     }
 
-    for (uint32_t i = 0; i < rtCount; i++) {
-      moveTo(list, oursRt[i].resource.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
+    for (uint32_t i = 0; i < st.rtCount; i++) {
+      moveTo(list, st.rt[i].resource.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
       float rtClear = fixed->rtvFormats[i] == DXGI_FORMAT_R32_FLOAT ? clear : 0.0f;   // R32_FLOAT: linear depth
 
-      if (!rtvFor(device, list, rtViews[i].Get(), oursRt[i].resource.Get(), rtClear, rtvs[i]))
+      if (!kept && !rtvFor(device, list, rtViews[i].Get(), st.rt[i].resource.Get(), rtClear, st.rtvs[i]))
         return skip(SkipTarget);
     }
 
-    for (uint32_t st = 0; st < 2u; st++) {
-      for (uint32_t i = 0; i < tables[st].readCount; i++)
-        moveTo(list, tables[st].reads[i], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    for (uint32_t stage = 0; stage < 2u; stage++) {
+      for (uint32_t i = 0; i < tables[stage].readCount; i++)
+        moveTo(list, tables[stage].reads[i], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
 
     for (auto b : computeWritten) {
@@ -1035,45 +1103,22 @@ namespace nier {
 
     list->IASetPrimitiveTopology(topologyOf(uint32_t(desc[0])));
 
-    // Viewport, scissor and stencil reference are applied to D3D11 directly by the Hw context: read them back
-    D3D11_VIEWPORT vp;
-    UINT n = 1;
-    d3d->RSGetViewports(&n, &vp);
-    D3D12_VIEWPORT viewport = { vp.TopLeftX, vp.TopLeftY, vp.Width, vp.Height, vp.MinDepth, vp.MaxDepth };
-    D3D12_RECT scissor = { LONG(vp.TopLeftX), LONG(vp.TopLeftY), LONG(vp.TopLeftX + vp.Width), LONG(vp.TopLeftY + vp.Height) };
-    ComPtr<ID3D11RasterizerState> rs;
-    d3d->RSGetState(&rs);
-    D3D11_RASTERIZER_DESC rsd = { };
-
-    if (rs)
-      rs->GetDesc(&rsd);
-
-    if (rsd.ScissorEnable) {
-      D3D11_RECT r;
-      n = 1;
-      d3d->RSGetScissorRects(&n, &r);
-
-      if (!n) {
-        r = { };            // scissor on with no rectangle: D3D11 draws nothing, so do we
-      }
-
-      scissor = r;
-      g_scissorEmpty += r.right <= r.left || r.bottom <= r.top;
+    if (!kept) {
+      readFixed(d3d, st);
+      st.version = version;
+      st.key = key;                 // complete: the next draw may use it
     }
 
-    ComPtr<ID3D11DepthStencilState> dss;
-    UINT ref = 0;
-    d3d->OMGetDepthStencilState(&dss, &ref);
-    ComPtr<ID3D11BlendState> bs;
-    FLOAT blendFactor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
-    UINT sampleMask = 0;
-    d3d->OMGetBlendState(&bs, blendFactor, &sampleMask);
+    g_scissorEmpty += st.emptyScissor;
 
-    list->RSSetViewports(1, &viewport);
-    list->RSSetScissorRects(1, &scissor);
-    list->OMSetStencilRef(ref);
-    list->OMSetBlendFactor(blendFactor);
-    list->OMSetRenderTargets(rtCount, rtCount ? rtvs : nullptr, FALSE, view ? &dsv : nullptr);
+    if (st.list != frame.id) {
+      list->RSSetViewports(1, &st.viewport);
+      list->RSSetScissorRects(1, &st.scissor);
+      list->OMSetStencilRef(st.ref);
+      list->OMSetBlendFactor(st.blend);
+      list->OMSetRenderTargets(st.rtCount, st.rtCount ? st.rtvs : nullptr, FALSE, st.hasDepth ? &st.dsv : nullptr);
+      st.list = frame.id;
+    }
 
     // Hw draw descs (FINDINGS: vf45-vf48): Draw {type, first vertex, prims}; DrawIndexed {type, base vertex,
     // first index (+ ctx+0x150), ?, prims}; the instanced slots take the instance count as their third argument
@@ -1127,6 +1172,9 @@ namespace nier {
     addf(line, sizeof(line), len, ", draws with an empty scissor %llu", static_cast<unsigned long long>(g_scissorEmpty));
 
     addf(line, sizeof(line), len, ", dispatches %llu recorded", static_cast<unsigned long long>(g_dispatches));
+
+    addf(line, sizeof(line), len, ", state read from D3D11 %llu times, kept state checked %llu (wrong %llu)",
+      static_cast<unsigned long long>(g_stateReads), static_cast<unsigned long long>(g_stateChecks), static_cast<unsigned long long>(g_stateWrong));
 
     for (uint32_t d = 0; d < DsCount; d++) {
       if (g_dispatchSkipped[d])

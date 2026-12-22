@@ -186,6 +186,19 @@ namespace nier {
   }
 
 
+  uint64_t drawStateVersion() {
+    if (!g_counts)
+      return 0;
+
+    uint64_t s = signature();
+
+    for (uint32_t slot : { 13u, 14u })
+      s = (s ^ *reinterpret_cast<const volatile uint64_t*>(&g_counts[slot])) * 0x100000001B3ull;
+
+    return s;
+  }
+
+
   std::shared_ptr<const FixedState> currentFixedState(void* ctx) {
     if (!g_counts || !ctx)
       return nullptr;

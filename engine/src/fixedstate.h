@@ -32,4 +32,7 @@ namespace nier {
   // The current state for a draw on this Hw context; the same object is returned while nothing changed
   std::shared_ptr<const FixedState> currentFixedState(void* ctx);
 
+  // Changes whenever the game may have changed that state, the scissor or the viewport (vf13, vf14); 0 = not known
+  uint64_t drawStateVersion();
+
 }
