@@ -102,16 +102,10 @@ It is a preview for developers and **does not change the picture yet**: the game
 
 **Remaster** (our DX12 renderer under the original game)
 
-- 🟩🟩🟩🟩🟩⬜⬜⬜⬜⬜ **53%** overall
-- 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100% stage 0, proxy DLL
-- 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100% stage 1, hooks
-- 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100% stage 2, copy to DX12
-- 🟩🟩🟩🟩🟩🟩🟩🟩⬜⬜ 85% stage 3, drawing on DX12
-- ⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 0% stage 4, ray tracing
+![Remaster 53% overall. Stage 0 proxy DLL 100%, stage 1 hooks 100%, stage 2 copy to DX12 100%, stage 3 drawing on DX12 85%, stage 4 ray tracing 0%. Full game recompile approximately 5%.](.github/remaster-progress.gif)
 
 **Full game recompile** (after the remaster: the whole game translated to C and rebuilt, for other platforms such as Android; you bring your own copy of the game)
 
-- 🟩⬜⬜⬜⬜⬜⬜⬜⬜⬜ **~5%** (rough estimate)
 - Done: the exe decompiled, the rendering layer and the main loop mapped, the main file formats read, and the new renderer (it goes over as it is)
 - Left: every game function translated to C that builds and runs, indirect calls and vtables, the libraries inside the game (CRI video and audio, Wwise, Enlighten, Steam), and a platform layer (window, input, files, threads)
 
