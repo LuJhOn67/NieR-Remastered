@@ -44,6 +44,7 @@ namespace nier {
 
     std::atomic<uint64_t> g_vbCreated, g_vbCreatedBytes, g_ibCreated, g_ibCreatedBytes, g_cbDynCreated, g_cbImmCreated;
     std::atomic<uint64_t> g_texMaps, g_vbMaps, g_vbMapBytes, g_ibMaps, g_ibMapBytes, g_vbWritten, g_ibWritten;
+    std::atomic<uint64_t> g_lateMaps, g_lateBytes;
 
     // Dynamic VB / IB maps hand the game our own write-watched memory instead of DXVK's mapping (possibly
     // write-combined, slow to read back). At unmap only the pages it wrote go to DXVK's memory and to the DX12 ring.
@@ -410,7 +411,15 @@ namespace nier {
           return;
         }
       } else {
-        ::ResetWriteWatch(st.memory, st.size);
+        // Pages written since the last unmap never reached DXVK or DX12: those vertices were drawn with old data
+        thread_local std::vector<ByteRange> late;
+        writtenRanges(st.memory, st.size, late);
+
+        for (const auto& r : late)
+          g_lateBytes.fetch_add(r.size, std::memory_order_relaxed);
+
+        if (!late.empty())
+          g_lateMaps.fetch_add(1, std::memory_order_relaxed);
       }
 
       auto slot = reinterpret_cast<uint8_t**>(out);
@@ -701,6 +710,10 @@ namespace nier {
     if (vbc || ibc || cbd || cbi)
       log("%3us dynamic buffers created: %llu VB (%.1f MB), %llu IB (%.1f MB), %llu dynamic CB, %llu immutable CB",
         seconds, vbc, mb(vbcb), ibc, mb(ibcb), cbd, cbi);
+
+    if (vm || im)
+      log("%3us dynamic writes AFTER unmap (lost): %llu of %llu VB / IB maps, %llu KB", seconds, take(g_lateMaps),
+        vm + im, take(g_lateBytes) / 1024u);
 
     if (tm || vm || im || cu || su)
       log("%3us dynamic writes: CB updates %llu (%.1f MB), structured uploads %llu (%.1f MB, busy %llu) | maps: VB %llu "
