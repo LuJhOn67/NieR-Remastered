@@ -102,16 +102,16 @@ It is a preview for developers and **does not change the picture yet**: the game
 
 **Remaster** (our DX12 renderer under the original game)
 
-![Remaster 53% overall. Stage 0 proxy DLL 100%, stage 1 hooks 100%, stage 2 copy to DX12 100%, stage 3 drawing on DX12 85%, stage 4 ray tracing 0%. Full game recompile approximately 5%.](.github/remaster-progress.gif)
+![Remaster 53% overall. Stage 0 proxy DLL 100%, stage 1 hooks 100%, stage 2 copy to DX12 100%, stage 3 drawing on DX12 85%, stage 4 ray tracing 0%. Full game recompile approximately 5%.](.github/remaster-progress-one-hand.gif)
 
 <details>
 <summary>عرض التقدّم بالعربي</summary>
 
-![تقدّم الريماستر 53%. المراحل الثلاث الأولى مكتملة، والرسم على DX12 بنسبة 85%، وتتبّع الأشعة 0%. إعادة ترجمة اللعبة بالكامل بحدود 5%.](.github/remaster-progress-ar.gif)
+![تقدّم الريماستر 53%. المراحل الثلاث الأولى مكتملة، والرسم على DX12 بنسبة 85%، وتتبّع الأشعة 0%. إعادة ترجمة اللعبة بالكامل بحدود 5%.](.github/remaster-progress-one-hand-ar.gif)
 
 </details>
 
-9S with one hand raised · [English](.github/remaster-progress-one-hand.gif) · [نسخة 9S بإيد وحدة مرفوعة](.github/remaster-progress-one-hand-ar.gif)
+9S with both hands raised · [English](.github/remaster-progress.gif) · [نسخة 9S بإيديه الثنتين مرفوعات](.github/remaster-progress-ar.gif)
 
 **Full game recompile** (after the remaster: the whole game translated to C and rebuilt, for other platforms such as Android; you bring your own copy of the game)
 
