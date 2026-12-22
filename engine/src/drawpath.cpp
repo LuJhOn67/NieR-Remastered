@@ -684,9 +684,9 @@ namespace nier {
       }
 
       void* p = nullptr;
-      D3D12_RANGE all = { 0, SIZE_T(c.footprint.Footprint.RowPitch) * c.height };
 
-      if (FAILED(c.readback->Map(0, &all, &p))) {
+      // The whole buffer: its last row has no padding, so row pitch * height is past the end
+      if (FAILED(c.readback->Map(0, nullptr, &p))) {
         log("    target %ux%u: our readback could not be mapped", c.width, c.height);
         return;
       }
