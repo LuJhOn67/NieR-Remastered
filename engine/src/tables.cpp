@@ -641,8 +641,25 @@ namespace nier {
     check(cbUsed & b.cbUsed, cbs, SlotCbv);
     check(same ? 0u : srvUsed & uint32_t(b.srvUsed), srvs, SlotSrv);
 
-    if (missing)
+    // No table to write the UAVs into: only name the copies
+    auto nameWrites = [&] {
+      for (uint32_t m = stage == 2u ? uavUsed : 0u; m; m &= m - 1u) {
+        auto view = static_cast<ID3D11UnorderedAccessView*>(const_cast<void*>(b.uav[std::countr_zero(m)]));
+        ComPtr<ID3D11Resource> res;
+        DxCopy copy;
+
+        if (view)
+          view->GetResource(&res);
+
+        if (res && dx12FindCopy(BindKind::GpuResource, res.Get(), copy) != DxFind::NoCopy && copy.resource)
+          out.writes[out.writeCount++] = copy.resource.Get();
+      }
+    };
+
+    if (missing) {
+      nameWrites();
       return out;
+    }
 
     stamp(t2);
 
@@ -694,9 +711,10 @@ namespace nier {
       // dispatches are a few hundred per frame. The heap position makes their keys one of a kind
       views = tableFor(g_srvTables, stage == 2u ? hashMix(srvKey, g_used + 1u) : srvKey, TableSrv + TableUav, fresh);
 
-      if (views == UINT_MAX)
+      if (views == UINT_MAX) {
         g_results[SlotSrv][RHeapFull]++;
-      else
+        nameWrites();
+      } else
         (fresh ? g_srvBuilt : g_srvReused)++;
     }
 

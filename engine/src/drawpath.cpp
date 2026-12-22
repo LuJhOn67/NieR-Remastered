@@ -927,30 +927,37 @@ namespace nier {
 
   void drawPathDispatch(const void* cs, const std::shared_ptr<const std::vector<uint8_t>>& bytecode, const TableHandles& tables, UINT x, UINT y, UINT z,
       ID3D11Resource* argsBuffer, UINT offset) {
+    auto skip = [&](uint32_t why) {
+      g_dispatchSkipped[why]++;
+
+      for (uint32_t w = 0; w < tables.writeCount; w++)
+        dx12MarkUnwritten(tables.writes[w]);
+    };
+
     if (!bytecode)
-      return void(g_dispatchSkipped[DsShader]++);
+      return skip(DsShader);
 
     // Before the list lock: a first use compiles the PSO, and the game's main thread waits on that lock to change frames
     ID3D12PipelineState* pso = dx12ComputePipeline(bytecode);
     ID3D12RootSignature* root = dx12ComputeRootSignature();
 
     if (!pso || !root)
-      return void(g_dispatchSkipped[DsPso]++);
+      return skip(DsPso);
 
     auto device = dx12Device();
     auto frame = frameList();
     ID3D12GraphicsCommandList* list = frame.list;
 
     if (!device || !list)
-      return void(g_dispatchSkipped[DsNoList]++);
+      return skip(DsNoList);
 
     if (!tables.ok)
-      return void(g_dispatchSkipped[DsTables]++);
+      return skip(DsTables);
 
     for (uint32_t w = 0; w < tables.writeCount; w++) {
       for (uint32_t r = 0; r < tables.readCount; r++) {
         if (tables.writes[w] == tables.reads[r])
-          return void(g_dispatchSkipped[DsFeedback]++);
+          return skip(DsFeedback);
       }
     }
 
@@ -958,7 +965,7 @@ namespace nier {
     ID3D12CommandSignature* sig = argsBuffer ? signatureFor(device, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) : nullptr;
 
     if (argsBuffer && (!sig || !argsCopy(argsBuffer, args)))
-      return void(g_dispatchSkipped[DsArgs]++);
+      return skip(DsArgs);
 
     for (uint32_t r = 0; r < tables.readCount; r++)
       moveTo(list, tables.reads[r], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -1016,8 +1023,11 @@ namespace nier {
       frame.list->CopyBufferRegion(to.resource.Get(), 0, from.resource.Get(), from.offset, std::min<uint64_t>(size, to.size));
       moveTo(frame.list, to.resource.Get(), homeOf(to.resource.Get()));   // readers of a copy without the UAV flag do not move it
       dx12MarkWritten(to.resource.Get());
-    } else if (static std::atomic<uint32_t> logged; logged++ < 8u) {
-      log("dx12: %u bytes for a buffer compute writes did not fit in the ring: our copy lacks them", size);
+    } else {
+      dx12MarkUnwritten(to.resource.Get());
+
+      if (static std::atomic<uint32_t> logged; logged++ < 8u)
+        log("dx12: %u bytes for a buffer compute writes did not fit in the ring: our copy lacks them", size);
     }
 
     dx12ReleaseBuffer(game);

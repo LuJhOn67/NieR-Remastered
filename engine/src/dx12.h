@@ -108,6 +108,14 @@ namespace nier {
   inline constexpr GUID DxWrittenId = { 0x2f0c9a51, 0x7d1e, 0x4b36, { 0xa4, 0x18, 0x3e, 0x92, 0x6b, 0xd0, 0x57, 0xc3 } };
   inline bool dx12Written(ID3D12Resource* r) { UINT size = 0; return SUCCEEDED(r->GetPrivateData(DxWrittenId, &size, nullptr)) && size; }
   inline void dx12MarkWritten(ID3D12Resource* r) { if (!dx12Written(r)) r->SetPrivateData(DxWrittenId, 1u, "w"); }
+  // The game wrote it and we did not: ours is out of date. An old light list has another row length than the new lights,
+  // so the loop above steps over its end values
+  inline void dx12MarkUnwritten(ID3D12Resource* r) {
+    if (dx12Written(r)) {
+      r->SetPrivateData(DxWrittenId, 0u, nullptr);
+      g_copyVersion++;
+    }
+  }
   // D3D11 hides the counter of an append / counter buffer; D3D12 wants a buffer for it. It hangs on the copy and dies
   // with it. Null when there is none and `make` is null
   inline constexpr GUID DxCounterId = { 0x8e4d1b07, 0x35c2, 0x4f9a, { 0x9b, 0x60, 0xd4, 0x1f, 0x28, 0x7a, 0xe5, 0x3c } };

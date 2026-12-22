@@ -531,6 +531,20 @@ void testTables(ID3D12Device* device, IDXGIAdapter* warp) {
   dx12MarkWritten(dispatch.writes[0]);
   assert(tablesDraw(1u, reader).ok);
 
+  // The next dispatch misses an input and is skipped: the list is the old one, draws must not read it until it is written
+  const auto shader = std::make_shared<const std::vector<uint8_t>>(1);
+  g_copies.erase(late.Get());
+  g_copyVersion++;
+  cs.srv[0] = late.Get();
+  TableHandles skipped = tablesDraw(2u, cs);
+  assert(!skipped.ok && skipped.writeCount == 1u && skipped.writes[0] == filled.resource.Get());
+  drawPathDispatch(&shader, shader, skipped, 1u, 1u, 1u, nullptr, 0u);
+  reader.srv[1] = nullptr;
+  assert(!tablesDraw(1u, reader).ok);
+  dx12MarkWritten(filled.resource.Get());
+  assert(tablesDraw(1u, reader).ok);
+  g_copies[late.Get()] = copy;
+
   // A new frame writes into another part of the heap
   tablesBegin();
   assert(tablesDraw(1u, b).table[RootCbvs].ptr != moved.table[RootCbvs].ptr);
