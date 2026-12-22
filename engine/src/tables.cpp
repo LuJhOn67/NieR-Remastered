@@ -90,6 +90,7 @@ namespace nier {
     uint64_t                           g_ticks[3];             // QueryPerformanceCounter time: sampler table, lookups + hash, find or build
     char                               g_firstBad[160];   // the first view that did not fit, for the log
     char                               g_firstFormat[160]; // the first view whose format the copy cannot take
+    char                               g_firstMiss[160];   // the first view without a copy
 
     uint64_t hashMix(uint64_t h, uint64_t v) {
       h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
@@ -232,6 +233,26 @@ namespace nier {
         snprintf(line, sizeof(line), "%s: view dim %u format %u, copy dim %u format %u %llux%u x%u mips %u",
           why, uint32_t(vd.ViewDimension), uint32_t(vd.Format), uint32_t(rd.Dimension), uint32_t(rd.Format),
           static_cast<unsigned long long>(rd.Width), rd.Height, rd.DepthOrArraySize, rd.MipLevels);
+    }
+
+    void noteMiss(const void* obj) {
+      auto view = static_cast<ID3D11ShaderResourceView*>(const_cast<void*>(obj));
+      D3D11_SHADER_RESOURCE_VIEW_DESC vd;
+      view->GetDesc(&vd);
+      ComPtr<ID3D11Resource> res;
+      ComPtr<ID3D11Texture2D> tex;
+      view->GetResource(&res);
+      D3D11_TEXTURE2D_DESC td = { };
+
+      if (res && SUCCEEDED(res.As(&tex)))
+        tex->GetDesc(&td);
+
+      const void* key = nullptr;
+      BindKind kind = BindKind::Count;
+      bindFind(obj, key, kind);
+      snprintf(g_firstMiss, sizeof(g_firstMiss), "view dim %u format %u, registered as kind %u, 2D texture %ux%u x%u mips %u format %u "
+        "samples %u usage %u bind %X", uint32_t(vd.ViewDimension), uint32_t(vd.Format), uint32_t(kind), td.Width, td.Height,
+        td.ArraySize, td.MipLevels, uint32_t(td.Format), td.SampleDesc.Count, uint32_t(td.Usage), td.BindFlags);
     }
 
     Result writeSrv(ID3D12Device* device, const void* obj, const Found& f, D3D12_CPU_DESCRIPTOR_HANDLE dst) {
@@ -537,7 +558,7 @@ namespace nier {
     g_draws = g_cbvBuilt = g_cbvReused = g_srvBuilt = g_srvReused = g_srvSame = g_samplerBuilt = 0;
     std::memset(g_ticks, 0, sizeof(g_ticks));
     std::memset(g_results, 0, sizeof(g_results));
-    g_firstBad[0] = g_firstFormat[0] = 0;
+    g_firstBad[0] = g_firstFormat[0] = g_firstMiss[0] = 0;
   }
 
 
@@ -631,6 +652,9 @@ namespace nier {
 
         missing = true;
         g_results[slot][f[i].r]++;
+
+        if (slot == SlotSrv && !g_firstMiss[0])
+          noteMiss(b.srv[i]);
 
         if (g_missLogged.insert(stage << 24 | slot << 16 | i << 8 | f[i].r).second)
           log("dx12 tables: %s skipped, %s slot %u: %s", stage == 2u ? "dispatch" : stage ? "draw (PS)" : "draw (VS)",
@@ -805,6 +829,9 @@ namespace nier {
 
     if (g_firstBad[0])
       lines.push_back(std::string("    first view that did not fit: ") + g_firstBad);
+
+    if (g_firstMiss[0])
+      lines.push_back(std::string("    first view without a copy: ") + g_firstMiss);
 
     if (g_firstFormat[0])
       lines.push_back(std::string("    first view in another format: ") + g_firstFormat);

@@ -183,9 +183,8 @@ namespace nier {
       return;
     }
 
-    g_createVb = reinterpret_cast<CreateVbFn>(device.original[VertexSlot]);
     g_createIb = reinterpret_cast<CreateIbFn>(device.original[IndexSlot]);
-    patchSlot(device, VertexSlot, reinterpret_cast<void*>(&createVbHook));
+    hookMaker(device, VertexSlot, { 0x40, 0x53, 0x55, 0x56, 0x57 }, reinterpret_cast<void*>(&createVbHook), reinterpret_cast<void**>(&g_createVb));
     patchSlot(device, IndexSlot, reinterpret_cast<void*>(&createIbHook));
     log("typed hooks: Device vf17 / vf20 (static vertex / index buffers), buffer release %p", release);
 

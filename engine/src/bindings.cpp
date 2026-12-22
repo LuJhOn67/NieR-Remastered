@@ -861,9 +861,11 @@ namespace nier {
     const void* dstImpl = dst ? field<const void*>(dst, 0x60) : nullptr;
     std::lock_guard lock(g_lock);
 
-    if (!srcImpl || !dstImpl || !rect || field<int32_t>(src, 0x28) != field<int32_t>(dst, 0x28)
-     || field<int32_t>(srcImpl, 0x18) != 0) {
-      drawPathCopy(nullptr, nullptr, nullptr, nullptr);   // a format conversion (a draw) or a resolve: counted, not recorded
+    if (src && dst && field<int32_t>(src, 0x28) != field<int32_t>(dst, 0x28))
+      return;                                             // a format conversion: the game draws it, recorded as that draw
+
+    if (!srcImpl || !dstImpl || !rect || field<int32_t>(srcImpl, 0x18) != 0) {
+      drawPathCopy(nullptr, nullptr, nullptr, nullptr);   // a resolve: counted, not recorded
       return;
     }
 

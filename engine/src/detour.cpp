@@ -96,4 +96,17 @@ namespace nier {
     return true;
   }
 
+
+  void hookMaker(HookedClass& cls, uint32_t slot, const uint8_t (&start)[5], void* hook, void** original) {
+    auto code = static_cast<uint8_t*>(cls.original[slot]);
+
+    if (code[0] == 0x48 && code[1] == 0x81 && code[2] == 0xC1 && code[7] == 0xE9
+     && detourFunction(code + 12 + field<int32_t>(code, 8), start, sizeof(start), hook, original))
+      return;
+
+    log("%s vf%u: hooked in the vtable only, direct calls are not seen", cls.label ? cls.label : "", slot);
+    *original = code;
+    patchSlot(cls, slot, hook);
+  }
+
 }
