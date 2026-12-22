@@ -43,8 +43,8 @@ def main(tmp):
         with open(os.path.join(HERE, f), newline="") as i, open(os.path.join(src, f), "w", newline="\r\n") as o:
             o.write(i.read().replace("\r\n", "\n"))
 
-    def run(bat, game):
-        return subprocess.run(["cmd", "/c", os.path.join(src, bat), game], input="", capture_output=True, text=True).returncode
+    def run(bat, game, pasted=""):
+        return subprocess.run(["cmd", "/c", os.path.join(src, bat), game], input=pasted, capture_output=True, text=True).returncode
 
     def new_game(name):
         game = os.path.join(tmp, name)
@@ -74,6 +74,11 @@ def main(tmp):
         assert run("install.bat", game) != 0
     assert run("install.bat", game) == 0 and read(dll) == "mod"
     assert read(os.path.join(backup, "d3d11.dll")) == "other mod"
+
+    # No game in that folder: asks for it, and takes the path with or without quotes
+    for pasted in (game, f'"{game}"'):
+        assert run("uninstall.bat", tmp, pasted + "\n") == 0 and read(dll) == "other mod"
+        assert run("install.bat", tmp, pasted + "\n") == 0 and read(dll) == "mod"
 
     # No game there, and a zip that was not fully extracted
     assert run("install.bat", tmp) != 0

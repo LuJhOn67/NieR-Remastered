@@ -29,7 +29,7 @@ A graphics mod for **NieR:Automata** (Steam: the October 2026 update and the Jul
 
 The first minutes can stutter a little while Vulkan shaders are compiled. That only happens once.
 
-**Uninstall:** run `uninstall.bat`. It removes the mod and restores any files it replaced.
+**Uninstall:** run `uninstall.bat`. It removes the mod and restores any files it replaced. If you copied the files yourself, delete them yourself.
 
 ## Menu
 
@@ -177,7 +177,7 @@ To try it, build it (see below) and copy `engine\build\dinput8.dll` next to `Nie
 
 قد يظهر تقطيع خفيف في الدقائق الأولى أثناء تجهيز شيدرات Vulkan، ولا يتكرر.
 
-**الإزالة:** شغّل `uninstall.bat`. يحذف ملفات المود ويعيد ما استبدله.
+**الإزالة:** شغّل `uninstall.bat`. يحذف ملفات المود ويعيد ما استبدله. وإن كنت قد نسخت الملفات يدوياً فاحذفها يدوياً.
 
 ### القائمة
 

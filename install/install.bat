@@ -11,6 +11,8 @@ if not exist "%GAME%\NieRAutomata.exe" (
   echo   "%GAME%"
   set /p "GAME=Paste the game folder (the one with NieRAutomata.exe): "
 )
+rem "Copy as path" puts quotes around the path
+set "GAME=%GAME:"=%"
 if not exist "%GAME%\NieRAutomata.exe" (
   echo NieRAutomata.exe not found, nothing was installed.
   pause

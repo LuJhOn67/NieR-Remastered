@@ -4,6 +4,8 @@ rem NieR Remastered uninstaller. Usage: uninstall.bat ["path\to\NieR Automata fo
 set "GAME=%~1"
 if "%GAME%"=="" set "GAME=C:\Program Files (x86)\Steam\steamapps\common\NieRAutomata"
 if not exist "%GAME%\NieRAutomata.exe" set /p "GAME=Paste the game folder (the one with NieRAutomata.exe): "
+rem "Copy as path" puts quotes around the path
+set "GAME=%GAME:"=%"
 if not exist "%GAME%\NieRAutomata.exe" (
   echo NieRAutomata.exe not found, nothing was removed.
   pause
