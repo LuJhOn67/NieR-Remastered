@@ -29,7 +29,8 @@ namespace nier {
   // The root signature's tables of one stage, in this order: graphics has VS then PS, compute only its own
   enum RootTable : uint32_t { RootCbvs, RootSrvs, RootSamplers, RootTables };
 
-  // Where a stage's tables are in the shader-visible heaps (ok = all built, heap not full)
+  // Where a stage's tables are in the shader-visible heaps (ok = all built, heap not full, a copy
+  // behind every slot the shader reads)
   struct TableHandles {
     bool                        ok = false;
     D3D12_GPU_DESCRIPTOR_HANDLE table[RootTables] = { };

@@ -820,9 +820,13 @@ namespace nier {
         g_census.uavMissing++;
     }
 
-    // Samplers left bound by earlier dispatches would fill the sampler heap with tables no shader reads
-    if (DxbcUse use; bytecode && dxbcUse(bytecode->data(), bytecode->size(), use))
+    // Slots left bound by earlier dispatches: samplers would fill their heap, a missing input would skip this one
+    if (DxbcUse use; bytecode && dxbcUse(bytecode->data(), bytecode->size(), use)) {
+      b.cbUsed = use.cb;
       b.samplerUsed = use.sampler;
+      b.srvUsed = use.srv;
+      b.uavUsed = use.uav;
+    }
 
     TableHandles tables = tablesDraw(2u, b);
     drawPathDispatch(cs.Get(), bytecode.get(), tables, desc[0], desc[1], desc[2]);

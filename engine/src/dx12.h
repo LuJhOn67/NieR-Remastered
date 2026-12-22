@@ -87,7 +87,8 @@ namespace nier {
 
   // Stage 3 descriptor tables: the DX12 copy behind a binding registered as (kind, key) in bindings.h. Ring copies
   // (dynamic CB, structured) are the latest version; a constant buffer written more than FrameSlots frames ago (its
-  // ring segment holds newer data) is written to the ring again from the CPU copy kept of it; Stale = no such copy.
+  // ring segment holds newer data) is written to the ring again from the CPU copy kept of it; Stale = no such copy,
+  // or a buffer the game's compute fills that none of our dispatches wrote yet (out.resource is set then).
   enum class DxFind : uint8_t { Ok, NoCopy, Stale };
   struct DxCopy {
     Microsoft::WRL::ComPtr<ID3D12Resource> resource;
@@ -99,6 +100,12 @@ namespace nier {
   // version are looked up again
   inline std::atomic<uint32_t> g_copyVersion{ 0 };
   DxFind dx12FindCopy(BindKind kind, const void* key, DxCopy& out);
+
+  // A mark on the copy itself, so a copy made again starts unwritten. The game's light loop only ends on a value its
+  // compute shader writes: a draw that reads the list before that never finishes (GPU hang)
+  inline constexpr GUID DxWrittenId = { 0x2f0c9a51, 0x7d1e, 0x4b36, { 0xa4, 0x18, 0x3e, 0x92, 0x6b, 0xd0, 0x57, 0xc3 } };
+  inline bool dx12Written(ID3D12Resource* r) { UINT size = 0; return SUCCEEDED(r->GetPrivateData(DxWrittenId, &size, nullptr)) && size; }
+  inline void dx12MarkWritten(ID3D12Resource* r) { if (!dx12Written(r)) r->SetPrivateData(DxWrittenId, 1u, "w"); }
   ID3D12Device* dx12Device();   // null until the worker made it, or after it failed
   // Compute: root signature {14 CBVs; 32 SRVs + 8 UAVs; 16 samplers}; a PSO per game compute shader
   // (key: its ID3D11ComputeShader*), made on first use from its DXBC; null if it failed (kept failed)

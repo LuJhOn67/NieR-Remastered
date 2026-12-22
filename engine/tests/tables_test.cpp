@@ -333,8 +333,12 @@ void testTables(ID3D12Device* device, IDXGIAdapter* warp) {
   g_copies.erase(late.Get());
   b.srv[0] = late.Get();
   TableHandles missing = tablesDraw(1u, b);
+  assert(!missing.ok);   // the draw is skipped: a null light list hangs the GPU
   g_copies[late.Get()] = copy;
-  assert(tablesDraw(1u, b).table[RootSrvs].ptr != missing.table[RootSrvs].ptr);
+  assert(tablesDraw(1u, b).ok);
+  assert(!dx12Written(ring.Get()));
+  dx12MarkWritten(ring.Get());
+  assert(dx12Written(ring.Get()));
 
   // A new frame writes into another part of the heap
   tablesBegin();

@@ -33,7 +33,7 @@ namespace nier {
 
     enum Result : uint32_t { ROk, REmpty, RUnregistered, RNoCopy, RStale, RUnaligned, RBadView, RFormat, RSrgb,
                              RHeapFull, ResultCount };
-    const char* const ResultName[ResultCount] = { "ok", "empty", "not registered", "no DX12 copy", "stale ring version",
+    const char* const ResultName[ResultCount] = { "ok", "empty", "not registered", "no DX12 copy", "stale or not written yet",
       "ring offset not a whole element", "view does not fit the copy", "format differs (copy's format used)",
       "only sRGB / linear differs (copy's used)", "heap full" };
 
@@ -45,6 +45,7 @@ namespace nier {
     UINT                               g_inc = 0, g_samplerInc = 0, g_used = 0, g_segmentEnd = 0;
     std::vector<SamplerSet>            g_samplerSets;     // the tables in the sampler heap, kept from census to census
     bool                               g_failed = false;
+    uint32_t                           g_missLogged = 0;
     bool                               g_skipUnused = false;   // binding tier 3: slots a shader never reads can stay unwritten
     std::vector<TableCb> g_cbsOf[FrameSegments];   // per part of the heap, for a GPU hang report
     UINT g_part = 0;
@@ -298,7 +299,7 @@ namespace nier {
       view->GetResource(&res);
       DxCopy copy;
 
-      if (!res || dx12FindCopy(BindKind::GpuResource, res.Get(), copy) != DxFind::Ok || !copy.resource) {
+      if (!res || dx12FindCopy(BindKind::GpuResource, res.Get(), copy) == DxFind::NoCopy || !copy.resource) {
         nullUav(device, dst);
         return RNoCopy;
       }
@@ -616,6 +617,29 @@ namespace nier {
         out.reads[out.readCount++] = srvs[i].resource;
     }
 
+    // Null in place of a missing input can hang the GPU (dx12Written): no tables, so the caller skips this draw
+    bool missing = false;
+    auto check = [&](uint32_t used, const Found* f, Slot slot) {
+      for (uint32_t m = used; m; m &= m - 1u) {
+        UINT i = std::countr_zero(m);
+
+        if (f[i].r == ROk || f[i].r == REmpty)
+          continue;
+
+        missing = true;
+        g_results[slot][f[i].r]++;
+
+        if (g_missLogged++ < 20u)
+          log("dx12 tables: %s skipped, %s slot %u: %s", stage == 2u ? "dispatch" : stage ? "draw (PS)" : "draw (VS)",
+            SlotName[slot], i, ResultName[f[i].r]);
+      }
+    };
+    check(cbUsed, cbs, SlotCbv);
+    check(same ? 0u : srvUsed, srvs, SlotSrv);
+
+    if (missing)
+      return out;
+
     stamp(t2);
 
     // The table's first descriptor, UINT_MAX when this frame's part of the heap is full; fresh: it has to be written
@@ -682,12 +706,15 @@ namespace nier {
       for (uint32_t m = stage == 1u ? uavUsed : 0u; m; m &= m - 1u)
         nullUav(device, at(g_heap.Get(), g_inc, views + TableSrv + std::countr_zero(m)));
 
-      for (UINT i = 0; i < (stage == 2u ? TableUav : 0u); i++) {
+      for (uint32_t m = stage == 2u ? uavUsed : 0u; m; m &= m - 1u) {
+        UINT i = std::countr_zero(m);
         ID3D12Resource* written = nullptr;
         g_results[SlotUav][writeUav(device, b.uav[i], at(g_heap.Get(), g_inc, views + TableSrv + i), written)]++;
 
         if (written)
           out.writes[out.writeCount++] = written;
+        else if (b.uav[i])
+          missing = true;
       }
     }
 
@@ -701,7 +728,7 @@ namespace nier {
       std::copy_n(out.reads, out.readCount, last->reads);
     }
 
-    out.ok = samplersOk && cbvs != UINT_MAX && views != UINT_MAX;
+    out.ok = samplersOk && !missing && cbvs != UINT_MAX && views != UINT_MAX;
 
     if (out.ok) {
       out.table[RootCbvs] = gpuAt(g_heap.Get(), g_inc, cbvs);

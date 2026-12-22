@@ -37,7 +37,7 @@ namespace nier {
     constexpr UINT   DsvSlots = 256u;   // target views per census, each heap
 
     enum Skip : uint32_t { SkipNotReady, SkipNoList, SkipKind, SkipTables, SkipPso, SkipTarget, SkipFeedback, SkipBuffer, SkipCount };
-    const char* const SkipName[SkipCount] = { "not ready on DX12", "no open command list", "indirect / patch draw", "tables not built",
+    const char* const SkipName[SkipCount] = { "not ready on DX12", "no open command list", "indirect / patch draw", "tables not built or input missing",
       "no PSO", "target without copy or view", "reads a target it draws to", "buffer without copy" };
 
     // Render thread, census frame
@@ -71,7 +71,7 @@ namespace nier {
     uint64_t                                        g_clears = 0, g_clearsSkipped = 0, g_copies = 0, g_copiesSkipped = 0, g_scissorEmpty = 0;
     enum DispatchSkip : uint32_t { DsNoList, DsShader, DsPso, DsTables, DsFeedback, DsCount };
     const char* const DispatchSkipName[DsCount] = { "no open command list", "CS bytecode unknown", "no compute PSO",
-      "tables not built", "reads a copy it writes" };
+      "tables not built or input missing", "reads a copy it writes" };
     uint64_t                                        g_dispatches = 0, g_dispatchSkipped[DsCount] = { };
 
     // A compared depth target: one of the first MaxCompared depth views drawn (scene depth, shadow cascades),
@@ -862,6 +862,10 @@ namespace nier {
       list->SetComputeRootDescriptorTable(t, tables.table[t]);
 
     list->Dispatch(x, y, z);
+
+    for (uint32_t w = 0; w < tables.writeCount; w++)
+      dx12MarkWritten(tables.writes[w]);
+
     frameNote({ reinterpret_cast<uintptr_t>(cs), FrameNoteDispatch, x, y * z });
     g_dispatches++;
   }
