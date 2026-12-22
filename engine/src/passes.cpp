@@ -145,7 +145,7 @@ namespace nier {
   void reportPasses(uint32_t seconds) {
     static uint64_t last = 0;
     uint64_t now = renderTargetChanges();
-    log("%3us render target changes %llu", seconds, static_cast<unsigned long long>(now - last));
+    log("%3us render target changes %llu (+2 per target copy)", seconds, static_cast<unsigned long long>(now - last));
     last = now;
 
     if (seconds % 30u == 0u)
