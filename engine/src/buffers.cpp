@@ -76,7 +76,9 @@ namespace nier {
     }
 
     // impl+0 = ID3D11Buffer*, impl+viewAt = its SRV. Only IMMUTABLE ones: their data never changes after creation;
-    // DEFAULT ones are written on the GPU (UAV) and the census makes their DX12 copies
+    // DEFAULT ones are written on the GPU (UAV) and the census makes their DX12 copies.
+    // The light lists are structured ones made anew every frame (3, ~4 KB): on the copy thread they came too late in some
+    // frames, and every draw of the scene was skipped
     // shortcut: one committed resource per buffer (~180/s in gameplay for vf28's per-frame buffers), move them to the
     // dynamic ring in stage 4
     void mirrorMade(const uint8_t* hw, size_t implAt, const void* before, size_t viewAt, const void* data) {
@@ -98,7 +100,8 @@ namespace nier {
 
       g_madeCount.fetch_add(1, std::memory_order_relaxed);
       g_madeBytes.fetch_add(bd.ByteWidth, std::memory_order_relaxed);
-      dx12MirrorBuffer(buffer, data, bd.ByteWidth);
+      ((bd.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) && bd.ByteWidth <= 65536u ? dx12MirrorBufferNow : dx12MirrorBuffer)
+        (buffer, data, bd.ByteWidth);
       bindRegisterBuffer(buffer, field<void*>(static_cast<const uint8_t*>(impl), viewAt));
     }
 

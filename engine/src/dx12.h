@@ -26,6 +26,9 @@ namespace nier {
   // Static vertex / index buffers, keyed by the Hw buffer impl block (the Hw buffer objects live in reused pools,
   // the impl is allocated per buffer and freed by the game's buffer release function)
   void dx12MirrorBuffer(const void* impl, const void* data, uint32_t size);
+  // Same, but there when this returns: for small buffers the game makes and draws with in the same frame. Lives in upload
+  // memory, so it can only be read by shaders (no state changes)
+  void dx12MirrorBufferNow(const void* impl, const void* data, uint32_t size);
   void dx12ReleaseBuffer(const void* impl);
 
   // A combination of the game's own shaders (DXBC) and input layout seen at draw time. The DX12 side builds a

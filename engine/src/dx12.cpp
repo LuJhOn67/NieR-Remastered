@@ -451,6 +451,17 @@ namespace nier {
       return true;
     }
 
+    // g_lock held
+    void keepMirror(Kind kind, const void* key, Mirror mirror) {
+      Mirror& slot = g_mirrors[kind][key];
+      frameRetire(std::move(slot.resource));
+      g_count[kind].bytes.fetch_sub(slot.bytes, std::memory_order_relaxed);
+      g_count[kind].bytes.fetch_add(mirror.bytes, std::memory_order_relaxed);
+      slot = std::move(mirror);
+      g_copyVersion++;
+      g_count[kind].mirrored.fetch_add(1, std::memory_order_relaxed);
+    }
+
     // Uploads a batch: one upload buffer per job, one copy command list, one fence wait
     void uploadBatch(std::vector<Job>& batch) {
       struct Made { Kind kind; const void* key; uint64_t ticket; Mirror mirror; };
@@ -496,16 +507,8 @@ namespace nier {
       for (auto& m : made) {
         auto live = g_live[m.kind].find(m.key);
 
-        if (live == g_live[m.kind].end() || live->second != m.ticket)
-          continue;
-
-        Mirror& slot = g_mirrors[m.kind][m.key];
-        frameRetire(std::move(slot.resource));
-        g_count[m.kind].bytes.fetch_sub(slot.bytes, std::memory_order_relaxed);
-        g_count[m.kind].bytes.fetch_add(m.mirror.bytes, std::memory_order_relaxed);
-        slot = std::move(m.mirror);
-        g_copyVersion++;
-        g_count[m.kind].mirrored.fetch_add(1, std::memory_order_relaxed);
+        if (live != g_live[m.kind].end() && live->second == m.ticket)
+          keepMirror(m.kind, m.key, std::move(m.mirror));
       }
     }
 
@@ -841,6 +844,26 @@ namespace nier {
 
   void dx12MirrorBuffer(const void* impl, const void* data, uint32_t size) {
     enqueue(KindBuffer, impl, static_cast<const uint8_t*>(data), size, false);
+  }
+
+
+  void dx12MirrorBufferNow(const void* impl, const void* data, uint32_t size) {
+    D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_UPLOAD };
+    D3D12_RESOURCE_DESC bd = bufferDesc((uint64_t(size) + 255u) & ~uint64_t(255u));   // like recordBuffer
+    ComPtr<ID3D12Resource> resource;
+    void* p = nullptr;
+
+    if (!impl || !data || !size || g_broken || !g_ringReady.load(std::memory_order_acquire) || liveBytes() >= MirrorBudget
+     || FAILED(g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&resource)))
+     || FAILED(resource->Map(0, nullptr, &p)))
+      return dx12MirrorBuffer(impl, data, size);
+
+    std::memcpy(p, data, size);
+    resource->Unmap(0, nullptr);
+    uint64_t bytes = g_device->GetResourceAllocationInfo(0, 1, &bd).SizeInBytes;
+    std::lock_guard lock(g_lock);
+    g_live[KindBuffer][impl] = ++g_nextTicket;
+    keepMirror(KindBuffer, impl, { std::move(resource), bytes });
   }
 
 
