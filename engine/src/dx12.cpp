@@ -90,9 +90,8 @@ namespace nier {
     std::unordered_map<uint64_t, std::pair<DxbcUse, DxbcUse>> g_psoUse;   // under g_psoLock too: VS and PS slots
     std::atomic<uint32_t>             g_psoLogged;
 
-    // Dynamic upload ring: RingFrames segments of RingSegment bytes, one per frame in flight
+    // Dynamic upload ring: RingFrames segments of RingSegment bytes
     constexpr uint64_t RingSegment = 64ull << 20;
-    constexpr uint32_t RingFrames = FrameSlots;     // a segment is rewritten only after its frame slot's fence
 
     struct DynamicVersion {
       uint64_t offset = 0;                    // in the ring buffer
@@ -1087,7 +1086,7 @@ namespace nier {
         auto fresh = [&] {
           auto it = g_dynamicLatest.find(key);
 
-          if (it == g_dynamicLatest.end() || uint32_t(g_ringPos.load(std::memory_order_relaxed) >> 32) - it->second.frame >= RingFrames)
+          if (it == g_dynamicLatest.end() || !ringFresh(uint32_t(g_ringPos.load(std::memory_order_relaxed) >> 32), it->second.frame))
             return false;
 
           out.resource = g_ring;

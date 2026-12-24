@@ -28,8 +28,8 @@ namespace nier {
 
     constexpr UINT TableCbv = 14u, TableSrv = 32u, TableUav = 8u, TableSamplers = 16u;
     constexpr UINT ResourceDescriptors = 1000000u;   // D3D12 tier 2 max
-    constexpr UINT FrameSegments = 3u;               // one part per frame in flight: the GPU may still read the last two
-    constexpr UINT SegmentSize = ResourceDescriptors / FrameSegments;   // 333333: one frame needed 119424 at 3726 draws with CBVs and SRVs in one table
+    constexpr UINT FrameSegments = FrameSlots + 1u;  // the GPU may still read the last ones; one more for a draw recorded as the frame changes
+    constexpr UINT SegmentSize = ResourceDescriptors / FrameSegments;   // 250000: one frame needed 119424 at 3726 draws with CBVs and SRVs in one table
     constexpr UINT SamplerDescriptors = 2048u;       // the D3D12 limit of a shader-visible sampler heap
 
     enum Result : uint32_t { ROk, REmpty, RUnregistered, RNoCopy, RStale, RUnaligned, RBadView, RFormat, RSrgb,

@@ -10,6 +10,7 @@
 
 #include "dxbc.h"
 #include "fixedstate.h"
+#include "frame.h"
 
 namespace nier {
 
@@ -63,12 +64,19 @@ namespace nier {
   bool dx12PipelineUse(uint64_t key, DxbcUse& vs, DxbcUse& ps);
 
   // Data the game rewrites every frame (constant buffer updates, structured buffer uploads): each write is copied
-  // into the current frame's segment of one persistently mapped upload buffer (3 frames, 256-byte aligned like a
+  // into the current frame's segment of one persistently mapped upload buffer (RingFrames segments, 256-byte aligned like a
   // CBV) and the latest version per key (the game's buffer impl) is remembered for the draw path (stage 3).
   // elementAlign: the version's place in the ring is a multiple of it (structured buffers: their stride, so an SRV
   // can start at a whole element); constant buffers keep the 256-byte CBV alignment
   void dx12DynamicWrite(const void* key, const void* data, uint32_t size, uint32_t elementAlign = 0);
 
+  // A ring version may be drawn with up to RingAge frames after its write. Its segment comes round only when the GPU is
+  // done with all those frames, and one more: a draw can look a version up just before the frame changes
+  constexpr uint32_t RingAge = 2u;
+  constexpr uint32_t RingFrames = FrameSlots + RingAge + 1u;
+  inline bool ringFresh(uint32_t now, uint32_t written) {
+    return now - written <= RingAge;
+  }
   // Bytes a ring version takes: room to move its start up to a whole element, rounded to 256 so the ring head
   // stays 256-aligned for the CBVs after it (a stride of 48 once moved it off 256 and D3D12 removed the device)
   inline uint64_t ringSpan(uint32_t size, uint32_t elementAlign) {

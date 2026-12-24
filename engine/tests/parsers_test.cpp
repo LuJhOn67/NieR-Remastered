@@ -263,6 +263,13 @@ int main() {
   assert(ranges.empty());                           // the call reset the watch
   VirtualFree(mem, 0, MEM_RELEASE);
 
+  // Dynamic ring: whatever a draw may still read is not written over before the GPU ran that draw's list, even if the
+  // frame changed between looking the version up and recording the draw
+  for (uint32_t written = 0xFFFFFFF0u, i = 0; i < 40u; i++, written++) {
+    for (uint32_t age = 0; ringFresh(written + age, written); age++)
+      assert(age + 1u <= RingFrames - FrameSlots);  // at written + RingFrames, lists up to FrameSlots back are done
+  }
+
   // Frame fences (WARP, no GPU needed): a retired resource lives until its frame slot comes round again
   Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
   Microsoft::WRL::ComPtr<IDXGIAdapter> warp;
