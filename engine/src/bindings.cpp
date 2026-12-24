@@ -21,6 +21,7 @@
 #include "dx12.h"
 #include "dynamic.h"
 #include "frame.h"
+#include "grass.h"
 #include "log.h"
 #include "preview.h"
 #include "tables.h"
@@ -128,6 +129,74 @@ namespace nier {
 
       if (first)
         watchRelease(res, BindWatchId, [res] { dx12ReleaseBuffer(res); bindUnregisterKey(res); });
+    }
+
+    // Extra grass (nier_mod.ini, grassDensity 2 or 3, as in our DXVK fork). The game draws plants instanced, with one matrix
+    // each in VS cb11; the extra ones are drawn right after with matrices of ours. Plants stand still, so a set is made once
+    constexpr uint32_t GrassCb = 11u, GrassMaxIndices = 1000u, GrassMaxMatrices = 1024u;   // a cbuffer holds 1024
+    constexpr size_t   GrassMaxSets = 1024u;                                               // 64 KB of memory each
+    std::atomic<uint32_t>                  g_grassDensity{ 1u };
+    std::unordered_map<uint64_t, bool>     g_grassSets;     // g_lock: hash of the game's matrices -> plants? A node's address is its buffer's key
+    std::atomic<uint64_t>                  g_grassDraws;
+
+    void readGrassDensity() {
+      uint32_t density = 1u;
+      FILE* f = nullptr;
+
+      if (!engineDir().empty() && !_wfopen_s(&f, (engineDir() + L"..\\nier_mod.ini").c_str(), L"r") && f) {
+        for (char line[128]; fgets(line, sizeof(line), f); )
+          sscanf_s(line, "grassDensity=%u", &density);
+
+        fclose(f);
+      }
+
+      density = std::clamp(density, 1u, 3u);
+
+      if (g_grassDensity.exchange(density) != density)
+        log("engine: grass density %u", density);
+    }
+
+    // g_lock held. The buffer with the extra instances' matrices for this set, null when there are none to draw
+    const void* grassBuffer(const void* cb, uint32_t instances, uint32_t copies) {
+      const void* key;
+      BindKind kind;
+      static std::vector<uint8_t> rows;
+
+      if (!bindFind(cb, key, kind) || kind != BindKind::DynamicCB || !dx12DynamicRead(key, rows, size_t(instances) * 64u))
+        return nullptr;
+
+      uint64_t hash = 0xcbf29ce484222325ull ^ copies;
+
+      for (size_t i = 0; i < rows.size(); i += 8u) {
+        uint64_t w;
+        std::memcpy(&w, &rows[i], 8u);
+        hash = (hash ^ w) * 0x100000001b3ull;
+      }
+
+      auto it = g_grassSets.find(hash);
+
+      if (it == g_grassSets.end()) {
+        if (g_grassSets.size() >= GrassMaxSets) {
+          for (auto& [h, plants] : g_grassSets) {
+            if (plants) {
+              dx12ReleaseBuffer(&plants);
+              bindUnregisterKey(&plants);
+            }
+          }
+
+          g_grassSets.clear();
+        }
+
+        auto extra = grassCopies(reinterpret_cast<const float*>(rows.data()), instances, copies);
+        it = g_grassSets.emplace(hash, !extra.empty()).first;
+
+        if (it->second) {
+          dx12MirrorBufferNow(&it->second, extra.data(), uint32_t(extra.size() * sizeof(float)));
+          enroll(&it->second, &it->second, BindKind::ImmutableCB);
+        }
+      }
+
+      return it->second ? &it->second : nullptr;
     }
 
     // The buffer's contents now, on g_d3d's timeline
@@ -768,6 +837,7 @@ namespace nier {
       count(CatIb, field<const void*>(impl, 0));
 
     TableHandles tables[2];
+    StageBindings vs;
     stamp(l0);
     uint64_t tablesTicks = 0;
 
@@ -812,6 +882,9 @@ namespace nier {
 
       if (build)
         tables[s] = tablesDraw(s, b, sample);   // after count: objects it just registered translate too
+
+      if (!s && slot == 3u)
+        vs = b;
       stamp(c);
       tablesTicks += uint64_t(c.QuadPart - a.QuadPart);
     }
@@ -821,6 +894,24 @@ namespace nier {
     bool ready = g_continuous.load(std::memory_order_relaxed) || checkDraw(ctx, pso);
     stamp(l2);
     drawPathDraw(ctx, g_d3d, ready, pso, slot, desc, a3, a4, tables);
+
+    const uint32_t copies = g_grassDensity.load(std::memory_order_relaxed) - 1u, instances = uint32_t(a3);
+
+    if (copies && slot == 3u && known && (vs.cbUsed & 1u << GrassCb) && desc && desc[0] >= 3 && instances
+     && instances <= GrassMaxMatrices / (copies + 1u) && desc[4] > 0 && uint32_t(desc[4]) * (desc[0] == 3 ? 3u : 1u) <= GrassMaxIndices) {
+      // Not in the sun's shadow map (square): twice the cost, hardly visible
+      const D3D12_VIEWPORT* view = drawPathViewport();
+
+      if (view && !(view->Width >= 1024.0f && view->Width == view->Height)) {
+        if (const void* extra = grassBuffer(vs.cb[GrassCb], instances, copies)) {
+          vs.cb[GrassCb] = extra;
+          tables[0] = tablesDraw(0, vs);
+          drawPathDraw(ctx, g_d3d, ready, pso, slot, desc, uint64_t(instances) * copies, a4, tables);
+          g_grassDraws.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    }
+
     stamp(t1);
 
     if (sample) {
@@ -1104,6 +1195,13 @@ namespace nier {
       drawPathCompare(!continuous);
       g_request = continuous;
       log("engine: drawing every frame is %s", continuous ? "ON" : "off");
+    }
+
+    readGrassDensity();
+
+    if (uint64_t n = g_grassDraws.exchange(0)) {
+      std::lock_guard lock(g_lock);
+      log("%3us extra grass: %llu draws, %zu sets", seconds, static_cast<unsigned long long>(n), g_grassSets.size());
     }
 
     // Our picture in its own window: while nier_engine\preview exists too

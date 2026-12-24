@@ -44,6 +44,13 @@ int main() {
     dx12ReleaseBuffer(&keys[i]);
   }
 
+  // The newest contents of a changing buffer can be read back; asking for more than there is fails
+  std::vector<uint8_t> back;
+  data[5] = 9u;
+  dx12DynamicWrite(&keys[1], data.data(), 256u);
+  assert(dx12DynamicRead(&keys[1], back, 128u) && back.size() == 128u && back[5] == 9u && !dx12DynamicRead(&keys[1], back, 512u));
+  dx12ReleaseBuffer(&keys[1]);
+
   // Never created, or released: missing at once, no wait
   auto t = std::chrono::steady_clock::now();
   for (int i = 1; i < 400; i++)

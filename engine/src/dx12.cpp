@@ -1102,6 +1102,18 @@ namespace nier {
   }
 
 
+  bool dx12DynamicRead(const void* key, std::vector<uint8_t>& out, size_t bytes) {
+    std::lock_guard lock(g_dynamicLock);
+    auto it = g_dynamicLatest.find(key);
+
+    if (it == g_dynamicLatest.end() || it->second.shadow.size() < bytes)
+      return false;
+
+    out.assign(it->second.shadow.begin(), it->second.shadow.begin() + bytes);
+    return true;
+  }
+
+
   uint64_t dx12WaitsLate() {
     return g_waitsLate.load(std::memory_order_relaxed);
   }

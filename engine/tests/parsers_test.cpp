@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "../src/dds.h"
+#include "../src/grass.h"
 #include "../src/dxbc.h"
 #include "../src/writewatch.h"
 #include "../src/frame.h"
@@ -60,6 +61,22 @@ int main() {
   assert(!parseDds(font, info));                           // 8 bits of something else
   font[80] = 0x2;
   assert(parseDds(font, info) && info.format == DXGI_FORMAT_A8_UNORM && payload(info) == 64 * 32);
+
+  // Extra grass: near its plant, at its height and size, the same every time; anything but a plain matrix is no plant
+  {
+    float plants[32] = { 2, 0, 0, 10, 0, 2, 0, 5, 0, 0, 2, -30, 0, 0, 0, 1,   1, 0, 0, 0, 0, 1, 0, 7, 0, 0, 1, 0, 0, 0, 0, 1 };
+    auto more = grassCopies(plants, 2, 2);
+    assert(more.size() == 64 && more == grassCopies(plants, 2, 2));
+    for (uint32_t i = 0; i < 4; i++) {
+      const float* m = &more[16 * i];
+      const float* p = &plants[16 * (i % 2)];
+      float away = std::hypot(m[3] - p[3], m[11] - p[11]), size = std::hypot(m[0], m[4], m[8]);
+      assert(m[7] == p[7] && m[15] == 1.0f && std::abs(size - p[0]) < 1e-4f && away > 0.49f * p[0] && away < 1.21f * p[0]);
+    }
+    assert(more[3] != more[35]);                            // the second copy stands elsewhere
+    plants[31] = 0.5f;
+    assert(grassCopies(plants, 2, 2).empty());
+  }
 
   auto bc7 = dds(4, 4, 1, "DX10", 0, 148 + 16);
   uint32_t fmt = DXGI_FORMAT_BC7_UNORM;

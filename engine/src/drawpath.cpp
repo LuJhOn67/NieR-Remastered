@@ -1564,6 +1564,11 @@ namespace nier {
   }
 
 
+  const D3D12_VIEWPORT* drawPathViewport() {
+    return g_lastSkipped || !g_state.list ? nullptr : &g_state.viewport;
+  }
+
+
   void drawPathEnd(ID3D11DeviceContext* d3d) {
     auto device = dx12Device();
     auto frame = frameList();

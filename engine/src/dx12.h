@@ -133,6 +133,8 @@ namespace nier {
   // version are looked up again
   inline std::atomic<uint32_t> g_copyVersion{ 0 };
   DxFind dx12FindCopy(BindKind kind, const void* key, DxCopy& out);
+  // The newest contents of a buffer in the ring, at most `bytes`; false if it is unknown or too big to be kept
+  bool dx12DynamicRead(const void* key, std::vector<uint8_t>& out, size_t bytes);
   uint64_t dx12WaitsLate();   // draws so far whose copy or pipeline did not come within a frame's wait
 
   // A mark on the copy itself, so a copy made again starts unwritten. The game's light loop only ends on a value its
