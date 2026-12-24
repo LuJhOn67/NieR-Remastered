@@ -54,8 +54,9 @@ namespace nier {
     file.seekg(0);
     file.read(reinterpret_cast<char*>(head.data()), std::streamsize(head.size()));
 
-    // A broken file must not send us round a mip loop millions of times: 16 covers a 32768 texture
-    if (!file || !parseDds(head, hd) || hd.faces != 1u || hd.mips > 16u
+    // A broken file must not send us round a mip loop millions of times: 16 covers a 32768 texture; nor may
+    // it claim more mips than its size has (the texture would fail to be made, and the draw would lose it)
+    if (!file || !parseDds(head, hd) || hd.faces != 1u || hd.mips > 16u || !(std::max(hd.width, hd.height) >> (hd.mips - 1u))
      || uint64_t(hd.width) * was.height != uint64_t(hd.height) * was.width)
       return { };
 

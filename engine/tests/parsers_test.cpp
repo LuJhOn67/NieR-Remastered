@@ -96,6 +96,8 @@ int main() {
     assert(texturePackLoad(game, temp, 2048).empty());      // another kind of compression
     write(ddsHeader(DXGI_FORMAT_BC7_UNORM, 256, 256, 0x7FFFFFFFu, 256 * 256));
     assert(texturePackLoad(game, temp, 2048).empty());      // a broken header
+    write(ddsHeader(DXGI_FORMAT_BC7_UNORM, 256, 256, 10, 256 * 256 * 2));
+    assert(texturePackLoad(game, temp, 2048).empty());      // one mip more than 256x256 has
     ::DeleteFileW(file);
     assert(texturePackLoad(game, temp, 2048).empty());      // no file
     assert(texturePackLoad(got, temp, 2048).empty());       // not one of the game's files (DX10 header)
