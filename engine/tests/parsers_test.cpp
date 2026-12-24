@@ -8,6 +8,7 @@
 
 #include "../src/dds.h"
 #include "../src/grass.h"
+#include "../src/texpack.h"
 #include "../src/dxbc.h"
 #include "../src/writewatch.h"
 #include "../src/frame.h"
@@ -61,6 +62,42 @@ int main() {
   assert(!parseDds(font, info));                           // 8 bits of something else
   font[80] = 0x2;
   assert(parseDds(font, info) && info.format == DXGI_FORMAT_A8_UNORM && payload(info) == 64 * 32);
+
+  // HD textures: the key is the one remaster/inject.py names the files by, and a fitting file replaces the game's
+  {
+    std::vector<uint8_t> mip(64 * 64);                      // 256x256 DXT5: 64x64 blocks of 16 bytes
+    mip.resize(64 * 64 * 16);
+    for (size_t i = 0; i < mip.size(); i++)
+      mip[i] = uint8_t(i * 7 + i / 251);
+    assert(textureKey(mip.data(), mip.size(), 256, 256) == 0xfcd294999d0a444cull);
+    auto game = ddsHeader(DXGI_FORMAT_BC3_UNORM, 256, 256, 1, mip.size());
+    std::memcpy(&game[84], "DXT5", 4);                      // the game's files have the legacy header
+    std::memcpy(&game[128], mip.data(), mip.size());        // ...so the pixels start at 128
+    game.resize(128 + mip.size());
+
+    wchar_t temp[MAX_PATH], file[MAX_PATH + 32];
+    ::GetTempPathW(MAX_PATH, temp);
+    swprintf(file, MAX_PATH + 32, L"%s%016llx.dds", temp, static_cast<unsigned long long>(0xfcd294999d0a444cull));
+    auto write = [&](const std::vector<uint8_t>& d) {
+      std::ofstream(file, std::ios::binary).write(reinterpret_cast<const char*>(d.data()), std::streamsize(d.size()));
+    };
+    size_t mips = 1024 * 1024 + 512 * 512 + 256 * 256;      // BC7: one byte a pixel
+    auto ours = ddsHeader(DXGI_FORMAT_BC7_UNORM, 1024, 1024, 3, mips);
+    ours[148 + 1024 * 1024] = 42;                           // first byte of the 512 mip
+    write(ours);
+
+    auto got = texturePackLoad(game, temp, 512);
+    DdsInfo read;
+    assert(parseDds(got, read) && read.width == 512 && read.height == 512 && read.mips == 2 && read.format == DXGI_FORMAT_BC7_UNORM);
+    assert(got.size() == 148 + 512 * 512 + 256 * 256 && got[148] == 42);
+    write(ddsHeader(DXGI_FORMAT_BC7_UNORM, 1024, 512, 1, 1024 * 512));
+    assert(texturePackLoad(game, temp, 2048).empty());      // another shape
+    write(ddsHeader(DXGI_FORMAT_BC1_UNORM, 256, 256, 1, 64 * 64 * 8));
+    assert(texturePackLoad(game, temp, 2048).empty());      // another kind of compression
+    ::DeleteFileW(file);
+    assert(texturePackLoad(game, temp, 2048).empty());      // no file
+    assert(texturePackLoad(got, temp, 2048).empty());       // not one of the game's files (DX10 header)
+  }
 
   // Extra grass: near its plant, at its height and size, the same every time; anything but a plain matrix is no plant
   {

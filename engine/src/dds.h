@@ -83,6 +83,27 @@ namespace nier {
     return out.width && out.height && (out.blockBytes || out.pixelBytes);
   }
 
+  // A DX10 DDS of a plain 2D texture: the header, and `data` bytes after it left for the mips
+  inline std::vector<uint8_t> ddsHeader(DXGI_FORMAT format, uint32_t width, uint32_t height, uint32_t mips, size_t data) {
+    std::vector<uint8_t> d(148u + data, 0u);
+    auto put = [&](size_t off, uint32_t v) { std::memcpy(&d[off], &v, 4); };
+    std::memcpy(d.data(), "DDS ", 4);
+    put(4, 124u);                           // header size
+    put(8, 0x1007u);                        // CAPS | HEIGHT | WIDTH | PIXELFORMAT
+    put(12, height);
+    put(16, width);
+    put(28, mips);
+    put(76, 32u);                           // pixel format size
+    put(80, 0x4u);                          // DDPF_FOURCC
+    std::memcpy(&d[84], "DX10", 4);
+    put(108, 0x1000u);                      // DDSCAPS_TEXTURE
+    put(128, uint32_t(format));
+    put(132, 3u);                           // D3D10_RESOURCE_DIMENSION_TEXTURE2D
+    put(140, 1u);                           // array size
+
+    return d;
+  }
+
   // One-mip DX10 DDS from an image the game wrote through Map (rows `rowPitch` apart), so a CPU-filled texture can
   // go through the same mirror path as the game's DDS files. Empty when the format's size is unknown here.
   inline std::vector<uint8_t> makeDds(DXGI_FORMAT format, uint32_t width, uint32_t height, const uint8_t* image,
@@ -103,21 +124,7 @@ namespace nier {
     if (rowPitch < rowBytes)
       return { };
 
-    std::vector<uint8_t> d(148u + size_t(rowBytes) * rows, 0u);
-    auto put = [&](size_t off, uint32_t v) { std::memcpy(&d[off], &v, 4); };
-    std::memcpy(d.data(), "DDS ", 4);
-    put(4, 124u);                           // header size
-    put(8, 0x1007u);                        // CAPS | HEIGHT | WIDTH | PIXELFORMAT
-    put(12, height);
-    put(16, width);
-    put(28, 1u);                            // mips
-    put(76, 32u);                           // pixel format size
-    put(80, 0x4u);                          // DDPF_FOURCC
-    std::memcpy(&d[84], "DX10", 4);
-    put(108, 0x1000u);                      // DDSCAPS_TEXTURE
-    put(128, uint32_t(format));
-    put(132, 3u);                           // D3D10_RESOURCE_DIMENSION_TEXTURE2D
-    put(140, 1u);                           // array size
+    auto d = ddsHeader(format, width, height, 1u, size_t(rowBytes) * rows);
 
     for (uint32_t r = 0; r < rows; r++)
       std::memcpy(&d[148u + size_t(r) * rowBytes], image + size_t(r) * rowPitch, rowBytes);

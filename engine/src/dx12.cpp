@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "bindings.h"
+#include "texpack.h"
 #include "tables.h"
 #include "dds.h"
 #include "frame.h"
@@ -95,6 +96,7 @@ namespace nier {
     std::unordered_set<uint64_t>      g_psoQueued;         // g_psoLock: asked for, not built yet
     std::condition_variable           g_psoLanded;         // g_psoLock
     std::atomic<uint32_t>             g_psoLogged;
+    std::atomic<uint32_t>             g_hdTextures;        // textures of the game we put ours in place of
 
     // The game draws an object in the frame it creates it; without our copy the draw would leave a hole (a black flash).
     // So a draw waits for it, up to this long a frame
@@ -362,6 +364,15 @@ namespace nier {
 
     // Records the copy of one texture job; false = skipped / failed (counted)
     bool recordTexture(Job& job, ComPtr<ID3D12Resource>& texture, ComPtr<ID3D12Resource>& upload, uint64_t& bytes) {
+      // Our HD texture in its place, at the DXVK fork's size limit. shortcut: read on this thread, so the copies behind it
+      // wait for the disk; a thread of its own if draws give up waiting (see "gave up" in the log)
+      if (!engineDir().empty()) {
+        if (auto hd = texturePackLoad(job.data, engineDir() + L"..\\nier_textures\\", 2048u); !hd.empty()) {
+          job.data = std::move(hd);
+          g_hdTextures.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+
       DdsInfo info;
 
       if (!parseDds(job.data, info)) {
@@ -1347,6 +1358,13 @@ namespace nier {
     if (psoOk || psoFailed)
       log("%3us dx12 pipelines from the game's shaders: %llu built, %llu FAILED", seconds,
         static_cast<unsigned long long>(psoOk), static_cast<unsigned long long>(psoFailed));
+
+    static uint32_t hdBefore = 0;
+
+    if (uint32_t hd = g_hdTextures.load(); hd != hdBefore) {
+      log("%3us dx12 HD textures from nier_textures: %u (+%u)", seconds, hd, hd - hdBefore);
+      hdBefore = hd;
+    }
 
     static uint64_t lateBefore = 0;
     uint64_t lateNow = g_waitsLate.load(), gaveUp = lateNow - lateBefore;
