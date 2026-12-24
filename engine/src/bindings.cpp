@@ -134,7 +134,7 @@ namespace nier {
     // Extra grass (nier_mod.ini, grassDensity 2 or 3, as in our DXVK fork). The game draws plants instanced, with one matrix
     // each in VS cb11; the extra ones are drawn right after with matrices of ours. Plants stand still, so a set is made once
     constexpr uint32_t GrassCb = 11u, GrassMaxIndices = 1000u, GrassMaxMatrices = 1024u;   // a cbuffer holds 1024
-    constexpr size_t   GrassMaxSets = 1024u;                                               // 64 KB of memory each
+    constexpr size_t   GrassMaxSets = 2048u;                                               // 64 KB of memory each
     std::atomic<uint32_t>                  g_grassDensity{ 1u };
     std::unordered_map<uint64_t, bool>     g_grassSets;     // g_lock: hash of the game's matrices -> plants? A node's address is its buffer's key
     std::atomic<uint64_t>                  g_grassDraws;
@@ -157,7 +157,7 @@ namespace nier {
     }
 
     // g_lock held. The buffer with the extra instances' matrices for this set, null when there are none to draw
-    const void* grassBuffer(const void* cb, uint32_t instances, uint32_t copies) {
+    const void* grassBuffer(const void* cb, uint32_t instances, uint32_t copy) {
       const void* key;
       BindKind kind;
       static std::vector<uint8_t> rows;
@@ -165,7 +165,7 @@ namespace nier {
       if (!bindFind(cb, key, kind) || kind != BindKind::DynamicCB || !dx12DynamicRead(key, rows, size_t(instances) * 64u))
         return nullptr;
 
-      uint64_t hash = 0xcbf29ce484222325ull ^ copies;
+      uint64_t hash = 0xcbf29ce484222325ull ^ copy;
 
       for (size_t i = 0; i < rows.size(); i += 8u) {
         uint64_t w;
@@ -187,7 +187,7 @@ namespace nier {
           g_grassSets.clear();
         }
 
-        auto extra = grassCopies(reinterpret_cast<const float*>(rows.data()), instances, copies);
+        auto extra = grassCopies(reinterpret_cast<const float*>(rows.data()), instances, copy);
         it = g_grassSets.emplace(hash, !extra.empty()).first;
 
         if (it->second) {
@@ -898,15 +898,24 @@ namespace nier {
     const uint32_t copies = g_grassDensity.load(std::memory_order_relaxed) - 1u, instances = uint32_t(a3);
 
     if (copies && slot == 3u && known && (vs.cbUsed & 1u << GrassCb) && desc && desc[0] >= 3 && instances
-     && instances <= GrassMaxMatrices / (copies + 1u) && desc[4] > 0 && uint32_t(desc[4]) * (desc[0] == 3 ? 3u : 1u) <= GrassMaxIndices) {
+     && instances <= GrassMaxMatrices && desc[4] > 0 && uint32_t(desc[4]) * (desc[0] == 3 ? 3u : 1u) <= GrassMaxIndices) {
       // Not in the sun's shadow map (square): twice the cost, hardly visible
       const D3D12_VIEWPORT* view = drawPathViewport();
 
       if (view && !(view->Width >= 1024.0f && view->Width == view->Height)) {
-        if (const void* extra = grassBuffer(vs.cb[GrassCb], instances, copies)) {
+        const void* game = vs.cb[GrassCb];
+
+        // One draw a copy, never one with more instances: the pixel shader reads each plant's colour (cb8) by the
+        // instance's number, and the game filled only its own
+        for (uint32_t copy = 1u; copy <= copies; copy++) {
+          const void* extra = grassBuffer(game, instances, copy);
+
+          if (!extra)
+            break;
+
           vs.cb[GrassCb] = extra;
           tables[0] = tablesDraw(0, vs);
-          drawPathDraw(ctx, g_d3d, ready, pso, slot, desc, uint64_t(instances) * copies, a4, tables);
+          drawPathDraw(ctx, g_d3d, ready, pso, slot, desc, a3, a4, tables);
           g_grassDraws.fetch_add(1, std::memory_order_relaxed);
         }
       }

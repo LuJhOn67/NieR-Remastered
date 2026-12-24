@@ -65,8 +65,9 @@ int main() {
   // Extra grass: near its plant, at its height and size, the same every time; anything but a plain matrix is no plant
   {
     float plants[32] = { 2, 0, 0, 10, 0, 2, 0, 5, 0, 0, 2, -30, 0, 0, 0, 1,   1, 0, 0, 0, 0, 1, 0, 7, 0, 0, 1, 0, 0, 0, 0, 1 };
-    auto more = grassCopies(plants, 2, 2);
-    assert(more.size() == 64 && more == grassCopies(plants, 2, 2));
+    auto more = grassCopies(plants, 2, 1), second = grassCopies(plants, 2, 2);
+    assert(more.size() == 32 && second.size() == 32 && more != second && more == grassCopies(plants, 2, 1));
+    more.insert(more.end(), second.begin(), second.end());
     for (uint32_t i = 0; i < 4; i++) {
       const float* m = &more[16 * i];
       const float* p = &plants[16 * (i % 2)];
