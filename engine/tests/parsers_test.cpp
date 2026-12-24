@@ -56,6 +56,11 @@ int main() {
   assert(parseDds(rgba, info) && info.mips == 1 && info.pixelBytes == 4);
   assert(info.dataOffset + payload(info) == 16512);
 
+  auto font = dds(64, 32, 1, nullptr, 8, 128 + 64 * 32);   // legacy header, alpha only: the game's font
+  assert(!parseDds(font, info));                           // 8 bits of something else
+  font[80] = 0x2;
+  assert(parseDds(font, info) && info.format == DXGI_FORMAT_A8_UNORM && payload(info) == 64 * 32);
+
   auto bc7 = dds(4, 4, 1, "DX10", 0, 148 + 16);
   uint32_t fmt = DXGI_FORMAT_BC7_UNORM;
   std::memcpy(&bc7[128], &fmt, 4);

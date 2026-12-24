@@ -72,6 +72,8 @@ namespace nier {
     } else if (!d[84] && u32(88) == 32u) {
       // Uncompressed 32-bit: red mask tells BGRA from RGBA
       out.format = u32(92) == 0x00FF0000u ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+    } else if (!d[84] && u32(88) == 8u && (u32(80) & 0x2u)) {
+      out.format = DXGI_FORMAT_A8_UNORM;               // DDPF_ALPHA: the game's 4096x4096 font
     } else {
       return false;
     }

@@ -78,7 +78,8 @@ namespace nier {
 
       g_game = game;
       ::MapWindowPoints(game, nullptr, reinterpret_cast<POINT*>(&r), 2);
-      ::SetWindowPos(window, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
+      ::SetWindowPos(window, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS
+        | (::IsWindowVisible(window) ? SWP_NOZORDER : 0u));   // on top once: overlays of other programs may go above it
     }
 
     LRESULT CALLBACK windowProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {

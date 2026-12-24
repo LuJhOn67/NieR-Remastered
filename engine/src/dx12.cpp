@@ -100,7 +100,7 @@ namespace nier {
     // So a draw waits for it, up to this long a frame
     constexpr int64_t                 WaitBudgetUs = 30000;
     std::atomic<int64_t>              g_waitedUs;          // this frame
-    std::atomic<uint64_t>             g_waits, g_waitsLate, g_waitTotalUs;
+    std::atomic<uint64_t>             g_waits, g_waitsLate, g_waitTotalUs;   // g_waitsLate is never reset
 
     // `lock` holds what `done` reads
     template<typename Done>
@@ -365,6 +365,14 @@ namespace nier {
       DdsInfo info;
 
       if (!parseDds(job.data, info)) {
+        static int logged = 0;   // worker thread only
+        uint32_t h[8] = { };     // pixel format: size, flags, fourCC, bits, four masks
+
+        if (job.data.size() >= 128u && logged++ < 8) {
+          std::memcpy(h, &job.data[76], sizeof(h));
+          log("dx12: texture left out, unknown DDS: flags %X fourCC %X bits %u masks %X %X %X %X", h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        }
+
         g_count[KindTexture].skipped.fetch_add(1, std::memory_order_relaxed);
         return false;
       }
@@ -1094,6 +1102,11 @@ namespace nier {
   }
 
 
+  uint64_t dx12WaitsLate() {
+    return g_waitsLate.load(std::memory_order_relaxed);
+  }
+
+
   DxFind dx12FindCopy(BindKind kind, const void* key, DxCopy& out) {
     out = DxCopy();
 
@@ -1323,10 +1336,14 @@ namespace nier {
       log("%3us dx12 pipelines from the game's shaders: %llu built, %llu FAILED", seconds,
         static_cast<unsigned long long>(psoOk), static_cast<unsigned long long>(psoFailed));
 
+    static uint64_t lateBefore = 0;
+    uint64_t lateNow = g_waitsLate.load(), gaveUp = lateNow - lateBefore;
+    lateBefore = lateNow;
+
     if (uint64_t waits = g_waits.exchange(0))
       log("%3us dx12 draws waited %llu times for a new copy or pipeline, %.1f ms in all, %llu gave up", seconds,
         static_cast<unsigned long long>(waits), double(g_waitTotalUs.exchange(0)) / 1000.0,
-        static_cast<unsigned long long>(g_waitsLate.exchange(0)));
+        static_cast<unsigned long long>(gaveUp));
 
     uint64_t csOk = g_csOk.exchange(0), csFailed = g_csFailed.exchange(0);
 

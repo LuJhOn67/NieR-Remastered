@@ -121,6 +121,7 @@ namespace nier {
     };
     DrawState            g_state;
     bool                 g_lastSkipped = false;    // the frame's last draw so far was not recorded
+    uint64_t             g_lateBefore = 0;         // dx12WaitsLate() when the frame began
     uint64_t             g_stateReads = 0, g_stateChecks = 0, g_stateWrong = 0;
     const void*          g_lastDsv = nullptr;   // depth view of the last recorded draw
     uint32_t             g_cutoff = 0, g_censusNo = 0;   // diagnosis: compare each pass after its first K draws (0 = all)
@@ -856,6 +857,7 @@ namespace nier {
     g_rtvOf.clear();
     g_state = DrawState();
     g_lastSkipped = false;
+    g_lateBefore = dx12WaitsLate();
     g_stateReads = g_stateChecks = g_stateWrong = 0;
 
     // Drawing every frame, our targets hold what the last frame drew, and the game may read it: no guessed clear then
@@ -1585,8 +1587,9 @@ namespace nier {
     g_trace.ended = !g_trace.rows.empty();
 
     // The frame's last draw lands on the game's back buffer: that is our finished picture. Without that draw the last target
-    // is a picture from halfway, so the window keeps the one it has
-    if (list && previewOn() && g_state.rtCount && !g_lastSkipped) {
+    // is a picture from halfway, so the window keeps the one it has. Same when things still loading were left out: a held
+    // picture for some frames instead of black holes
+    if (list && previewOn() && g_state.rtCount && !g_lastSkipped && dx12WaitsLate() == g_lateBefore) {
       moveTo(list, g_state.rt[0].resource.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
       previewCopy(list, frame.queue, g_state.rt[0].resource.Get());
     }

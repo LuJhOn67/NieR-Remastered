@@ -133,6 +133,7 @@ namespace nier {
   // version are looked up again
   inline std::atomic<uint32_t> g_copyVersion{ 0 };
   DxFind dx12FindCopy(BindKind kind, const void* key, DxCopy& out);
+  uint64_t dx12WaitsLate();   // draws so far whose copy or pipeline did not come within a frame's wait
 
   // A mark on the copy itself, so a copy made again starts unwritten. The game's light loop only ends on a value its
   // compute shader writes: a draw that reads the list before that never finishes (GPU hang)

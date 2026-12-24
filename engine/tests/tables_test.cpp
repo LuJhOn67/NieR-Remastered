@@ -89,6 +89,7 @@ namespace nier {
 
   // Draws are not recorded here
   DxPso dx12FindPipeline(uint64_t, ComPtr<ID3D12PipelineState>*) { return DxPso(); }
+  uint64_t dx12WaitsLate() { return 0; }
   std::shared_ptr<const FixedState> currentFixedState(void*) { return nullptr; }
   uint64_t drawStateVersion() { return 0; }
 
