@@ -132,12 +132,11 @@ namespace nier {
     }
 
     // Extra grass (nier_mod.ini, grassDensity 2 or 3, as in our DXVK fork). The game draws plants instanced, with one matrix
-    // each in VS cb11; the extra ones are drawn right after with matrices of ours. Plants stand still, so a set is made once
+    // each in VS cb11; the extra ones are drawn right after with matrices of ours, written to the upload ring like the game's
     constexpr uint32_t GrassCb = 11u, GrassMaxIndices = 1000u, GrassMaxMatrices = 1024u;   // a cbuffer holds 1024
-    constexpr size_t   GrassMaxSets = 2048u;                                               // 64 KB of memory each
     std::atomic<uint32_t>                  g_grassDensity{ 1u };
-    std::unordered_map<uint64_t, bool>     g_grassSets;     // g_lock: hash of the game's matrices -> plants? A node's address is its buffer's key
     std::atomic<uint64_t>                  g_grassDraws;
+    char                                   g_grassCb;       // its address stands for our own constant buffer
 
     void readGrassDensity() {
       uint32_t density = 1u;
@@ -156,47 +155,18 @@ namespace nier {
         log("engine: grass density %u", density);
     }
 
-    // g_lock held. The buffer with the extra instances' matrices for this set, null when there are none to draw
-    const void* grassBuffer(const void* cb, uint32_t instances, uint32_t copy) {
-      const void* key;
-      BindKind kind;
-      static std::vector<uint8_t> rows;
+    // g_lock held. Writes the matrices of copy `copy` of these plants and returns the object to bind in place of the
+    // game's constant buffer; null when these are not plants
+    const void* grassBuffer(const std::vector<uint8_t>& rows, uint32_t instances, uint32_t copy) {
+      auto extra = grassCopies(reinterpret_cast<const float*>(rows.data()), instances, copy);
 
-      if (!bindFind(cb, key, kind) || kind != BindKind::DynamicCB || !dx12DynamicRead(key, rows, size_t(instances) * 64u))
+      if (extra.empty())
         return nullptr;
 
-      uint64_t hash = 0xcbf29ce484222325ull ^ copy;
-
-      for (size_t i = 0; i < rows.size(); i += 8u) {
-        uint64_t w;
-        std::memcpy(&w, &rows[i], 8u);
-        hash = (hash ^ w) * 0x100000001b3ull;
-      }
-
-      auto it = g_grassSets.find(hash);
-
-      if (it == g_grassSets.end()) {
-        if (g_grassSets.size() >= GrassMaxSets) {
-          for (auto& [h, plants] : g_grassSets) {
-            if (plants) {
-              dx12ReleaseBuffer(&plants);
-              bindUnregisterKey(&plants);
-            }
-          }
-
-          g_grassSets.clear();
-        }
-
-        auto extra = grassCopies(reinterpret_cast<const float*>(rows.data()), instances, copy);
-        it = g_grassSets.emplace(hash, !extra.empty()).first;
-
-        if (it->second) {
-          dx12MirrorBufferNow(&it->second, extra.data(), uint32_t(extra.size() * sizeof(float)));
-          enroll(&it->second, &it->second, BindKind::ImmutableCB);
-        }
-      }
-
-      return it->second ? &it->second : nullptr;
+      dx12ReleaseBuffer(&g_grassCb);      // a write that does not fit must not leave the last set's matrices
+      dx12DynamicWrite(&g_grassCb, extra.data(), uint32_t(extra.size() * sizeof(float)));
+      enroll(&g_grassCb, &g_grassCb, BindKind::DynamicCB);
+      return &g_grassCb;
     }
 
     // The buffer's contents now, on g_d3d's timeline
@@ -902,13 +872,16 @@ namespace nier {
       // Not in the sun's shadow map (square): twice the cost, hardly visible
       const D3D12_VIEWPORT* view = drawPathViewport();
 
-      if (view && !(view->Width >= 1024.0f && view->Width == view->Height)) {
-        const void* game = vs.cb[GrassCb];
+      static std::vector<uint8_t> rows;   // the game's matrices; g_lock
+      const void* key;
+      BindKind kind;
 
+      if (view && !(view->Width >= 1024.0f && view->Width == view->Height) && bindFind(vs.cb[GrassCb], key, kind)
+       && kind == BindKind::DynamicCB && dx12DynamicRead(key, rows, size_t(instances) * 64u)) {
         // One draw a copy, never one with more instances: the pixel shader reads each plant's colour (cb8) by the
         // instance's number, and the game filled only its own
         for (uint32_t copy = 1u; copy <= copies; copy++) {
-          const void* extra = grassBuffer(game, instances, copy);
+          const void* extra = grassBuffer(rows, instances, copy);
 
           if (!extra)
             break;
@@ -1208,10 +1181,8 @@ namespace nier {
 
     readGrassDensity();
 
-    if (uint64_t n = g_grassDraws.exchange(0)) {
-      std::lock_guard lock(g_lock);
-      log("%3us extra grass: %llu draws, %zu sets", seconds, static_cast<unsigned long long>(n), g_grassSets.size());
-    }
+    if (uint64_t n = g_grassDraws.exchange(0))
+      log("%3us extra grass: %llu draws", seconds, static_cast<unsigned long long>(n));
 
     // Our picture in its own window: while nier_engine\preview exists too
     previewSet(continuous && ::GetFileAttributesW((engineDir() + L"preview").c_str()) != INVALID_FILE_ATTRIBUTES);

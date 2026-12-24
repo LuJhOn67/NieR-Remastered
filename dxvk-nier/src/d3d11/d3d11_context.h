@@ -879,7 +879,7 @@ namespace dxvk {
     Com<ID3D11Buffer> NierGrassBuild(
       const float*                      src,
             uint32_t                    instances,
-            uint32_t                    copies,
+            uint32_t                    copy,
             float                       spread);
 
     template<D3D11ShaderType ShaderStage>

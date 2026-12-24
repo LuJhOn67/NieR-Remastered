@@ -21,9 +21,9 @@ namespace nier {
   // recorded but draws onto the compared depth target ends the comparison before it
   void drawPathDraw(const void* ctx, ID3D11DeviceContext* d3d, bool ready, uint64_t pso, uint32_t slot, const int* desc,
     uint64_t a3, uint64_t a4, const TableHandles tables[2]);
-  // Render thread, census frame, bindings lock held: the game's clear (Context vf11) on our copies of the bound targets
   // The viewport of the draw just handed to drawPathDraw; null if that was not recorded
   const D3D12_VIEWPORT* drawPathViewport();
+  // Render thread, census frame, bindings lock held: the game's clear (Context vf11) on our copies of the bound targets
   void drawPathClear(ID3D11DeviceContext* d3d, const uint32_t* desc);
   // Same, the game's target copy (Context vf18): rect {x, y, w, h} of src's subresource 0 to dst's at 0, 0.
   // Null resources: a copy the census cannot record, only counted

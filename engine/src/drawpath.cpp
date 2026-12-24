@@ -325,6 +325,27 @@ namespace nier {
       return dx12EnsureGpuResource(game) && dx12FindCopy(BindKind::GpuResource, game, out) == DxFind::Ok && out.resource;
     }
 
+    // Which target a draw was refused for, the first few times: the "left out" count alone does not say
+    void noTarget(ID3D11Resource* game, const char* why) {
+      static uint32_t logged = 0;   // render thread
+
+      if (logged >= 8u)
+        return;
+
+      logged++;
+      D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+      D3D11_TEXTURE2D_DESC d = { };
+
+      if (game)
+        game->GetType(&dim);
+
+      if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+        static_cast<ID3D11Texture2D*>(game)->GetDesc(&d);
+
+      log("dx12: draws left out, %s: dimension %d, %ux%u format %d bind %X array %u samples %u; %zu target and %zu depth views in use",
+        why, int(dim), d.Width, d.Height, int(d.Format), d.BindFlags, d.ArraySize, d.SampleDesc.Count, g_rtvOf.size(), g_dsvOf.size());
+    }
+
     // Our copy of an indirect args buffer: the mirror when the CPU wrote it, else the GPU copy. Not a ring version
     // (its place moves). unwritten: also one nothing wrote yet (to write it)
     bool argsCopy(ID3D11Resource* buffer, DxCopy& out, bool unwritten = false) {
@@ -1371,28 +1392,36 @@ namespace nier {
         view->GetResource(&game);
         st.hasDepth = true;
 
-        if (!game || !copyOf(game.Get(), st.depth))
+        if (!game || !copyOf(game.Get(), st.depth)) {
+          noTarget(game.Get(), "no copy of the depth target");
           return skip(SkipTarget);
+        }
       }
 
       for (uint32_t i = 0; i < 8u && rtViews[i]; i++, st.rtCount++) {
         ComPtr<ID3D11Resource> rt;
         rtViews[i]->GetResource(&rt);
 
-        if (!rt || !copyOf(rt.Get(), st.rt[i]))
+        if (!rt || !copyOf(rt.Get(), st.rt[i])) {
+          noTarget(rt.Get(), "no copy of a render target");
           return skip(SkipTarget);
+        }
 
         if (g_chained && g_compareOn.load(std::memory_order_relaxed))
           noteColor(rt.Get(), st.rt[i]);
       }
 
       for (uint32_t i = st.rtCount; i < 8u; i++) {
-        if (rtViews[i])
-          return skip(SkipTarget);              // a gap in the render target slots: not handled
+        if (rtViews[i]) {
+          noTarget(nullptr, "a gap between render targets");   // not handled
+          return skip(SkipTarget);
+        }
       }
 
-      if (!view && !st.rtCount)
+      if (!view && !st.rtCount) {
+        noTarget(nullptr, "no target bound");
         return skip(SkipTarget);
+      }
     }
 
     // A draw that samples a target it also draws to cannot be recorded with plain states
@@ -1474,16 +1503,20 @@ namespace nier {
     if (st.hasDepth) {
       moveTo(list, st.depth.resource.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE);
 
-      if (!kept && !dsvFor(device, list, view.Get(), st.depth.resource.Get(), clear, st.dsv))
+      if (!kept && !dsvFor(device, list, view.Get(), st.depth.resource.Get(), clear, st.dsv)) {
+        noTarget(nullptr, "no depth view");
         return skip(SkipTarget);
+      }
     }
 
     for (uint32_t i = 0; i < st.rtCount; i++) {
       moveTo(list, st.rt[i].resource.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
       float rtClear = fixed->rtvFormats[i] == DXGI_FORMAT_R32_FLOAT ? clear : 0.0f;   // R32_FLOAT: linear depth
 
-      if (!kept && !rtvFor(device, list, rtViews[i].Get(), st.rt[i].resource.Get(), rtClear, st.rtvs[i]))
+      if (!kept && !rtvFor(device, list, rtViews[i].Get(), st.rt[i].resource.Get(), rtClear, st.rtvs[i])) {
+        noTarget(nullptr, "no render target view");
         return skip(SkipTarget);
+      }
     }
 
     for (uint32_t stage = 0; stage < 2u; stage++) {
