@@ -103,12 +103,12 @@ It is a preview for developers and **does not change the picture yet**: the game
 
 **Remaster** (our DX12 renderer under the original game)
 
-![Remaster 53% overall. Stage 0 proxy DLL 100%, stage 1 hooks 100%, stage 2 copy to DX12 100%, stage 3 drawing on DX12 85%, stage 4 ray tracing 0%. Full game recompile approximately 5%.](.github/remaster-progress-one-hand.gif)
+![Remaster 55% overall. Stage 0 proxy DLL 100%, stage 1 hooks 100%, stage 2 copy to DX12 100%, stage 3 drawing on DX12 90%, stage 4 ray tracing 0%. Full game recompile approximately 5%.](.github/remaster-progress-one-hand.gif)
 
 <details>
 <summary>عرض التقدّم بالعربي</summary>
 
-![تقدّم الريماستر 53%. المراحل الثلاث الأولى مكتملة، والرسم على DX12 بنسبة 85%، وتتبّع الأشعة 0%. إعادة ترجمة اللعبة بالكامل بحدود 5%.](.github/remaster-progress-one-hand-ar.gif)
+![تقدّم الريماستر 55%. المراحل الثلاث الأولى مكتملة، والرسم على DX12 بنسبة 90%، وتتبّع الأشعة 0%. إعادة ترجمة اللعبة بالكامل بحدود 5%.](.github/remaster-progress-one-hand-ar.gif)
 
 </details>
 
@@ -124,7 +124,7 @@ It is a preview for developers and **does not change the picture yet**: the game
 | 0 | Proxy DLL that finds the game's rendering classes | 100% |
 | 1 | Every call of the rendering layer hooked and counted, nothing changed | 100% |
 | 2 | Textures, vertex / index / constant buffers (including the ones rewritten every frame), the game's own shaders and per-frame data copied to DX12. Tested in game, in gameplay, the title screen and the pause menu: every texture and buffer a frame uses has its DX12 copy, including the textures the game fills from the CPU (menus, movies) | 100% |
-| 3 | Drawing on DX12. Real pipeline states (blend, rasterizer, depth, render target formats) build from the original shaders (303 in a gameplay session, 0 failed), every draw's bindings are found on DX12, and our own graphics queue runs one command list per frame with fences. Descriptor tables are built for every draw. On a test frame our engine records every pass of the frame itself (2000 to 4600 draws, nearly all of them, colour and depth, with tracked image states), replays the game's own clears and target copies, runs its compute dispatches (5 to 7 per frame) and its indirect draws, all on DX12. Pipeline states that failed on missing vertex inputs now build. Tested in game: the shadow maps match the game's on 99.96% of the pixels drawn after 1024 draws, and the scene depth on 90 to 98% (the small rest is at the edges, and a few draws are still being tracked down). An optional test mode now records every frame (off by default): about 1.7 microseconds per draw, 4 to 5.5 ms per frame at 2300 to 3000 draws, and the game stayed at about 60 fps in a 3.5 minute test. Known problem: in this mode the GPU sometimes hangs on the first scene after loading a save, and the cause is still being tracked down. Next: fix that hang, then the picture on screen from DX12 | 85% |
+| 3 | Drawing on DX12. Real pipeline states (blend, rasterizer, depth, render target formats) build from the original shaders (303 in a gameplay session, 0 failed), every draw's bindings are found on DX12, and our own graphics queue runs one command list per frame with fences. Descriptor tables are built for every draw. On a test frame our engine records every pass of the frame itself (2000 to 4600 draws, nearly all of them, colour and depth, with tracked image states), replays the game's own clears and target copies, runs its compute dispatches (5 to 7 per frame) and its indirect draws, all on DX12. Pipeline states that failed on missing vertex inputs now build. Tested in game: the shadow maps match the game's on 99.96% of the pixels drawn after 1024 draws, and the scene depth on 90 to 98% (the small rest is at the edges, and a few draws are still being tracked down). An optional test mode now records every frame (off by default): about 1.7 microseconds per draw, 4 to 5.5 ms per frame at 2300 to 3000 draws, and the game stayed at about 60 fps in a 3.5 minute test. Known problem: in this mode the GPU sometimes hangs on the first scene after loading a save, and the cause is still being tracked down. Next: fix that hang, then the picture on screen from DX12 | 90% |
 | 4 | Ray tracing, PBR, new HLSL Shader Model 6 shaders | 0% |
 
 Also planned: an **unlocked frame rate** (the game clamps its speed to 1..2 for 60 fps; the engine will lower the clamp and set the frame limiter) and **native DLSS Frame Generation** (it needs motion vectors the game does not make, starting with camera vectors from depth).
@@ -238,11 +238,11 @@ To try it, build it (see below) and copy `engine\build\dinput8.dll` next to `Nie
 
 **الريماستر** (محرك DX12 الخاص بنا تحت اللعبة الأصلية)
 
-- 🟩🟩🟩🟩🟩⬜⬜⬜⬜⬜ **53%** المشروع كله
+- 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩⬜⬜⬜⬜⬜⬜⬜⬜⬜ **55%** المشروع كله
 - 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100% المرحلة 0، الملف الوسيط
 - 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100% المرحلة 1، المراقبة
 - 🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 100% المرحلة 2، النسخ إلى DX12
-- 🟩🟩🟩🟩🟩🟩🟩🟩⬜⬜ 85% المرحلة 3، الرسم بـ DX12
+- 🟩🟩🟩🟩🟩🟩🟩🟩🟩⬜ 90% المرحلة 3، الرسم بـ DX12
 - ⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 0% المرحلة 4، تتبّع الأشعة
 
 **إعادة ترجمة اللعبة كاملة** (بعد الريماستر: ترجمة اللعبة كلها إلى C وإعادة بنائها لمنصات أخرى مثل أندرويد، ويحتاج كل لاعب نسخته الخاصة من اللعبة)
@@ -256,7 +256,7 @@ To try it, build it (see below) and copy `engine\build\dinput8.dll` next to `Nie
 | 0 | ملف DLL وسيط يعثر على فئات الرسم في اللعبة | 100% |
 | 1 | مراقبة كل استدعاءات طبقة الرسم وعدّها، دون أي تغيير | 100% |
 | 2 | نسخ الخامات والبفرات (ومنها التي تُعاد كتابتها كل إطار) وشيدرات اللعبة الأصلية والبيانات المتغيرة كل إطار إلى DX12. جُرّبت داخل اللعبة، في اللعب وشاشة العنوان وقائمة الإيقاف: لكل خامة وبفر يستخدمه الإطار نسخة على DX12، ومنها الخامات التي تملؤها اللعبة من المعالج (القوائم والفيديو) | 100% |
-| 3 | الرسم بـ DX12: تُبنى حالات الرسم (Pipelines) بإعدادات اللعبة الحقيقية من شيدراتها الأصلية (303 في جلسة لعب، دون أي فشل)، وكل موارد الرسم موجودة على DX12، ويعمل طابور رسم خاص بقائمة أوامر لكل إطار مع أسوار التزامن (Fences). وتُبنى جداول الواصفات (Descriptors) لكل أمر رسم. وفي إطار الاختبار يسجّل محركنا بنفسه كل مراحل الإطار (من 2000 إلى 4600 أمر رسم، أي تقريباً كلها، ألوان وعمق مع تتبّع حالة كل صورة)، ويعيد مسح اللعبة ونسخها بين الصور، وينفّذ أوامر الحوسبة (من 5 إلى 7 كل إطار) وأوامر الرسم غير المباشرة، كل ذلك على DX12. وحالات الرسم التي كانت تفشل بسبب مدخلات رؤوس ناقصة صارت تُبنى. جُرّب داخل اللعبة: تطابق خرائط الظلال ما ترسمه اللعبة في 99.96% من البكسلات بعد 1024 أمر رسم، وعمق المشهد في 90% إلى 98% (والباقي الصغير عند الحواف، وبعض الأوامر لا نزال نتتبّعها). وصار هناك وضع تجريبي اختياري يسجّل كل إطار (مطفأ افتراضياً): نحو 1.7 ميكروثانية لكل أمر رسم، أي من 4 إلى 5.5 ملي ثانية للإطار عند 2300 إلى 3000 أمر رسم، وبقيت اللعبة عند نحو 60 إطاراً في الثانية في اختبار مدته 3 دقائق ونصف. مشكلة معروفة: في هذا الوضع يتعلّق كرت الشاشة أحياناً عند أول مشهد بعد تحميل الحفظ، ولا نزال نبحث عن السبب. التالي: إصلاح هذا التعليق، ثم عرض الصورة على الشاشة من DX12 | 85% |
+| 3 | الرسم بـ DX12: تُبنى حالات الرسم (Pipelines) بإعدادات اللعبة الحقيقية من شيدراتها الأصلية (303 في جلسة لعب، دون أي فشل)، وكل موارد الرسم موجودة على DX12، ويعمل طابور رسم خاص بقائمة أوامر لكل إطار مع أسوار التزامن (Fences). وتُبنى جداول الواصفات (Descriptors) لكل أمر رسم. وفي إطار الاختبار يسجّل محركنا بنفسه كل مراحل الإطار (من 2000 إلى 4600 أمر رسم، أي تقريباً كلها، ألوان وعمق مع تتبّع حالة كل صورة)، ويعيد مسح اللعبة ونسخها بين الصور، وينفّذ أوامر الحوسبة (من 5 إلى 7 كل إطار) وأوامر الرسم غير المباشرة، كل ذلك على DX12. وحالات الرسم التي كانت تفشل بسبب مدخلات رؤوس ناقصة صارت تُبنى. جُرّب داخل اللعبة: تطابق خرائط الظلال ما ترسمه اللعبة في 99.96% من البكسلات بعد 1024 أمر رسم، وعمق المشهد في 90% إلى 98% (والباقي الصغير عند الحواف، وبعض الأوامر لا نزال نتتبّعها). وصار هناك وضع تجريبي اختياري يسجّل كل إطار (مطفأ افتراضياً): نحو 1.7 ميكروثانية لكل أمر رسم، أي من 4 إلى 5.5 ملي ثانية للإطار عند 2300 إلى 3000 أمر رسم، وبقيت اللعبة عند نحو 60 إطاراً في الثانية في اختبار مدته 3 دقائق ونصف. مشكلة معروفة: في هذا الوضع يتعلّق كرت الشاشة أحياناً عند أول مشهد بعد تحميل الحفظ، ولا نزال نبحث عن السبب. التالي: إصلاح هذا التعليق، ثم عرض الصورة على الشاشة من DX12 | 90% |
 | 4 | تتبّع الأشعة، والإضاءة الواقعية (PBR)، وشيدرات HLSL جديدة | 0% |
 
 ومخطط أيضاً: **فتح الإطارات** (تحصر اللعبة سرعتها بين 1 و2 على أساس 60 إطاراً، وسيخفض المحرك هذا الحد ويضبط محدد الإطارات)، و**توليد إطارات أصلي من DLSS** (يحتاج متجهات حركة لا تنتجها اللعبة، والبداية بحركة الكاميرا من عمق المشهد).
