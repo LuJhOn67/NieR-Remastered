@@ -77,6 +77,26 @@ namespace nier {
   inline bool ringFresh(uint32_t now, uint32_t written) {
     return now - written <= RingAge;
   }
+  struct DynamicVersion {
+    uint64_t offset = 0;                      // in the ring buffer
+    uint32_t size = 0;
+    uint32_t frame = 0;
+    // The contents, up to ShadowMax bytes: a buffer the game writes once and draws with for many frames is put in the
+    // ring again when its version is older than RingAge
+    static constexpr uint32_t ShadowMax = 65536u;
+    std::vector<uint8_t> shadow;
+    uint32_t align = 0;                       // the write's elementAlign, for that second write
+
+    // Every write, also one of only some ranges: data is the whole buffer
+    void keep(const uint8_t* data, uint32_t bytes, uint32_t elementAlign) {
+      align = elementAlign;
+
+      if (bytes <= ShadowMax)
+        shadow.assign(data, data + bytes);
+      else
+        shadow.clear();
+    }
+  };
   // Bytes a ring version takes: room to move its start up to a whole element, rounded to 256 so the ring head
   // stays 256-aligned for the CBVs after it (a stride of 48 once moved it off 256 and D3D12 removed the device)
   inline uint64_t ringSpan(uint32_t size, uint32_t elementAlign) {

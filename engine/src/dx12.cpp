@@ -93,15 +93,6 @@ namespace nier {
     // Dynamic upload ring: RingFrames segments of RingSegment bytes
     constexpr uint64_t RingSegment = 64ull << 20;
 
-    struct DynamicVersion {
-      uint64_t offset = 0;                    // in the ring buffer
-      uint32_t size = 0;
-      uint32_t frame = 0;
-      // The last whole write up to ShadowMax bytes (constant buffers): one the game writes once and draws with for
-      // many frames is put in the ring again when its version is older than the ring keeps
-      std::vector<uint8_t> shadow;
-    };
-
     ComPtr<ID3D12Resource>                        g_ring;
     uint8_t*                                      g_ringCpu = nullptr;
     std::atomic<bool>                             g_ringReady;
@@ -111,7 +102,6 @@ namespace nier {
     std::atomic<uint64_t>                         g_dynLate;      // writes that finished after their frame ended
     std::mutex                                    g_dynamicLock;
     std::unordered_map<const void*, DynamicVersion> g_dynamicLatest;   // g_dynamicLock
-    constexpr uint32_t                            ShadowMax = 65536u;
     std::atomic<uint64_t>                         g_dynRewritten;
     std::atomic<uint64_t>                         g_dynWrites, g_dynBytes, g_dynOverflow, g_dynEarly, g_dynTicks;
     std::atomic<uint64_t>                         g_dynFrames, g_dynPeak;
@@ -938,9 +928,7 @@ namespace nier {
 
       if (uint32_t(g_ringPos.load(std::memory_order_relaxed) >> 32) != frame)
         g_dynLate.fetch_add(1, std::memory_order_relaxed);   // another thread changed frames meanwhile
-
-      if (count == 1u && ranges[0].offset == 0u && ranges[0].size >= size && size <= ShadowMax)
-        v.shadow.assign(data, data + size);
+      v.keep(data, size, elementAlign);
     }
 
     ::QueryPerformanceCounter(&t1);
@@ -1095,6 +1083,7 @@ namespace nier {
           return true;
         };
         std::vector<uint8_t> again;
+        uint32_t align;
         {
           std::lock_guard lock(g_dynamicLock);
 
@@ -1110,9 +1099,10 @@ namespace nier {
             return DxFind::Stale;
 
           again = it->second.shadow;
+          align = it->second.align;
         }
 
-        dx12DynamicWrite(key, again.data(), uint32_t(again.size()));
+        dx12DynamicWrite(key, again.data(), uint32_t(again.size()), align);
         g_dynRewritten.fetch_add(1, std::memory_order_relaxed);
         std::lock_guard lock(g_dynamicLock);
         return fresh() ? DxFind::Ok : DxFind::Stale;

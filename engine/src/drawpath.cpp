@@ -118,6 +118,7 @@ namespace nier {
       FLOAT                       blend[4] = { };
     };
     DrawState            g_state;
+    bool                 g_lastSkipped = false;    // the frame's last draw so far was not recorded
     uint64_t             g_stateReads = 0, g_stateChecks = 0, g_stateWrong = 0;
     const void*          g_lastDsv = nullptr;   // depth view of the last recorded draw
     uint32_t             g_cutoff = 0, g_censusNo = 0;   // diagnosis: compare each pass after its first K draws (0 = all)
@@ -852,6 +853,7 @@ namespace nier {
     g_dsvOf.clear();
     g_rtvOf.clear();
     g_state = DrawState();
+    g_lastSkipped = false;
     g_stateReads = g_stateChecks = g_stateWrong = 0;
 
     // Drawing every frame, our targets hold what the last frame drew, and the game may read it: no guessed clear then
@@ -1280,8 +1282,10 @@ namespace nier {
         endCompare(dx12Device(), f.list, recordable ? "a draw that was not ready" : "another pass drawing onto it");
       }
 
-      if (recordable)
+      if (recordable) {
         g_skipped[SkipNotReady]++;
+        g_lastSkipped = true;
+      }
 
       return;
     }
@@ -1291,6 +1295,7 @@ namespace nier {
     auto list = frame.list;
     auto skip = [&](Skip s) {
       g_skipped[s]++;
+      g_lastSkipped = true;
       endCompare(device, list, SkipName[s]);
     };
 
@@ -1540,6 +1545,7 @@ namespace nier {
 
     frameNote(note);
     g_recorded++;
+    g_lastSkipped = false;
 
     if (Compare* c = view ? cmpOf(view.Get()) : nullptr; c && !c->captured)
       c->draws++, c->bySlot[std::min(slot, 5u)]++;
@@ -1568,8 +1574,9 @@ namespace nier {
     traceReport();                              // of an earlier frame
     g_trace.ended = !g_trace.rows.empty();
 
-    // The frame's last draw lands on the game's back buffer: that is our finished picture
-    if (list && previewOn() && g_state.rtCount) {
+    // The frame's last draw lands on the game's back buffer: that is our finished picture. Without that draw the last target
+    // is a picture from halfway, so the window keeps the one it has
+    if (list && previewOn() && g_state.rtCount && !g_lastSkipped) {
       moveTo(list, g_state.rt[0].resource.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
       previewCopy(list, frame.queue, g_state.rt[0].resource.Get());
     }

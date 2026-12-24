@@ -745,7 +745,12 @@ namespace nier {
     if (fresh) {
       for (uint32_t m = srvUsed; m; m &= m - 1u) {
         UINT i = std::countr_zero(m);
-        g_results[SlotSrv][writeSrv(device, b.srv[i], srvs[i], at(g_heap.Get(), g_inc, views + i))]++;
+        Result r = writeSrv(device, b.srv[i], srvs[i], at(g_heap.Get(), g_inc, views + i));
+        g_results[SlotSrv][r]++;
+
+        // Drawn with an empty view in its place
+        if ((r == RUnaligned || r == RBadView) && g_missLogged.insert(stage << 24 | SlotSrv << 16 | i << 8 | r).second)
+          log("dx12 tables: stage %u drawn without SRV slot %u: %s", stage, i, ResultName[r]);
       }
 
       // The Hw state cache keeps no pixel shader UAVs (none seen bound): null ones keep the table valid

@@ -263,6 +263,19 @@ int main() {
   assert(ranges.empty());                           // the call reset the watch
   VirtualFree(mem, 0, MEM_RELEASE);
 
+  // The contents kept for a second ring write follow every write, with their alignment; too big a buffer keeps none
+  {
+    DynamicVersion v;
+    std::vector<uint8_t> now(DynamicVersion::ShadowMax + 1u, 7);
+    v.keep(now.data(), 96u, 48u);
+    assert(v.shadow.size() == 96u && v.align == 48u);
+    now[50] = 9;                                    // the game rewrites one part
+    v.keep(now.data(), DynamicVersion::ShadowMax, 0u);
+    assert(v.shadow.size() == DynamicVersion::ShadowMax && v.shadow[50] == 9 && v.align == 0u);
+    v.keep(now.data(), DynamicVersion::ShadowMax + 1u, 0u);
+    assert(v.shadow.empty());
+  }
+
   // Dynamic ring: whatever a draw may still read is not written over before the GPU ran that draw's list, even if the
   // frame changed between looking the version up and recording the draw
   for (uint32_t written = 0xFFFFFFF0u, i = 0; i < 40u; i++, written++) {
