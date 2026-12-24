@@ -3705,7 +3705,9 @@ namespace dxvk {
     // VS cb11 (4 rows each, indexed by InstanceIndex - BaseInstance). Draw it
     // again with extra instances: copies of every instance, turned and moved
     // by a hash of its position, so the depth, shadow and colour passes all
-    // place the same extra grass.
+    // place the same extra grass. One draw a copy, never one with more
+    // instances: the pixel shader reads each plant's colour (cb8) by the
+    // instance's number, and the game filled only its own.
     if constexpr (!IsDeferred) {
       constexpr uint32_t MaxGrassIndices = 1000u;
       constexpr uint32_t MaxRows = D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT;
@@ -3725,7 +3727,7 @@ namespace dxvk {
       uint32_t copies = density - 1u;
       uint32_t instances = draw.instanceCount;
 
-      if (instances * (copies + 1u) * 4u > MaxRows)
+      if (instances * 4u > MaxRows)
         return;
 
       const auto& cb = m_state.cbv[D3D11ShaderType::eVertex].buffers[11];
@@ -3745,50 +3747,51 @@ namespace dxvk {
 
       // Grass instances don't move, and the depth pre-pass and colour pass draw the same set: build the extra
       // instances once per distinct set and keep them in an immutable buffer, keyed by a hash of the game's rows
-      uint64_t key = 0xcbf29ce484222325ull ^ (uint64_t(copies) << 56);
       auto words = reinterpret_cast<const uint64_t*>(src);
+      uint64_t rows = 0xcbf29ce484222325ull;
 
       for (size_t w = 0; w < size_t(instances) * 8u; w++)
-        key = (key ^ words[w]) * 0x100000001b3ull;
+        rows = (rows ^ words[w]) * 0x100000001b3ull;
 
-      ID3D11Buffer* newBuffer = nullptr;
-      auto cached = m_nierGrassCache.find(key);
-
-      if (cached != m_nierGrassCache.end()) {
-        newBuffer = cached->second.ptr();
-
-        if (!newBuffer)
-          return;                                // set rejected before
-      } else {
-        Com<ID3D11Buffer> built = NierGrassBuild(src, instances, copies, spread);
-        newBuffer = built.ptr();
-
-        if (m_nierGrassCache.size() >= 8192u)
-          m_nierGrassCache.clear();
-
-        m_nierGrassCache.emplace(key, std::move(built));
-
-        if (!newBuffer)
-          return;
-      }
-
-      // Swap cb11 for our buffer, draw the extra instances, restore the game's binding
+      // Taken now: cb is the live binding, which the swap below changes
       Com<D3D11Buffer> oldBuffer = cb.buffer.ptr();
       UINT oldOffset = cb.constantOffset;
       UINT oldCount = cb.constantCount;
+      bool swapped = false;
 
-      UINT newOffset = 0u;
-      UINT newCount = align(instances * copies * 4u, 16u);
+      for (uint32_t copy = 1u; copy <= copies; copy++) {
+        uint64_t key = rows ^ (uint64_t(copy) << 56);
+        ID3D11Buffer* newBuffer = nullptr;
+        auto cached = m_nierGrassCache.find(key);
 
-      SetConstantBuffers1<D3D11ShaderType::eVertex>(11u, 1u, &newBuffer, &newOffset, &newCount);
+        if (cached != m_nierGrassCache.end()) {
+          newBuffer = cached->second.ptr();
+        } else {
+          Com<ID3D11Buffer> built = NierGrassBuild(src, instances, copy, spread);
+          newBuffer = built.ptr();
 
-      VkDrawIndexedIndirectCommand extra = draw;
-      extra.instanceCount = instances * copies;
-      extra.firstInstance = 0u;
-      BatchDrawIndexed(extra);
+          if (m_nierGrassCache.size() >= 8192u)
+            m_nierGrassCache.clear();
 
-      ID3D11Buffer* restore = oldBuffer.ptr();
-      SetConstantBuffers1<D3D11ShaderType::eVertex>(11u, 1u, &restore, &oldOffset, &oldCount);
+          m_nierGrassCache.emplace(key, std::move(built));
+        }
+
+        if (!newBuffer)
+          break;                                 // not plants
+
+        // Swap cb11 for our buffer and draw the game's instances again
+        UINT newOffset = 0u;
+        UINT newCount = align(instances * 4u, 16u);
+
+        SetConstantBuffers1<D3D11ShaderType::eVertex>(11u, 1u, &newBuffer, &newOffset, &newCount);
+        BatchDrawIndexed(draw);
+        swapped = true;
+      }
+
+      if (swapped) {
+        ID3D11Buffer* restore = oldBuffer.ptr();
+        SetConstantBuffers1<D3D11ShaderType::eVertex>(11u, 1u, &restore, &oldOffset, &oldCount);
+      }
     }
   }
 
@@ -3797,7 +3800,7 @@ namespace dxvk {
   Com<ID3D11Buffer> D3D11CommonContext<ContextType>::NierGrassBuild(
     const float*                            src,
           uint32_t                          instances,
-          uint32_t                          copies,
+          uint32_t                          copy,
           float                             spread) {
     {
       // Only plain affine transforms (last row 0 0 0 1)
@@ -3813,55 +3816,53 @@ namespace dxvk {
           return nullptr;
       }
 
-      m_nierGrassRows.resize(size_t(instances) * copies * 16u);
+      m_nierGrassRows.resize(size_t(instances) * 16u);
       float* dst = m_nierGrassRows.data();
 
-      for (uint32_t c = 1u; c <= copies; c++) {
-        for (uint32_t i = 0; i < instances; i++, dst += 16u) {
-          const float* m = src + 16u * i;
+      for (uint32_t i = 0; i < instances; i++, dst += 16u) {
+        const float* m = src + 16u * i;
 
-          // Deterministic per-position random numbers
-          uint32_t key[4];
-          std::memcpy(key, &m[3], 4u);
-          std::memcpy(key + 1, &m[7], 4u);
-          std::memcpy(key + 2, &m[11], 4u);
-          key[3] = c;
+        // Deterministic per-position random numbers
+        uint32_t key[4];
+        std::memcpy(key, &m[3], 4u);
+        std::memcpy(key + 1, &m[7], 4u);
+        std::memcpy(key + 2, &m[11], 4u);
+        key[3] = copy;
 
-          uint64_t h = 0xcbf29ce484222325ull;
+        uint64_t h = 0xcbf29ce484222325ull;
 
-          for (uint32_t k = 0; k < sizeof(key); k++) {
-            h ^= reinterpret_cast<const uint8_t*>(key)[k];
-            h *= 0x100000001b3ull;
-          }
-
-          float r0 = float((h >>  0) & 0xffffu) / 65535.0f;
-          float r1 = float((h >> 16) & 0xffffu) / 65535.0f;
-          float r2 = float((h >> 32) & 0xffffu) / 65535.0f;
-
-          // Turn around the world up axis (Y) and move sideways by about one clump
-          float yaw = r0 * 6.2831853f;
-          float dir = r1 * 6.2831853f;
-          float scale = std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]);
-          float dist = scale * spread * (0.5f + 0.7f * r2);
-
-          float cy = std::cos(yaw), sy = std::sin(yaw);
-
-          for (uint32_t col = 0; col < 3u; col++) {
-            dst[0 + col] =  cy * m[0 + col] + sy * m[8 + col];
-            dst[4 + col] =  m[4 + col];
-            dst[8 + col] = -sy * m[0 + col] + cy * m[8 + col];
-          }
-
-          dst[3]  = m[3]  + dist * std::cos(dir);
-          dst[7]  = m[7];
-          dst[11] = m[11] + dist * std::sin(dir);
-          std::memcpy(dst + 12u, m + 12u, 16u);
+        for (uint32_t k = 0; k < sizeof(key); k++) {
+          h ^= reinterpret_cast<const uint8_t*>(key)[k];
+          h *= 0x100000001b3ull;
         }
+
+        float r0 = float((h >>  0) & 0xffffu) / 65535.0f;
+        float r1 = float((h >> 16) & 0xffffu) / 65535.0f;
+        float r2 = float((h >> 32) & 0xffffu) / 65535.0f;
+
+        // Turn around the world up axis (Y) and move sideways by about one clump
+        float yaw = r0 * 6.2831853f;
+        float dir = r1 * 6.2831853f;
+        float scale = std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]);
+        float dist = scale * spread * (0.5f + 0.7f * r2);
+
+        float cy = std::cos(yaw), sy = std::sin(yaw);
+
+        for (uint32_t col = 0; col < 3u; col++) {
+          dst[0 + col] =  cy * m[0 + col] + sy * m[8 + col];
+          dst[4 + col] =  m[4 + col];
+          dst[8 + col] = -sy * m[0 + col] + cy * m[8 + col];
+        }
+
+        dst[3]  = m[3]  + dist * std::cos(dir);
+        dst[7]  = m[7];
+        dst[11] = m[11] + dist * std::sin(dir);
+        std::memcpy(dst + 12u, m + 12u, 16u);
       }
 
       // Immutable: it is drawn every frame and never changes
       D3D11_BUFFER_DESC desc = { };
-      desc.ByteWidth = align(instances * copies * 4u, 16u) * 16u;
+      desc.ByteWidth = align(instances * 4u, 16u) * 16u;
       desc.Usage = D3D11_USAGE_IMMUTABLE;
       desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
 
