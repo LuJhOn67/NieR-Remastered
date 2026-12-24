@@ -22,6 +22,7 @@
 #include "dynamic.h"
 #include "frame.h"
 #include "log.h"
+#include "preview.h"
 #include "tables.h"
 #include "watch.h"
 
@@ -1100,6 +1101,9 @@ namespace nier {
       g_request = continuous;
       log("engine: drawing every frame is %s", continuous ? "ON" : "off");
     }
+
+    // Our picture in its own window: while nier_engine\preview exists too
+    previewSet(continuous && ::GetFileAttributesW((engineDir() + L"preview").c_str()) != INVALID_FILE_ATTRIBUTES);
 
     std::vector<std::string> lines;
     {

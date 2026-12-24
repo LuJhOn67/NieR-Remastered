@@ -10,6 +10,7 @@
 #include "../src/dxbc.h"
 #include "../src/writewatch.h"
 #include "../src/frame.h"
+#include "../src/preview.h"
 #include "../src/srvdesc.h"
 #include "../src/samplerset.h"
 #include "../src/texeldiff.h"
@@ -309,6 +310,38 @@ int main() {
     Sleep(10);
   }
   assert(raw->Release() == 0);                      // ours was the last reference
+
+  // The preview window: a list with a copy shows exactly one image, a list without one shows none
+  {
+    D3D12_RESOURCE_DESC pd = { D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 64, 64, 1, 1, DXGI_FORMAT_R8G8B8A8_TYPELESS, { 1, 0 } };
+    Microsoft::WRL::ComPtr<ID3D12Resource> picture, other;
+    assert(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &pd, D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr,
+      IID_PPV_ARGS(&picture))));
+    pd.Width = 32;
+    assert(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &pd, D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr,
+      IID_PPV_ARGS(&other))));
+    uint32_t frame = 5;
+    auto copy = [](ID3D12Resource* r) { auto open = frameList(); return previewCopy(open.list, open.queue, r); };
+    assert(!copy(picture.Get()));                   // off
+    previewSet(true);
+    bool ready = false;
+    for (int i = 0; i < 300 && !(ready = copy(picture.Get())); i++)
+      Sleep(10);
+    assert(ready && !copy(picture.Get()) && previewShown() == 0);   // once per list, shown only when it is submitted
+    frameNext(device.Get(), nullptr, frame++);
+    assert(previewShown() == 1);
+    frameNext(device.Get(), nullptr, frame++);      // no copy in that one
+    assert(previewShown() == 1 && !copy(other.Get()));
+    for (int i = 0; i < 20; i++) {                  // more frames than images
+      assert(copy(picture.Get()));
+      frameNext(device.Get(), nullptr, frame++);
+    }
+    assert(previewShown() == 21 && device->GetDeviceRemovedReason() == S_OK);
+    HWND w = FindWindowW(L"NierEnginePreview", L"NieR DX12");
+    assert(w && GetWindow(w, GW_OWNER) && w != GetForegroundWindow());   // scripts and the game's focus are left alone
+    previewSet(false);
+    assert(!copy(picture.Get()));
+  }
 
   // Colour comparison: each channel on its own, small steps pass, alpha does not count
   auto same = [](DXGI_FORMAT f, uint64_t x, uint64_t y) {

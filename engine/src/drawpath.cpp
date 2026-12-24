@@ -23,6 +23,7 @@
 #include "frame.h"
 #include "hooks.h"
 #include "log.h"
+#include "preview.h"
 #include "texeldiff.h"
 
 namespace nier {
@@ -1566,6 +1567,12 @@ namespace nier {
 
     traceReport();                              // of an earlier frame
     g_trace.ended = !g_trace.rows.empty();
+
+    // The frame's last draw lands on the game's back buffer: that is our finished picture
+    if (list && previewOn() && g_state.rtCount) {
+      moveTo(list, g_state.rt[0].resource.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+      previewCopy(list, frame.queue, g_state.rt[0].resource.Get());
+    }
 
     restoreStates(list);   // every target copy back to its own state (or just forgotten if no list is open)
 

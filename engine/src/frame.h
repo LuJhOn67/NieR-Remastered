@@ -28,6 +28,7 @@ namespace nier {
   struct FrameList {
     std::unique_lock<std::mutex> lock;
     ID3D12GraphicsCommandList*   list = nullptr;
+    ID3D12CommandQueue*          queue = nullptr; // the one it will run on
     uint64_t                     id = 0;          // changes with every list opened: per-list state (heaps) is set again
   };
   FrameList frameList();
