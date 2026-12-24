@@ -54,7 +54,9 @@ namespace nier {
     file.seekg(0);
     file.read(reinterpret_cast<char*>(head.data()), std::streamsize(head.size()));
 
-    if (!file || !parseDds(head, hd) || hd.faces != 1u || uint64_t(hd.width) * was.height != uint64_t(hd.height) * was.width)
+    // A broken file must not send us round a mip loop millions of times: 16 covers a 32768 texture
+    if (!file || !parseDds(head, hd) || hd.faces != 1u || hd.mips > 16u
+     || uint64_t(hd.width) * was.height != uint64_t(hd.height) * was.width)
       return { };
 
     // BC7, or the same DXT kind as the original (BC1-3 come in threes: typeless, unorm, sRGB)
