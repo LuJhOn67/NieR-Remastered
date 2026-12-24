@@ -21,7 +21,9 @@
 #include "dx12.h"
 #include "dynamic.h"
 #include "frame.h"
+#include "grass.h"
 #include "log.h"
+#include "preview.h"
 #include "tables.h"
 #include "watch.h"
 
@@ -106,7 +108,7 @@ namespace nier {
     std::mutex             g_resultLock;
 
     const char* const KindName[size_t(BindKind::Count)] = { "texture", "static", "immutable CB", "dynamic CB (ring)",
-      "dynamic VB/IB", "structured (ring)", "GPU resource", "texture copied empty" };
+      "dynamic VB/IB", "structured (ring)", "GPU resource", "texture outside the hooks" };
 
     // g_lock held
     void enroll(const void* obj, const void* key, BindKind kind) {
@@ -127,6 +129,74 @@ namespace nier {
 
       if (first)
         watchRelease(res, BindWatchId, [res] { dx12ReleaseBuffer(res); bindUnregisterKey(res); });
+    }
+
+    // Extra grass (nier_mod.ini, grassDensity 2 or 3, as in our DXVK fork). The game draws plants instanced, with one matrix
+    // each in VS cb11; the extra ones are drawn right after with matrices of ours. Plants stand still, so a set is made once
+    constexpr uint32_t GrassCb = 11u, GrassMaxIndices = 1000u, GrassMaxMatrices = 1024u;   // a cbuffer holds 1024
+    constexpr size_t   GrassMaxSets = 2048u;                                               // 64 KB of memory each
+    std::atomic<uint32_t>                  g_grassDensity{ 1u };
+    std::unordered_map<uint64_t, bool>     g_grassSets;     // g_lock: hash of the game's matrices -> plants? A node's address is its buffer's key
+    std::atomic<uint64_t>                  g_grassDraws;
+
+    void readGrassDensity() {
+      uint32_t density = 1u;
+      FILE* f = nullptr;
+
+      if (!engineDir().empty() && !_wfopen_s(&f, (engineDir() + L"..\\nier_mod.ini").c_str(), L"r") && f) {
+        for (char line[128]; fgets(line, sizeof(line), f); )
+          sscanf_s(line, "grassDensity=%u", &density);
+
+        fclose(f);
+      }
+
+      density = std::clamp(density, 1u, 3u);
+
+      if (g_grassDensity.exchange(density) != density)
+        log("engine: grass density %u", density);
+    }
+
+    // g_lock held. The buffer with the extra instances' matrices for this set, null when there are none to draw
+    const void* grassBuffer(const void* cb, uint32_t instances, uint32_t copy) {
+      const void* key;
+      BindKind kind;
+      static std::vector<uint8_t> rows;
+
+      if (!bindFind(cb, key, kind) || kind != BindKind::DynamicCB || !dx12DynamicRead(key, rows, size_t(instances) * 64u))
+        return nullptr;
+
+      uint64_t hash = 0xcbf29ce484222325ull ^ copy;
+
+      for (size_t i = 0; i < rows.size(); i += 8u) {
+        uint64_t w;
+        std::memcpy(&w, &rows[i], 8u);
+        hash = (hash ^ w) * 0x100000001b3ull;
+      }
+
+      auto it = g_grassSets.find(hash);
+
+      if (it == g_grassSets.end()) {
+        if (g_grassSets.size() >= GrassMaxSets) {
+          for (auto& [h, plants] : g_grassSets) {
+            if (plants) {
+              dx12ReleaseBuffer(&plants);
+              bindUnregisterKey(&plants);
+            }
+          }
+
+          g_grassSets.clear();
+        }
+
+        auto extra = grassCopies(reinterpret_cast<const float*>(rows.data()), instances, copy);
+        it = g_grassSets.emplace(hash, !extra.empty()).first;
+
+        if (it->second) {
+          dx12MirrorBufferNow(&it->second, extra.data(), uint32_t(extra.size() * sizeof(float)));
+          enroll(&it->second, &it->second, BindKind::ImmutableCB);
+        }
+      }
+
+      return it->second ? &it->second : nullptr;
     }
 
     // The buffer's contents now, on g_d3d's timeline
@@ -172,6 +242,43 @@ namespace nier {
       return MissReadQueued;
     }
 
+    // g_lock held: what a texture without a DX12 copy holds now, onto our new copy of it (one wait for the game's GPU).
+    // Also render targets: Enlighten's light maps may be made as such, and only the CPU writes them
+    void fillTexture(ID3D11Resource* res) {
+      ComPtr<ID3D11Texture2D> tex, staging;
+      D3D11_TEXTURE2D_DESC td;
+
+      if (FAILED(res->QueryInterface(IID_PPV_ARGS(&tex))) || !g_d3d || g_d3d->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+        return;
+
+      tex->GetDesc(&td);
+
+      watchTextureUpdates(g_d3d);
+
+      if (td.SampleDesc.Count != 1u || (td.BindFlags & D3D11_BIND_DEPTH_STENCIL))
+        return;                                   // cannot be copied like this; our own draws fill it
+
+      td.Usage = D3D11_USAGE_STAGING;
+      td.BindFlags = td.MiscFlags = 0u;
+      td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      ComPtr<ID3D11Device> device;
+      res->GetDevice(&device);
+
+      if (FAILED(device->CreateTexture2D(&td, nullptr, &staging)))
+        return;
+
+      g_d3d->CopyResource(staging.Get(), res);
+
+      for (UINT sub = 0; sub < td.MipLevels * td.ArraySize; sub++) {
+        D3D11_MAPPED_SUBRESOURCE m;
+
+        if (SUCCEEDED(g_d3d->Map(staging.Get(), sub, D3D11_MAP_READ, 0, &m))) {
+          drawPathTexture(res, sub, nullptr, m.pData, m.RowPitch, true);
+          g_d3d->Unmap(staging.Get(), sub);
+        }
+      }
+    }
+
     constexpr UINT FillMax = 4u << 20;   // bigger ones (the 118 MB light lists) are all written by compute
 
     // g_lock held, before the game's call that uses it: our copy of a GPU-written resource. A new copy of a buffer is zero,
@@ -186,6 +293,7 @@ namespace nier {
       if (!dx12EnsureGpuResource(res))
         return false;
 
+      fillTexture(res);
       ComPtr<ID3D11Buffer> buffer, staging;
       D3D11_BUFFER_DESC bd;
 
@@ -253,9 +361,9 @@ namespace nier {
       char line[200];
 
       if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D)   // td is only filled for 2D textures
-        snprintf(line, sizeof(line), "    copied empty %s: texture of dimension %u (not 2D)", CategoryName[cat], uint32_t(dim));
+        snprintf(line, sizeof(line), "    outside the hooks, %s: texture of dimension %u (not 2D, copied empty)", CategoryName[cat], uint32_t(dim));
       else
-        snprintf(line, sizeof(line), "    copied empty %s: texture %ux%u, format %u, mips %u, usage %u, bind %X, cpu %X, misc %X",
+        snprintf(line, sizeof(line), "    outside the hooks, %s: texture %ux%u, format %u, mips %u, usage %u, bind %X, cpu %X, misc %X",
         CategoryName[cat], td.Width, td.Height, uint32_t(td.Format), td.MipLevels, uint32_t(td.Usage), td.BindFlags,
         td.CPUAccessFlags, td.MiscFlags);
       g_census.samples.push_back(line);
@@ -322,7 +430,7 @@ namespace nier {
         // (and the draw path) finds it
         // ...and other textures (filled by GPU copies, e.g. the pause menu's picture of the frame)
         if ((m == MissRenderTarget || m == MissTexture || m == MissBuffer) && ensureGpu(res)) {
-          remember(obj, res, m == MissTexture ? BindKind::EmptyTexture : BindKind::GpuResource);
+          remember(obj, res, m == MissTexture ? BindKind::OutsideTexture : BindKind::GpuResource);
           g_census.made[cat]++;
 
           if (m == MissTexture)
@@ -729,6 +837,7 @@ namespace nier {
       count(CatIb, field<const void*>(impl, 0));
 
     TableHandles tables[2];
+    StageBindings vs;
     stamp(l0);
     uint64_t tablesTicks = 0;
 
@@ -736,8 +845,12 @@ namespace nier {
     // the others stay empty. All of them when the PSO or its shaders' slots are not known yet.
     DxbcUse use[2];
     bool known = dx12PipelineUse(pso, use[0], use[1]);
+    bool build = known;
     // A PSO still being built cannot draw. Its tables would claim every slot, left-over samplers of other draws included
-    bool build = known || dx12FindPipeline(pso) == DxPso::Ok;
+    if (!known && dx12FindPipeline(pso) == DxPso::Ok) {      // may have waited for it: its slots are known now
+      build = true;
+      known = dx12PipelineUse(pso, use[0], use[1]);
+    }
 
     for (uint32_t s = 0; s < 2u; s++) {
       StageBindings b;
@@ -769,6 +882,9 @@ namespace nier {
 
       if (build)
         tables[s] = tablesDraw(s, b, sample);   // after count: objects it just registered translate too
+
+      if (!s && slot == 3u)
+        vs = b;
       stamp(c);
       tablesTicks += uint64_t(c.QuadPart - a.QuadPart);
     }
@@ -778,6 +894,33 @@ namespace nier {
     bool ready = g_continuous.load(std::memory_order_relaxed) || checkDraw(ctx, pso);
     stamp(l2);
     drawPathDraw(ctx, g_d3d, ready, pso, slot, desc, a3, a4, tables);
+
+    const uint32_t copies = g_grassDensity.load(std::memory_order_relaxed) - 1u, instances = uint32_t(a3);
+
+    if (copies && slot == 3u && known && (vs.cbUsed & 1u << GrassCb) && desc && desc[0] >= 3 && instances
+     && instances <= GrassMaxMatrices && desc[4] > 0 && uint32_t(desc[4]) * (desc[0] == 3 ? 3u : 1u) <= GrassMaxIndices) {
+      // Not in the sun's shadow map (square): twice the cost, hardly visible
+      const D3D12_VIEWPORT* view = drawPathViewport();
+
+      if (view && !(view->Width >= 1024.0f && view->Width == view->Height)) {
+        const void* game = vs.cb[GrassCb];
+
+        // One draw a copy, never one with more instances: the pixel shader reads each plant's colour (cb8) by the
+        // instance's number, and the game filled only its own
+        for (uint32_t copy = 1u; copy <= copies; copy++) {
+          const void* extra = grassBuffer(game, instances, copy);
+
+          if (!extra)
+            break;
+
+          vs.cb[GrassCb] = extra;
+          tables[0] = tablesDraw(0, vs);
+          drawPathDraw(ctx, g_d3d, ready, pso, slot, desc, a3, a4, tables);
+          g_grassDraws.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    }
+
     stamp(t1);
 
     if (sample) {
@@ -786,6 +929,20 @@ namespace nier {
       g_census.lap[2] += uint64_t(l2.QuadPart - l1.QuadPart);
       g_census.ticks += uint64_t(t1.QuadPart - t0.QuadPart);
     }
+  }
+
+
+  void bindTextureUpdate(ID3D11Resource* res, UINT sub, const D3D11_BOX* box, const void* data, UINT rowPitch) {
+    D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+
+    if (res && data)
+      res->GetType(&dim);
+
+    if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+      return;
+
+    std::lock_guard lock(g_lock);
+    drawPathTexture(res, sub, box, data, rowPitch, false);
   }
 
 
@@ -809,9 +966,11 @@ namespace nier {
     const void* dstImpl = dst ? field<const void*>(dst, 0x60) : nullptr;
     std::lock_guard lock(g_lock);
 
-    if (!srcImpl || !dstImpl || !rect || field<int32_t>(src, 0x28) != field<int32_t>(dst, 0x28)
-     || field<int32_t>(srcImpl, 0x18) != 0) {
-      drawPathCopy(nullptr, nullptr, nullptr, nullptr);   // a format conversion (a draw) or a resolve: counted, not recorded
+    if (src && dst && field<int32_t>(src, 0x28) != field<int32_t>(dst, 0x28))
+      return;                                             // a format conversion: the game draws it, recorded as that draw
+
+    if (!srcImpl || !dstImpl || !rect || field<int32_t>(srcImpl, 0x18) != 0) {
+      drawPathCopy(nullptr, nullptr, nullptr, nullptr);   // a resolve: counted, not recorded
       return;
     }
 
@@ -1046,6 +1205,16 @@ namespace nier {
       g_request = continuous;
       log("engine: drawing every frame is %s", continuous ? "ON" : "off");
     }
+
+    readGrassDensity();
+
+    if (uint64_t n = g_grassDraws.exchange(0)) {
+      std::lock_guard lock(g_lock);
+      log("%3us extra grass: %llu draws, %zu sets", seconds, static_cast<unsigned long long>(n), g_grassSets.size());
+    }
+
+    // Our picture in its own window: while nier_engine\preview exists too
+    previewSet(continuous && ::GetFileAttributesW((engineDir() + L"preview").c_str()) != INVALID_FILE_ATTRIBUTES);
 
     std::vector<std::string> lines;
     {

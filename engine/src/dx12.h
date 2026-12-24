@@ -10,6 +10,7 @@
 
 #include "dxbc.h"
 #include "fixedstate.h"
+#include "frame.h"
 
 namespace nier {
 
@@ -26,6 +27,9 @@ namespace nier {
   // Static vertex / index buffers, keyed by the Hw buffer impl block (the Hw buffer objects live in reused pools,
   // the impl is allocated per buffer and freed by the game's buffer release function)
   void dx12MirrorBuffer(const void* impl, const void* data, uint32_t size);
+  // Same, but there when this returns: for small buffers the game makes and draws with in the same frame. Lives in upload
+  // memory, so it can only be read by shaders (no state changes)
+  void dx12MirrorBufferNow(const void* impl, const void* data, uint32_t size);
   void dx12ReleaseBuffer(const void* impl);
 
   // A combination of the game's own shaders (DXBC) and input layout seen at draw time. The DX12 side builds a
@@ -60,12 +64,39 @@ namespace nier {
   bool dx12PipelineUse(uint64_t key, DxbcUse& vs, DxbcUse& ps);
 
   // Data the game rewrites every frame (constant buffer updates, structured buffer uploads): each write is copied
-  // into the current frame's segment of one persistently mapped upload buffer (3 frames, 256-byte aligned like a
+  // into the current frame's segment of one persistently mapped upload buffer (RingFrames segments, 256-byte aligned like a
   // CBV) and the latest version per key (the game's buffer impl) is remembered for the draw path (stage 3).
   // elementAlign: the version's place in the ring is a multiple of it (structured buffers: their stride, so an SRV
   // can start at a whole element); constant buffers keep the 256-byte CBV alignment
   void dx12DynamicWrite(const void* key, const void* data, uint32_t size, uint32_t elementAlign = 0);
 
+  // A ring version may be drawn with up to RingAge frames after its write. Its segment comes round only when the GPU is
+  // done with all those frames, and one more: a draw can look a version up just before the frame changes
+  constexpr uint32_t RingAge = 2u;
+  constexpr uint32_t RingFrames = FrameSlots + RingAge + 1u;
+  inline bool ringFresh(uint32_t now, uint32_t written) {
+    return now - written <= RingAge;
+  }
+  struct DynamicVersion {
+    uint64_t offset = 0;                      // in the ring buffer
+    uint32_t size = 0;
+    uint32_t frame = 0;
+    // The contents, up to ShadowMax bytes: a buffer the game writes once and draws with for many frames is put in the
+    // ring again when its version is older than RingAge
+    static constexpr uint32_t ShadowMax = 65536u;
+    std::vector<uint8_t> shadow;
+    uint32_t align = 0;                       // the write's elementAlign, for that second write
+
+    // Every write, also one of only some ranges: data is the whole buffer
+    void keep(const uint8_t* data, uint32_t bytes, uint32_t elementAlign) {
+      align = elementAlign;
+
+      if (bytes <= ShadowMax)
+        shadow.assign(data, data + bytes);
+      else
+        shadow.clear();
+    }
+  };
   // Bytes a ring version takes: room to move its start up to a whole element, rounded to 256 so the ring head
   // stays 256-aligned for the CBVs after it (a stride of 48 once moved it off 256 and D3D12 removed the device)
   inline uint64_t ringSpan(uint32_t size, uint32_t elementAlign) {
@@ -102,12 +133,23 @@ namespace nier {
   // version are looked up again
   inline std::atomic<uint32_t> g_copyVersion{ 0 };
   DxFind dx12FindCopy(BindKind kind, const void* key, DxCopy& out);
+  // The newest contents of a buffer in the ring, at most `bytes`; false if it is unknown or too big to be kept
+  bool dx12DynamicRead(const void* key, std::vector<uint8_t>& out, size_t bytes);
+  uint64_t dx12WaitsLate();   // draws so far whose copy or pipeline did not come within a frame's wait
 
   // A mark on the copy itself, so a copy made again starts unwritten. The game's light loop only ends on a value its
   // compute shader writes: a draw that reads the list before that never finishes (GPU hang)
   inline constexpr GUID DxWrittenId = { 0x2f0c9a51, 0x7d1e, 0x4b36, { 0xa4, 0x18, 0x3e, 0x92, 0x6b, 0xd0, 0x57, 0xc3 } };
   inline bool dx12Written(ID3D12Resource* r) { UINT size = 0; return SUCCEEDED(r->GetPrivateData(DxWrittenId, &size, nullptr)) && size; }
   inline void dx12MarkWritten(ID3D12Resource* r) { if (!dx12Written(r)) r->SetPrivateData(DxWrittenId, 1u, "w"); }
+  // The game wrote it and we did not: ours is out of date. An old light list has another row length than the new lights,
+  // so the loop above steps over its end values
+  inline void dx12MarkUnwritten(ID3D12Resource* r) {
+    if (dx12Written(r)) {
+      r->SetPrivateData(DxWrittenId, 0u, nullptr);
+      g_copyVersion++;
+    }
+  }
   // D3D11 hides the counter of an append / counter buffer; D3D12 wants a buffer for it. It hangs on the copy and dies
   // with it. Null when there is none and `make` is null
   inline constexpr GUID DxCounterId = { 0x8e4d1b07, 0x35c2, 0x4f9a, { 0x9b, 0x60, 0xd4, 0x1f, 0x28, 0x7a, 0xe5, 0x3c } };

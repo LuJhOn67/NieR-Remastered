@@ -37,7 +37,7 @@ namespace nier {
     // Render / depth target copies this stage reads: they live in target states, the draw path moves them
     ID3D12Resource*             reads[32];        // readCount of them, the rest is not set
     uint32_t                    readCount = 0;
-    // Copies this stage writes through UAVs (CS)
+    // Copies this stage writes through UAVs (CS), also when not ok: they are out of date then
     ID3D12Resource*             writes[8];
     uint32_t                    writeCount = 0;
   };

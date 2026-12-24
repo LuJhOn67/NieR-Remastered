@@ -4,6 +4,7 @@
 #include <cstring>
 #include <windows.h>
 
+#include "../src/detour.h"
 #include "../src/dx12.h"
 #include "../src/shaders.h"
 
@@ -46,7 +47,41 @@ namespace nier {
 
 }
 
+static int64_t(__fastcall* g_maker)(int64_t);
+static int g_makerCalls = 0;
+
+static int64_t __fastcall makerHook(int64_t self) {
+  g_makerCalls++;
+  return g_maker(self);
+}
+
+// A slot that jumps to a maker, as in the game: calls through the slot and direct ones both reach the hook
+static void testHookMaker() {
+  using namespace nier;
+  const uint8_t code[] = {
+    0x48, 0x81, 0xC1, 0x98, 0, 0, 0, 0xE9, 4, 0, 0, 0, 0xCC, 0xCC, 0xCC, 0xCC,     // add rcx, 0x98 ; jmp maker
+    0x40, 0x56, 0x57, 0x41, 0x56, 0x41, 0x5E, 0x5F, 0x5E, 0x48, 0x8D, 0x41, 1, 0xC3 };   // pushes ; pops ; return rcx + 1
+  auto page = static_cast<uint8_t*>(::VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+  std::memcpy(page, code, sizeof(code));
+  auto call = [](const void* f, int64_t x) { return reinterpret_cast<int64_t(__fastcall*)(int64_t)>(f)(x); };
+  void* original[] = { page };
+  void* slots[] = { page };
+  HookedClass cls;
+  cls.vtable.slots = slots;
+  cls.vtable.count = 1u;
+  cls.original = original;
+
+  // Another beginning: only the slot is hooked
+  hookMaker(cls, 0, { 0x40, 0x53, 0x55, 0x56, 0x57 }, reinterpret_cast<void*>(&makerHook), reinterpret_cast<void**>(&g_maker));
+  assert(slots[0] != page && call(slots[0], 1) == 0x9A && call(page + 16, 1) == 2 && g_makerCalls == 1);
+
+  slots[0] = page;
+  hookMaker(cls, 0, { 0x40, 0x56, 0x57, 0x41, 0x56 }, reinterpret_cast<void*>(&makerHook), reinterpret_cast<void**>(&g_maker));
+  assert(slots[0] == page && call(page, 1) == 0x9A && call(page + 16, 1) == 2 && g_makerCalls == 3);
+}
+
 void testShaders() {
+  testHookMaker();
   using namespace nier;
   void* original[26];
   void* slots[26];

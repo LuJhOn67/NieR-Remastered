@@ -32,6 +32,9 @@ namespace nier {
   // dynamic ring (the census registers it as a ring buffer). False when its writes cannot be caught.
   bool watchUnhookedDynamic(ID3D11DeviceContext* immediate, ID3D11Buffer* buffer);
 
+  // From now on UpdateSubresource calls of the game's middleware reach bindTextureUpdate (Enlighten writes its light maps so)
+  void watchTextureUpdates(ID3D11DeviceContext* immediate);
+
   // The game freed this buffer impl (buffers.cpp release hook): its address may be reused by any buffer now
   void forgetImpl(const void* impl);
 

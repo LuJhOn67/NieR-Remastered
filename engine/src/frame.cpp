@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "log.h"
+#include "preview.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -226,6 +227,7 @@ namespace nier {
       g_list->Close();
       ID3D12CommandList* lists[] = { g_list.Get() };
       g_queue->ExecuteCommandLists(1, lists);
+      previewPresent();
       g_queue->Signal(g_fence.Get(), ++g_fenceValue);
 
       Slot& s = g_slots[g_slot];
@@ -369,6 +371,7 @@ namespace nier {
 
     if (g_open && !g_failed.load(std::memory_order_relaxed)) {
       out.list = g_list.Get();
+      out.queue = g_queue.Get();
       out.id = g_listId;
     }
 
@@ -454,6 +457,7 @@ namespace nier {
 
 
   void frameReport(uint32_t seconds) {
+    previewReport(seconds);
     uint64_t frames = g_frames.exchange(0), waits = g_waits.exchange(0), ticks = g_waitTicks.exchange(0);
     uint64_t freed = g_freed.exchange(0), other = g_otherThread.exchange(0);
 

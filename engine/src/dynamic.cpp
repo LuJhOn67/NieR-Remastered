@@ -89,6 +89,8 @@ namespace nier {
     using D3dUnmapFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT);
     D3dMapFn                 g_d3dMap = nullptr;
     D3dUnmapFn               g_d3dUnmap = nullptr;
+    using D3dUpdateFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, const D3D11_BOX*, const void*, UINT, UINT);
+    D3dUpdateFn              g_d3dUpdate = nullptr;
     std::once_flag           g_d3dPatched;
     std::atomic<uint32_t>    g_watchedCount;
     struct Watched { const void* mapped = nullptr; uint32_t size = 0; };
@@ -373,6 +375,12 @@ namespace nier {
       g_d3dUnmap(ctx, res, sub);
     }
 
+    void STDMETHODCALLTYPE d3dUpdateHook(ID3D11DeviceContext* ctx, ID3D11Resource* res, UINT sub, const D3D11_BOX* box,
+        const void* data, UINT rowPitch, UINT depthPitch) {
+      bindTextureUpdate(res, sub, box, data, rowPitch);
+      g_d3dUpdate(ctx, res, sub, box, data, rowPitch, depthPitch);
+    }
+
     // vf7 / vf9 only do Map(WRITE_DISCARD) and store pData in *out (2021 0x140255970 / 0x140255A00), so swapping
     // *out is all the game sees
     void redirectMap(const void* impl, uint64_t out) {
@@ -585,6 +593,23 @@ namespace nier {
 
     log("typed hooks: Device vf18 / vf21 / vf26 / vf27 (dynamic VB / IB, constant buffers), Context vf5-vf10 (maps), "
       "vf29 (constant buffer update), vf30 (structured buffer upload)");
+  }
+
+
+  void watchTextureUpdates(ID3D11DeviceContext* immediate) {
+    static std::once_flag once;
+    std::call_once(once, [immediate] {
+      auto slot = *reinterpret_cast<void***>(immediate) + 48;
+      DWORD old = 0;
+
+      if (!::VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old))
+        return log("dynamic: D3D11 UpdateSubresource could NOT be hooked: light maps stay as they were first read");
+
+      g_d3dUpdate = reinterpret_cast<D3dUpdateFn>(*slot);
+      *slot = reinterpret_cast<void*>(&d3dUpdateHook);
+      ::VirtualProtect(slot, sizeof(void*), old, &old);
+      log("dynamic: D3D11 UpdateSubresource hooked for textures made outside the Hw hooks");
+    });
   }
 
 

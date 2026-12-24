@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "detour.h"
 #include "dx12.h"
 #include "dxbc.h"
 #include "fixedstate.h"
@@ -207,12 +208,10 @@ namespace nier {
     if (!findTables())
       log("vertex element tables NOT FOUND: input layouts are not captured");
 
-    g_createLayout = reinterpret_cast<CreateLayoutFn>(device.original[LayoutSlot]);
-    g_createVs = reinterpret_cast<CreateVsFn>(device.original[VertexSlot]);
-    g_createPs = reinterpret_cast<CreatePsFn>(device.original[PixelSlot]);
-    patchSlot(device, LayoutSlot, reinterpret_cast<void*>(&createLayoutHook));
-    patchSlot(device, VertexSlot, reinterpret_cast<void*>(&createVsHook));
-    patchSlot(device, PixelSlot, reinterpret_cast<void*>(&createPsHook));
+    // The makers' first instructions, whole and position independent
+    hookMaker(device, LayoutSlot, { 0x40, 0x53, 0x55, 0x56, 0x57 }, reinterpret_cast<void*>(&createLayoutHook), reinterpret_cast<void**>(&g_createLayout));
+    hookMaker(device, VertexSlot, { 0x48, 0x89, 0x5C, 0x24, 0x10 }, reinterpret_cast<void*>(&createVsHook), reinterpret_cast<void**>(&g_createVs));
+    hookMaker(device, PixelSlot, { 0x40, 0x56, 0x57, 0x41, 0x56 }, reinterpret_cast<void*>(&createPsHook), reinterpret_cast<void**>(&g_createPs));
     g_createCs = reinterpret_cast<CreateCsFn>(device.original[ComputeSlot]);
     patchSlot(device, ComputeSlot, reinterpret_cast<void*>(&createCsHook));
     log("typed hooks: Device vf22 / vf23 / vf24 / vf25 (input layouts, vertex / pixel / compute shaders), element tables %p / %p",

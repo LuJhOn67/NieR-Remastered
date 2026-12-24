@@ -3733,13 +3733,14 @@ namespace dxvk {
       if (!cb.buffer.ptr() || cb.constantCount < instances * 4u)
         return;
 
-      auto slice = cb.buffer->GetBuffer()->getSliceInfo(
-        VkDeviceSize(cb.constantOffset) * 16u, VkDeviceSize(instances) * 64u);
+      // Not GetBuffer(): that one gets the memory of the game's last Map only when the CS thread has caught up,
+      // and until then holds another object's matrices
+      auto mapped = static_cast<const float*>(cb.buffer->GetMapPtr());
 
-      if (!slice.mapPtr)
+      if (!mapped)
         return;
 
-      auto src = static_cast<const float*>(slice.mapPtr);
+      auto src = mapped + size_t(cb.constantOffset) * 4u;
       static const float spread = std::clamp(Config::getUserConfig().getOption<float>("d3d11.nierGrassSpread", 1.0f), 0.1f, 5.0f);
 
       // Grass instances don't move, and the depth pre-pass and colour pass draw the same set: build the extra

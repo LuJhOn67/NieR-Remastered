@@ -23,6 +23,7 @@
 #include "frame.h"
 #include "hooks.h"
 #include "log.h"
+#include "preview.h"
 #include "texeldiff.h"
 
 namespace nier {
@@ -71,13 +72,15 @@ namespace nier {
     uint64_t                                        g_recorded = 0, g_skipped[SkipCount] = { };
     uint64_t                                        g_clears = 0, g_clearsSkipped = 0, g_copies = 0, g_copiesSkipped = 0, g_scissorEmpty = 0;
     enum DispatchSkip : uint32_t { DsNoList, DsShader, DsPso, DsTables, DsFeedback, DsArgs, DsCount };
+    std::atomic<uint64_t>                           g_skippedAll[SkipCount], g_skipFrames;   // every frame, until the next report
+
     const char* const DispatchSkipName[DsCount] = { "no open command list", "CS bytecode unknown", "no compute PSO",
       "tables not built or input missing", "reads a copy it writes", "indirect args without copy" };
     uint64_t                                        g_dispatches = 0, g_dispatchSkipped[DsCount] = { };
 
     // A compared target, copied on both sides: one of the first MaxCompared depth views drawn (scene depth, shadow
     // cascades) when its pass ends, or a colour target (dsv null) when the frame ends
-    constexpr size_t MaxCompared = 4u, MaxColors = 16u;
+    constexpr size_t MaxCompared = 4u, MaxColors = 32u;
 
     struct Compare {
       ComPtr<ID3D11Resource>  game;
@@ -94,7 +97,7 @@ namespace nier {
       D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = { };
       uint64_t                fence = 0;        // our frame that holds the copy
       const char*             endedBy = "the end of the census frame";
-      std::vector<uint8_t>    gameBytes;        // width * 4 bytes per row, once the game's copy is read
+      std::vector<uint8_t>    gameBytes;        // rows without padding, once the game's copy is read
       bool                    read = false;
     };
     std::vector<Compare> g_cmps, g_colors;   // g_colors: in the order the frame first draws on them
@@ -117,6 +120,8 @@ namespace nier {
       FLOAT                       blend[4] = { };
     };
     DrawState            g_state;
+    bool                 g_lastSkipped = false;    // the frame's last draw so far was not recorded
+    uint64_t             g_lateBefore = 0;         // dx12WaitsLate() when the frame began
     uint64_t             g_stateReads = 0, g_stateChecks = 0, g_stateWrong = 0;
     const void*          g_lastDsv = nullptr;   // depth view of the last recorded draw
     uint32_t             g_cutoff = 0, g_censusNo = 0;   // diagnosis: compare each pass after its first K draws (0 = all)
@@ -480,7 +485,7 @@ namespace nier {
       c.captured = true;
       c.endedBy = endedBy;
 
-      if (!fourBytes(c.format) && !colorLayout(c.format))
+      if (c.dsv ? !fourBytes(c.format) : !texelLayout(c.format))
         return;
 
       D3D12_RESOURCE_DESC rd = c.ours->GetDesc();
@@ -526,6 +531,97 @@ namespace nier {
 
       d3d->CopySubresourceRegion(c.staging.Get(), 0, 0, 0, 0, c.game.Get(), c.sub, nullptr);
       c.stagingCtx = d3d;
+    }
+
+    // Of a compared frame, the middle row of the HDR target before every draw onto one (R11G11B10): finds the draw that
+    // first ruins the colours (green and blue at ~65000 in a frame of 2026-12-23)
+    // shortcut: diagnosis only, remove once that is fixed
+    struct Trace {
+      struct Row { ID3D12Resource* target; UINT64 offset; UINT width; FrameNote next; };
+      ComPtr<ID3D12Resource> readback;
+      std::vector<Row>       rows;
+      UINT64                 used = 0;
+      uint64_t               fence = 0;
+      bool                   ended = false;
+    };
+    Trace            g_trace;
+    constexpr UINT64 TraceBytes = 32u << 20;
+
+    void traceRow(ID3D12Device* device, ID3D12GraphicsCommandList* list, ID3D12Resource* target, const FrameNote& next) {
+      D3D12_RESOURCE_DESC rd = target->GetDesc();
+      UINT64 pitch = (rd.Width * 4u + 511u) & ~UINT64(511u);
+
+      if (rd.Format != DXGI_FORMAT_R11G11B10_FLOAT || g_trace.ended || g_trace.used + pitch > TraceBytes)
+        return;
+
+      if (!g_trace.readback) {
+        D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_READBACK };
+        D3D12_RESOURCE_DESC bd = { D3D12_RESOURCE_DIMENSION_BUFFER, 0u, TraceBytes, 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN, { 1u, 0u },
+          D3D12_TEXTURE_LAYOUT_ROW_MAJOR };
+
+        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+              IID_PPV_ARGS(&g_trace.readback))))
+          return;
+      }
+
+      moveTo(list, target, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      D3D12_TEXTURE_COPY_LOCATION dst = { g_trace.readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
+      D3D12_TEXTURE_COPY_LOCATION src = { target, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+      dst.PlacedFootprint = { g_trace.used, { rd.Format, UINT(rd.Width), 1u, 1u, UINT(pitch) } };
+      D3D12_BOX box = { 0u, rd.Height / 2u, 0u, UINT(rd.Width), rd.Height / 2u + 1u, 1u };
+      list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+      g_trace.rows.push_back({ target, g_trace.used, UINT(rd.Width), next });
+      g_trace.used += pitch;
+      g_trace.fence = frameFence();
+    }
+
+    // Once the GPU is past the traced frame, while the ring still holds its constant buffers (3 frames)
+    void traceReport() {
+      if (!g_trace.ended || !frameDone(g_trace.fence))
+        return;
+
+      Trace t = std::move(g_trace);
+      g_trace = Trace();
+      const uint8_t* p = nullptr;
+
+      if (!t.readback || FAILED(t.readback->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint8_t**>(&p)))))
+        return;
+
+      const TexelLayout& layout = *texelLayout(DXGI_FORMAT_R11G11B10_FLOAT);
+      size_t bad = 0;
+      uint32_t x = 0;
+
+      while (bad < t.rows.size() && !blownRow(p + t.rows[bad].offset, t.rows[bad].width, layout, x))
+        bad++;
+
+      if (bad == t.rows.size()) {
+        log("  colour trace: %zu rows, none ruined", bad);
+      } else {
+        size_t draw = bad;
+
+        while (draw && t.rows[draw - 1u].target != t.rows[bad].target)
+          draw--;
+
+        float now[3], was[3];
+        readTexel(p + t.rows[bad].offset + size_t(x) * 4u, layout, now);
+
+        if (!draw) {
+          log("  colour trace: a %u wide target was ruined before the frame's first draw onto it (row %zu, x %u: %.4g %.4g %.4g)",
+            t.rows[bad].width, bad, x, now[0], now[1], now[2]);
+        } else {
+          const FrameNote& n = t.rows[--draw].next;
+          readTexel(p + t.rows[draw].offset + size_t(x) * 4u, layout, was);
+          log("  colour trace: ruined by draw #%zu of %zu: kind %u, PSO %llX, count %u, instances %u, target %u wide; x %u: "
+            "%.4g %.4g %.4g -> %.4g %.4g %.4g", draw, t.rows.size(), n.kind, static_cast<unsigned long long>(n.pso), n.count,
+            n.instances, t.rows[bad].width, x, was[0], was[1], was[2], now[0], now[1], now[2]);
+
+          if (g_hangDump)
+            g_hangDump({ n }, 0u, 0u);
+        }
+      }
+
+      D3D12_RANGE none = { };
+      t.readback->Unmap(0, &none);
     }
 
     void noteColor(ID3D11Resource* game, const DxCopy& ours) {
@@ -626,22 +722,31 @@ namespace nier {
       }
     }
 
-    void compareColor(const Compare& c, const uint8_t* ours, const ColorLayout& layout) {
-      uint64_t pixels = uint64_t(c.width) * c.height, same = 0, gameLit = 0, oursLit = 0;
+    void compareColor(const Compare& c, const uint8_t* ours, const TexelLayout& layout) {
+      uint64_t pixels = uint64_t(c.width) * c.height, same = 0, gameLit = 0, oursLit = 0, darker = 0;
       UINT x0 = c.width, y0 = c.height, x1 = 0, y1 = 0;
+      double sumGame[3] = { }, sumOurs[3] = { };   // over the differing pixels: which way the whole picture is off
+      const float black[3] = { };
 
       for (UINT y = 0; y < c.height; y++) {
         for (UINT x = 0; x < c.width; x++) {
-          uint32_t a, b;
-          std::memcpy(&a, c.gameBytes.data() + (size_t(y) * c.width + x) * 4u, 4);
-          std::memcpy(&b, ours + size_t(y) * c.footprint.Footprint.RowPitch + x * 4u, 4);
-          gameLit += !isBlack(a, layout);
-          oursLit += !isBlack(b, layout);
+          float a[3], b[3];
+          readTexel(c.gameBytes.data() + (size_t(y) * c.width + x) * layout.bytes, layout, a);
+          readTexel(ours + size_t(y) * c.footprint.Footprint.RowPitch + size_t(x) * layout.bytes, layout, b);
+          gameLit += !sameTexel(a, black, layout);
+          oursLit += !sameTexel(b, black, layout);
 
-          if (sameColor(a, b, layout)) {
+          if (sameTexel(a, b, layout)) {
             same++;
-          } else {
-            x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y);
+            continue;
+          }
+
+          x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y);
+          darker += b[0] + b[1] + b[2] < a[0] + a[1] + a[2];
+
+          for (int k = 0; k < 3; k++) {
+            sumGame[k] += std::isfinite(a[k]) ? a[k] : 0.0f;
+            sumOurs[k] += std::isfinite(b[k]) ? b[k] : 0.0f;
           }
         }
       }
@@ -650,14 +755,18 @@ namespace nier {
         uint32_t(c.format), c.draws, 100.0 * double(same) / double(pixels), 100.0 * double(gameLit) / double(pixels),
         100.0 * double(oursLit) / double(pixels));
 
-      if (same < pixels)
-        log("      differing pixels in x %u-%u, y %u-%u", x0, x1, y0, y1);
+      if (same < pixels) {
+        double n = double(pixels - same);
+        log("      differing pixels in x %u-%u, y %u-%u; their mean: game %.4g %.4g %.4g, ours %.4g %.4g %.4g; ours darker in %.1f%%",
+          x0, x1, y0, y1, sumGame[0] / n, sumGame[1] / n, sumGame[2] / n, sumOurs[0] / n, sumOurs[1] / n, sumOurs[2] / n,
+          100.0 * double(darker) / n);
+      }
     }
 
     // One compared target: both copies are in, count the pixels that match
     void compare(Compare& c) {
       const auto& game = c.gameBytes;
-      const ColorLayout* color = c.dsv ? nullptr : colorLayout(c.format);
+      const TexelLayout* color = c.dsv ? nullptr : texelLayout(c.format);
 
       if ((c.dsv ? !fourBytes(c.format) : !color) || game.empty() || !c.readback) {
         log("    target %ux%u format %u, %u samples, %u draws: NOT compared (format, samples or copy failed)", c.width, c.height,
@@ -671,9 +780,9 @@ namespace nier {
       }
 
       void* p = nullptr;
-      D3D12_RANGE all = { 0, SIZE_T(c.footprint.Footprint.RowPitch) * c.height };
 
-      if (FAILED(c.readback->Map(0, &all, &p))) {
+      // The whole buffer: its last row has no padding, so row pitch * height is past the end
+      if (FAILED(c.readback->Map(0, nullptr, &p))) {
         log("    target %ux%u: our readback could not be mapped", c.width, c.height);
         return;
       }
@@ -747,6 +856,8 @@ namespace nier {
     g_dsvOf.clear();
     g_rtvOf.clear();
     g_state = DrawState();
+    g_lastSkipped = false;
+    g_lateBefore = dx12WaitsLate();
     g_stateReads = g_stateChecks = g_stateWrong = 0;
 
     // Drawing every frame, our targets hold what the last frame drew, and the game may read it: no guessed clear then
@@ -762,6 +873,14 @@ namespace nier {
     g_clears = g_clearsSkipped = g_copies = g_copiesSkipped = g_scissorEmpty = 0;
     g_dispatches = 0;
     std::memset(g_dispatchSkipped, 0, sizeof(g_dispatchSkipped));
+
+    for (uint32_t s = 0, any = 0; s < SkipCount; s++) {
+      g_skippedAll[s].fetch_add(g_skipped[s], std::memory_order_relaxed);
+
+      if (g_skipped[s] && !any++)
+        g_skipFrames.fetch_add(1, std::memory_order_relaxed);
+    }
+
     std::memset(g_skipped, 0, sizeof(g_skipped));
     g_cmps.clear();
     g_colors.clear();
@@ -914,30 +1033,37 @@ namespace nier {
 
   void drawPathDispatch(const void* cs, const std::shared_ptr<const std::vector<uint8_t>>& bytecode, const TableHandles& tables, UINT x, UINT y, UINT z,
       ID3D11Resource* argsBuffer, UINT offset) {
+    auto skip = [&](uint32_t why) {
+      g_dispatchSkipped[why]++;
+
+      for (uint32_t w = 0; w < tables.writeCount; w++)
+        dx12MarkUnwritten(tables.writes[w]);
+    };
+
     if (!bytecode)
-      return void(g_dispatchSkipped[DsShader]++);
+      return skip(DsShader);
 
     // Before the list lock: a first use compiles the PSO, and the game's main thread waits on that lock to change frames
     ID3D12PipelineState* pso = dx12ComputePipeline(bytecode);
     ID3D12RootSignature* root = dx12ComputeRootSignature();
 
     if (!pso || !root)
-      return void(g_dispatchSkipped[DsPso]++);
+      return skip(DsPso);
 
     auto device = dx12Device();
     auto frame = frameList();
     ID3D12GraphicsCommandList* list = frame.list;
 
     if (!device || !list)
-      return void(g_dispatchSkipped[DsNoList]++);
+      return skip(DsNoList);
 
     if (!tables.ok)
-      return void(g_dispatchSkipped[DsTables]++);
+      return skip(DsTables);
 
     for (uint32_t w = 0; w < tables.writeCount; w++) {
       for (uint32_t r = 0; r < tables.readCount; r++) {
         if (tables.writes[w] == tables.reads[r])
-          return void(g_dispatchSkipped[DsFeedback]++);
+          return skip(DsFeedback);
       }
     }
 
@@ -945,7 +1071,7 @@ namespace nier {
     ID3D12CommandSignature* sig = argsBuffer ? signatureFor(device, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) : nullptr;
 
     if (argsBuffer && (!sig || !argsCopy(argsBuffer, args)))
-      return void(g_dispatchSkipped[DsArgs]++);
+      return skip(DsArgs);
 
     for (uint32_t r = 0; r < tables.readCount; r++)
       moveTo(list, tables.reads[r], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -1003,11 +1129,97 @@ namespace nier {
       frame.list->CopyBufferRegion(to.resource.Get(), 0, from.resource.Get(), from.offset, std::min<uint64_t>(size, to.size));
       moveTo(frame.list, to.resource.Get(), homeOf(to.resource.Get()));   // readers of a copy without the UAV flag do not move it
       dx12MarkWritten(to.resource.Get());
-    } else if (static std::atomic<uint32_t> logged; logged++ < 8u) {
-      log("dx12: %u bytes for a buffer compute writes did not fit in the ring: our copy lacks them", size);
+    } else {
+      dx12MarkUnwritten(to.resource.Get());
+
+      if (static std::atomic<uint32_t> logged; logged++ < 8u)
+        log("dx12: %u bytes for a buffer compute writes did not fit in the ring: our copy lacks them", size);
     }
 
     dx12ReleaseBuffer(game);
+  }
+
+
+  void drawPathTexture(ID3D11Resource* game, UINT sub, const D3D11_BOX* box, const void* data, UINT rowPitch, bool fresh) {
+    auto device = dx12Device();
+    DxCopy to, from;
+
+    if (!device || dx12FindCopy(BindKind::GpuResource, game, to) != DxFind::Ok || !to.resource)
+      return;
+
+    ID3D12Resource* d = to.resource.Get();
+    D3D12_RESOURCE_DESC rd = d->GetDesc();
+
+    // The states of a plain copy are not tracked: only safe before its first use
+    if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || (!fresh && !rd.Flags))
+      return;
+
+    const UINT mip = sub % rd.MipLevels, x = box ? box->left : 0u, y = box ? box->top : 0u;
+    rd.Width = box ? box->right - x : std::max<UINT64>(rd.Width >> mip, 1u);
+    rd.Height = box ? box->bottom - y : std::max(rd.Height >> mip, 1u);
+    rd.DepthOrArraySize = rd.MipLevels = 1u;
+    rd.Flags = D3D12_RESOURCE_FLAG_NONE;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = { };
+    UINT rows = 0;
+    UINT64 rowSize = 0, total = 0;
+    device->GetCopyableFootprints(&rd, 0, 1, 0, &fp, &rows, &rowSize, &total);
+
+    if (!total || total == UINT64_MAX)
+      return;
+
+    auto pack = [&](void* out) {
+      for (UINT r = 0; r < rows; r++)
+        std::memcpy(static_cast<uint8_t*>(out) + size_t(r) * fp.Footprint.RowPitch, static_cast<const uint8_t*>(data) + size_t(r) * rowPitch, size_t(rowSize));
+    };
+
+    // Small ones go through the ring, like drawPathFill; a whole light map gets a buffer of its own
+    if (total <= 1u << 20) {
+      static std::vector<uint8_t> packed;         // the bindings lock guards it
+      packed.resize(size_t(total));
+      pack(packed.data());
+      dx12DynamicWrite(game, packed.data(), uint32_t(total), D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+
+      if (dx12FindCopy(BindKind::DynamicCB, game, from) != DxFind::Ok)
+        from = DxCopy();
+
+      dx12ReleaseBuffer(game);
+    }
+
+    if (!from.resource) {
+      D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_UPLOAD };
+      D3D12_RESOURCE_DESC bd = { D3D12_RESOURCE_DIMENSION_BUFFER, 0u, total, 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN, { 1u, 0u }, D3D12_TEXTURE_LAYOUT_ROW_MAJOR };
+      void* p = nullptr;
+
+      if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&from.resource)))
+       || FAILED(from.resource->Map(0, nullptr, &p)))
+        return;
+
+      pack(p);
+      from.resource->Unmap(0, nullptr);
+      frameRetire(from.resource);
+    }
+
+    auto frame = frameList();
+
+    if (!frame.list)
+      return;
+
+    fp.Offset = from.offset;
+    D3D12_TEXTURE_COPY_LOCATION dl = { d, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+    dl.SubresourceIndex = sub;
+    D3D12_TEXTURE_COPY_LOCATION sl = { from.resource.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
+    sl.PlacedFootprint = fp;
+
+    if (static std::atomic<uint32_t> logged; !fresh && logged++ < 8u)
+      log("dx12: the CPU changed %llux%u of a texture we copied (format %u, subresource %u)",
+        static_cast<unsigned long long>(rd.Width), rd.Height, uint32_t(rd.Format), sub);
+
+    moveTo(frame.list, d, D3D12_RESOURCE_STATE_COPY_DEST);
+    frame.list->CopyTextureRegion(&dl, x, y, 0, &sl, nullptr);
+    moveTo(frame.list, d, homeOf(d));
+
+    if (!box)
+      firstUse(d, { mip, sub / d->GetDesc().MipLevels });   // like drawPathCopy: no guessed clear over it
   }
 
 
@@ -1082,8 +1294,10 @@ namespace nier {
         endCompare(dx12Device(), f.list, recordable ? "a draw that was not ready" : "another pass drawing onto it");
       }
 
-      if (recordable)
+      if (recordable) {
         g_skipped[SkipNotReady]++;
+        g_lastSkipped = true;
+      }
 
       return;
     }
@@ -1093,6 +1307,7 @@ namespace nier {
     auto list = frame.list;
     auto skip = [&](Skip s) {
       g_skipped[s]++;
+      g_lastSkipped = true;
       endCompare(device, list, SkipName[s]);
     };
 
@@ -1246,6 +1461,15 @@ namespace nier {
     if (Compare* c = view ? cmpOf(view.Get()) : nullptr; c && !c->captured && g_cutoff && c->draws >= g_cutoff)
       capture(*c, "the draw-count cutoff", device, list, d3d);
 
+    const uint32_t type = uint32_t(desc[0]);
+    const UINT inst = slot >= 2u ? UINT(a3) : 1u;
+    // An indirect draw's counts are on the GPU: 0 here
+    const FrameNote note = { pso, slot, indirect ? 0u : countOf(type, desc[indexed ? 4 : 2]), indirect ? 0u : inst,
+      { tables[0].table[RootCbvs].ptr, tables[1].table[RootCbvs].ptr } };
+
+    if (g_chained && st.rtCount && g_compareOn.load(std::memory_order_relaxed))
+      traceRow(device, list, st.rt[0].resource.Get(), note);
+
     // Targets into their target states (cleared on their first use this census), then what this draw samples
     if (st.hasDepth) {
       moveTo(list, st.depth.resource.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE);
@@ -1316,9 +1540,6 @@ namespace nier {
 
     // Hw draw descs (FINDINGS: vf45-vf48): Draw {type, first vertex, prims}; DrawIndexed {type, base vertex,
     // first index (+ ctx+0x150), ?, prims}; the instanced slots take the instance count as their third argument
-    uint32_t type = uint32_t(desc[0]);
-    UINT inst = slot >= 2u ? UINT(a3) : 1u;
-
     if (indirect) {
       // The args as D3D11 reads them (no index start added); the args buffer moves like a VB that compute writes
       ID3D12CommandSignature* sig = signatureFor(device, indexed ? D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW);
@@ -1334,13 +1555,17 @@ namespace nier {
     else
       list->DrawIndexedInstanced(countOf(type, desc[4]), inst, UINT(field<int32_t>(ctx, IndexStart) + desc[2]), desc[1], 0);
 
-    // An indirect draw's counts are on the GPU: 0 here
-    frameNote({ pso, slot, indirect ? 0u : countOf(type, desc[indexed ? 4 : 2]), indirect ? 0u : inst,
-      { tables[0].table[RootCbvs].ptr, tables[1].table[RootCbvs].ptr } });
+    frameNote(note);
     g_recorded++;
+    g_lastSkipped = false;
 
     if (Compare* c = view ? cmpOf(view.Get()) : nullptr; c && !c->captured)
       c->draws++, c->bySlot[std::min(slot, 5u)]++;
+  }
+
+
+  const D3D12_VIEWPORT* drawPathViewport() {
+    return g_lastSkipped || !g_state.list ? nullptr : &g_state.viewport;
   }
 
 
@@ -1356,8 +1581,23 @@ namespace nier {
         capture(c, "the end of the census frame", device, list, d3d);
     }
 
-    if (device && list && d3d)
+    if (device && list && d3d) {
+      for (auto& c : g_colors)                  // after each target's last draw
+        traceRow(device, list, c.ours.Get(), { });
+
       captureColors(device, list, d3d);
+    }
+
+    traceReport();                              // of an earlier frame
+    g_trace.ended = !g_trace.rows.empty();
+
+    // The frame's last draw lands on the game's back buffer: that is our finished picture. Without that draw the last target
+    // is a picture from halfway, so the window keeps the one it has. Same when things still loading were left out: a held
+    // picture for some frames instead of black holes
+    if (list && previewOn() && g_state.rtCount && !g_lastSkipped && dx12WaitsLate() == g_lateBefore) {
+      moveTo(list, g_state.rt[0].resource.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+      previewCopy(list, frame.queue, g_state.rt[0].resource.Get());
+    }
 
     restoreStates(list);   // every target copy back to its own state (or just forgotten if no list is open)
 
@@ -1437,11 +1677,11 @@ namespace nier {
       c.read = true;
 
       if (SUCCEEDED(hr)) {
-        c.gameBytes.resize(size_t(c.width) * c.height * 4u);
+        const size_t row = size_t(c.width) * (c.dsv ? 4u : texelLayout(c.format)->bytes);   // capture() let no other format in
+        c.gameBytes.resize(row * c.height);
 
         for (UINT y = 0; y < c.height; y++)
-          std::memcpy(c.gameBytes.data() + size_t(y) * c.width * 4u, static_cast<const uint8_t*>(m.pData) + size_t(y) * m.RowPitch,
-            size_t(c.width) * 4u);
+          std::memcpy(c.gameBytes.data() + y * row, static_cast<const uint8_t*>(m.pData) + size_t(y) * m.RowPitch, row);
 
         d3d->Unmap(c.staging.Get(), 0);
       }
@@ -1459,6 +1699,20 @@ namespace nier {
     g_pending.clear();
     g_outReady = true;
     ::QueryPerformanceCounter(&g_outTime);
+  }
+
+
+  void drawPathSkips(uint32_t seconds) {
+    char line[512];
+    int len = 0;
+
+    for (uint32_t s = 0; s < SkipCount; s++) {
+      if (uint64_t n = g_skippedAll[s].exchange(0))
+        addf(line, sizeof(line), len, " %llu (%s)", static_cast<unsigned long long>(n), SkipName[s]);
+    }
+
+    if (len)
+      log("%3us dx12 draws left out, in %llu frames:%s", seconds, static_cast<unsigned long long>(g_skipFrames.exchange(0)), line);
   }
 
 

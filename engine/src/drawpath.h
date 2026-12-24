@@ -22,6 +22,8 @@ namespace nier {
   void drawPathDraw(const void* ctx, ID3D11DeviceContext* d3d, bool ready, uint64_t pso, uint32_t slot, const int* desc,
     uint64_t a3, uint64_t a4, const TableHandles tables[2]);
   // Render thread, census frame, bindings lock held: the game's clear (Context vf11) on our copies of the bound targets
+  // The viewport of the draw just handed to drawPathDraw; null if that was not recorded
+  const D3D12_VIEWPORT* drawPathViewport();
   void drawPathClear(ID3D11DeviceContext* d3d, const uint32_t* desc);
   // Same, the game's target copy (Context vf18): rect {x, y, w, h} of src's subresource 0 to dst's at 0, 0.
   // Null resources: a copy the census cannot record, only counted
@@ -32,6 +34,9 @@ namespace nier {
     ID3D11Resource* args, UINT offset);
   // Same: contents the CPU gave a buffer that compute can write, onto our copy of it
   void drawPathFill(ID3D11Resource* game, const void* data, uint32_t size);
+  // Any frame, bindings lock held: the CPU's data onto (a box of) one subresource of our copy of a texture.
+  // fresh: the copy was made just now, nothing has read it
+  void drawPathTexture(ID3D11Resource* game, UINT sub, const D3D11_BOX* box, const void* data, UINT rowPitch, bool fresh);
   // Same: the hidden counter of the game's append buffer is set / copied to byte `offset` of another buffer
   void drawPathCounterSet(ID3D11Resource* game, uint32_t count);
   void drawPathCounterCopy(ID3D11Resource* dst, UINT offset, ID3D11Resource* src);
@@ -42,5 +47,6 @@ namespace nier {
   void drawPathPoll(ID3D11DeviceContext* d3d);
   // Reporter thread: compares the two copies once both are in and logs the result
   void drawPathReport();
+  void drawPathSkips(uint32_t seconds);   // draws left out since the last call, every frame
 
 }

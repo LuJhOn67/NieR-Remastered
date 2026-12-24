@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <climits>
 #include <condition_variable>
 #include <cstdio>
@@ -17,6 +18,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "bindings.h"
@@ -59,7 +61,9 @@ namespace nier {
     };
 
     std::mutex                  g_lock;
-    std::condition_variable     g_wake;
+    std::condition_variable     g_wake, g_psoWake;
+    std::condition_variable     g_landed;                  // g_lock: a batch of copies is done
+    uint64_t                    g_doneTicket = 0;          // g_lock: jobs up to this one are done or failed (first in, first out)
     std::deque<Job>             g_jobs;
     std::deque<PipelineJob>     g_pipelineJobs;
     std::once_flag              g_start;
@@ -88,20 +92,33 @@ namespace nier {
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> g_psos;
     std::unordered_map<uint64_t, std::pair<ShaderCode, ShaderCode>> g_psoCode;   // same lock, for hangDump
     std::unordered_map<uint64_t, std::pair<DxbcUse, DxbcUse>> g_psoUse;   // under g_psoLock too: VS and PS slots
+    std::unordered_set<uint64_t>      g_psoQueued;         // g_psoLock: asked for, not built yet
+    std::condition_variable           g_psoLanded;         // g_psoLock
     std::atomic<uint32_t>             g_psoLogged;
 
-    // Dynamic upload ring: RingFrames segments of RingSegment bytes, one per frame in flight
-    constexpr uint64_t RingSegment = 64ull << 20;
-    constexpr uint32_t RingFrames = FrameSlots;     // a segment is rewritten only after its frame slot's fence
+    // The game draws an object in the frame it creates it; without our copy the draw would leave a hole (a black flash).
+    // So a draw waits for it, up to this long a frame
+    constexpr int64_t                 WaitBudgetUs = 30000;
+    std::atomic<int64_t>              g_waitedUs;          // this frame
+    std::atomic<uint64_t>             g_waits, g_waitsLate, g_waitTotalUs;   // g_waitsLate is never reset
 
-    struct DynamicVersion {
-      uint64_t offset = 0;                    // in the ring buffer
-      uint32_t size = 0;
-      uint32_t frame = 0;
-      // The last whole write up to ShadowMax bytes (constant buffers): one the game writes once and draws with for
-      // many frames is put in the ring again when its version is older than the ring keeps
-      std::vector<uint8_t> shadow;
-    };
+    // `lock` holds what `done` reads
+    template<typename Done>
+    void waitLanded(std::condition_variable& cv, std::unique_lock<std::mutex>& lock, Done done) {
+      auto start = std::chrono::steady_clock::now();
+      int64_t left = WaitBudgetUs - g_waitedUs.load(std::memory_order_relaxed);
+
+      if (left <= 0 || !cv.wait_for(lock, std::chrono::microseconds(left), done))
+        g_waitsLate.fetch_add(1, std::memory_order_relaxed);
+
+      int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+      g_waitedUs.fetch_add(us, std::memory_order_relaxed);
+      g_waitTotalUs.fetch_add(uint64_t(us), std::memory_order_relaxed);
+      g_waits.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // Dynamic upload ring: RingFrames segments of RingSegment bytes
+    constexpr uint64_t RingSegment = 64ull << 20;
 
     ComPtr<ID3D12Resource>                        g_ring;
     uint8_t*                                      g_ringCpu = nullptr;
@@ -112,7 +129,6 @@ namespace nier {
     std::atomic<uint64_t>                         g_dynLate;      // writes that finished after their frame ended
     std::mutex                                    g_dynamicLock;
     std::unordered_map<const void*, DynamicVersion> g_dynamicLatest;   // g_dynamicLock
-    constexpr uint32_t                            ShadowMax = 65536u;
     std::atomic<uint64_t>                         g_dynRewritten;
     std::atomic<uint64_t>                         g_dynWrites, g_dynBytes, g_dynOverflow, g_dynEarly, g_dynTicks;
     std::atomic<uint64_t>                         g_dynFrames, g_dynPeak;
@@ -349,6 +365,14 @@ namespace nier {
       DdsInfo info;
 
       if (!parseDds(job.data, info)) {
+        static int logged = 0;   // worker thread only
+        uint32_t h[8] = { };     // pixel format: size, flags, fourCC, bits, four masks
+
+        if (job.data.size() >= 128u && logged++ < 8) {
+          std::memcpy(h, &job.data[76], sizeof(h));
+          log("dx12: texture left out, unknown DDS: flags %X fourCC %X bits %u masks %X %X %X %X", h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        }
+
         g_count[KindTexture].skipped.fetch_add(1, std::memory_order_relaxed);
         return false;
       }
@@ -451,6 +475,17 @@ namespace nier {
       return true;
     }
 
+    // g_lock held
+    void keepMirror(Kind kind, const void* key, Mirror mirror) {
+      Mirror& slot = g_mirrors[kind][key];
+      frameRetire(std::move(slot.resource));
+      g_count[kind].bytes.fetch_sub(slot.bytes, std::memory_order_relaxed);
+      g_count[kind].bytes.fetch_add(mirror.bytes, std::memory_order_relaxed);
+      slot = std::move(mirror);
+      g_copyVersion++;
+      g_count[kind].mirrored.fetch_add(1, std::memory_order_relaxed);
+    }
+
     // Uploads a batch: one upload buffer per job, one copy command list, one fence wait
     void uploadBatch(std::vector<Job>& batch) {
       struct Made { Kind kind; const void* key; uint64_t ticket; Mirror mirror; };
@@ -496,17 +531,12 @@ namespace nier {
       for (auto& m : made) {
         auto live = g_live[m.kind].find(m.key);
 
-        if (live == g_live[m.kind].end() || live->second != m.ticket)
-          continue;
-
-        Mirror& slot = g_mirrors[m.kind][m.key];
-        frameRetire(std::move(slot.resource));
-        g_count[m.kind].bytes.fetch_sub(slot.bytes, std::memory_order_relaxed);
-        g_count[m.kind].bytes.fetch_add(m.mirror.bytes, std::memory_order_relaxed);
-        slot = std::move(m.mirror);
-        g_copyVersion++;
-        g_count[m.kind].mirrored.fetch_add(1, std::memory_order_relaxed);
+        if (live != g_live[m.kind].end() && live->second == m.ticket)
+          keepMirror(m.kind, m.key, std::move(m.mirror));
       }
+
+      g_doneTicket = batch.back().ticket;
+      g_landed.notify_all();
     }
 
     // Why a PSO failed, from the shaders' signatures: VS inputs the layout lacks, PS inputs no VS output matches
@@ -657,7 +687,10 @@ namespace nier {
 
         if (known)
           g_psoUse[job.key] = { vsUse, psUse };
+
+        g_psoQueued.erase(job.key);
       }
+      g_psoLanded.notify_all();
 
       if (SUCCEEDED(hr)) {
         g_psoOk.fetch_add(1, std::memory_order_relaxed);
@@ -722,6 +755,20 @@ namespace nier {
       return true;
     }
 
+    // Apart from the copies: a slow shader must not hold up the textures behind it
+    void pipelineWorker() {
+      for (;;) {
+        PipelineJob job;
+        {
+          std::unique_lock lock(g_lock);
+          g_psoWake.wait(lock, [] { return !g_pipelineJobs.empty(); });
+          job = std::move(g_pipelineJobs.front());
+          g_pipelineJobs.pop_front();
+        }
+        buildPipeline(job);
+      }
+    }
+
     void worker() {
       if (!createDevice()) {
         log("dx12: device creation FAILED, mirroring disabled");
@@ -734,35 +781,25 @@ namespace nier {
       g_rootSignature = tablesRootSignature(g_device.Get(), false);
       g_computeRoot = tablesRootSignature(g_device.Get(), true);
       g_computeRootReady = g_computeRoot != nullptr;
-      bool pipelines = g_rootSignature != nullptr;
       createRing();
+
+      if (g_rootSignature)
+        std::thread(pipelineWorker).detach();
 
       for (;;) {
         std::vector<Job> batch;
-        std::vector<PipelineJob> psos;
         {
           std::unique_lock lock(g_lock);
-          g_wake.wait(lock, [] { return !g_jobs.empty() || !g_pipelineJobs.empty(); });
+          g_wake.wait(lock, [] { return !g_jobs.empty(); });
 
           while (!g_jobs.empty() && batch.size() < BatchJobs) {
             g_queuedBytes.fetch_sub(g_jobs.front().data.size(), std::memory_order_relaxed);
             batch.push_back(std::move(g_jobs.front()));
             g_jobs.pop_front();
           }
-
-          while (!g_pipelineJobs.empty() && psos.size() < BatchJobs) {
-            psos.push_back(std::move(g_pipelineJobs.front()));
-            g_pipelineJobs.pop_front();
-          }
         }
 
-        if (!batch.empty())
-          uploadBatch(batch);
-
-        for (const auto& job : psos) {
-          if (pipelines)
-            buildPipeline(job);
-        }
+        uploadBatch(batch);
       }
     }
 
@@ -844,6 +881,26 @@ namespace nier {
   }
 
 
+  void dx12MirrorBufferNow(const void* impl, const void* data, uint32_t size) {
+    D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_UPLOAD };
+    D3D12_RESOURCE_DESC bd = bufferDesc((uint64_t(size) + 255u) & ~uint64_t(255u));   // like recordBuffer
+    ComPtr<ID3D12Resource> resource;
+    void* p = nullptr;
+
+    if (!impl || !data || !size || g_broken || !g_ringReady.load(std::memory_order_acquire) || liveBytes() >= MirrorBudget
+     || FAILED(g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&resource)))
+     || FAILED(resource->Map(0, nullptr, &p)))
+      return dx12MirrorBuffer(impl, data, size);
+
+    std::memcpy(p, data, size);
+    resource->Unmap(0, nullptr);
+    uint64_t bytes = g_device->GetResourceAllocationInfo(0, 1, &bd).SizeInBytes;
+    std::lock_guard lock(g_lock);
+    g_live[KindBuffer][impl] = ++g_nextTicket;
+    keepMirror(KindBuffer, impl, { std::move(resource), bytes });
+  }
+
+
   void dx12ReleaseBuffer(const void* impl) {
     release(KindBuffer, impl);
     std::lock_guard lock(g_dynamicLock);
@@ -857,10 +914,14 @@ namespace nier {
 
     std::call_once(g_start, [] { std::thread(worker).detach(); });
     {
+      std::lock_guard lock(g_psoLock);
+      g_psoQueued.insert(job.key);
+    }
+    {
       std::lock_guard lock(g_lock);
       g_pipelineJobs.push_back(std::move(job));
     }
-    g_wake.notify_one();
+    g_psoWake.notify_one();
   }
 
 
@@ -916,9 +977,7 @@ namespace nier {
 
       if (uint32_t(g_ringPos.load(std::memory_order_relaxed) >> 32) != frame)
         g_dynLate.fetch_add(1, std::memory_order_relaxed);   // another thread changed frames meanwhile
-
-      if (count == 1u && ranges[0].offset == 0u && ranges[0].size >= size && size <= ShadowMax)
-        v.shadow.assign(data, data + size);
+      v.keep(data, size, elementAlign);
     }
 
     ::QueryPerformanceCounter(&t1);
@@ -957,6 +1016,7 @@ namespace nier {
 
     g_ringPos.store(uint64_t(next) << 32, std::memory_order_relaxed);
     g_dynFrames.fetch_add(1, std::memory_order_relaxed);
+    g_waitedUs.store(0, std::memory_order_relaxed);
     ::QueryPerformanceCounter(&t1);
     double own = 1000.0 * double(t1.QuadPart - t0.QuadPart) / double(freq.QuadPart);
 
@@ -1011,8 +1071,13 @@ namespace nier {
 
 
   DxPso dx12FindPipeline(uint64_t key, ComPtr<ID3D12PipelineState>* out) {
-    std::lock_guard lock(g_psoLock);
+    std::unique_lock lock(g_psoLock);
     auto it = g_psos.find(key);
+
+    if (it == g_psos.end() && g_psoQueued.contains(key) && !g_broken) {
+      waitLanded(g_psoLanded, lock, [&] { return g_psos.contains(key) || g_broken; });
+      it = g_psos.find(key);
+    }
 
     if (it == g_psos.end())
       return DxPso::Pending;
@@ -1037,6 +1102,23 @@ namespace nier {
   }
 
 
+  bool dx12DynamicRead(const void* key, std::vector<uint8_t>& out, size_t bytes) {
+    std::lock_guard lock(g_dynamicLock);
+    auto it = g_dynamicLatest.find(key);
+
+    if (it == g_dynamicLatest.end() || it->second.shadow.size() < bytes)
+      return false;
+
+    out.assign(it->second.shadow.begin(), it->second.shadow.begin() + bytes);
+    return true;
+  }
+
+
+  uint64_t dx12WaitsLate() {
+    return g_waitsLate.load(std::memory_order_relaxed);
+  }
+
+
   DxFind dx12FindCopy(BindKind kind, const void* key, DxCopy& out) {
     out = DxCopy();
 
@@ -1044,9 +1126,22 @@ namespace nier {
       case BindKind::Texture:
       case BindKind::StaticBuffer:
       case BindKind::ImmutableCB: {
-        std::lock_guard lock(g_lock);
-        auto& mirrors = g_mirrors[kind == BindKind::Texture ? KindTexture : KindBuffer];
+        std::unique_lock lock(g_lock);
+        const Kind k = kind == BindKind::Texture ? KindTexture : KindBuffer;
+        auto& mirrors = g_mirrors[k];
         auto it = mirrors.find(key);
+
+        if (it == mirrors.end()) {
+          auto landed = [&] {
+            auto live = g_live[k].find(key);
+            return live == g_live[k].end() || live->second <= g_doneTicket || g_broken;
+          };
+
+          if (!landed())
+            waitLanded(g_landed, lock, landed);
+
+          it = mirrors.find(key);
+        }
 
         if (it == mirrors.end() || !it->second.resource)
           return DxFind::NoCopy;
@@ -1064,7 +1159,7 @@ namespace nier {
         auto fresh = [&] {
           auto it = g_dynamicLatest.find(key);
 
-          if (it == g_dynamicLatest.end() || uint32_t(g_ringPos.load(std::memory_order_relaxed) >> 32) - it->second.frame >= RingFrames)
+          if (it == g_dynamicLatest.end() || !ringFresh(uint32_t(g_ringPos.load(std::memory_order_relaxed) >> 32), it->second.frame))
             return false;
 
           out.resource = g_ring;
@@ -1073,6 +1168,7 @@ namespace nier {
           return true;
         };
         std::vector<uint8_t> again;
+        uint32_t align;
         {
           std::lock_guard lock(g_dynamicLock);
 
@@ -1088,16 +1184,17 @@ namespace nier {
             return DxFind::Stale;
 
           again = it->second.shadow;
+          align = it->second.align;
         }
 
-        dx12DynamicWrite(key, again.data(), uint32_t(again.size()));
+        dx12DynamicWrite(key, again.data(), uint32_t(again.size()), align);
         g_dynRewritten.fetch_add(1, std::memory_order_relaxed);
         std::lock_guard lock(g_dynamicLock);
         return fresh() ? DxFind::Ok : DxFind::Stale;
       }
 
       case BindKind::GpuResource:
-      case BindKind::EmptyTexture: {
+      case BindKind::OutsideTexture: {
         std::lock_guard lock(g_gpuLock);
         auto it = g_gpu.find(key);
 
@@ -1141,6 +1238,13 @@ namespace nier {
         return true;
     }
 
+    // A plain texture is made as a render target: those have their state tracked, so it can be written between draws that
+    // read it. Just tried: the format query says no to typeless formats, which can be one. Block-compressed ones stay plain
+    const bool plain = rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && !rd.Flags;
+
+    if (plain)
+      rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
     D3D12_HEAP_PROPERTIES heap = { };
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_STATES state = (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ? D3D12_RESOURCE_STATE_DEPTH_WRITE
@@ -1149,6 +1253,11 @@ namespace nier {
     GpuResource gr;
     gr.descHash = hash;
     HRESULT hr = g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr, IID_PPV_ARGS(&gr.resource));
+
+    if (FAILED(hr) && plain) {
+      rd.Flags = D3D12_RESOURCE_FLAG_NONE;
+      hr = g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&gr.resource));
+    }
 
     if (FAILED(hr)) {
       g_gpuFailed.fetch_add(1, std::memory_order_relaxed);
@@ -1238,6 +1347,15 @@ namespace nier {
     if (psoOk || psoFailed)
       log("%3us dx12 pipelines from the game's shaders: %llu built, %llu FAILED", seconds,
         static_cast<unsigned long long>(psoOk), static_cast<unsigned long long>(psoFailed));
+
+    static uint64_t lateBefore = 0;
+    uint64_t lateNow = g_waitsLate.load(), gaveUp = lateNow - lateBefore;
+    lateBefore = lateNow;
+
+    if (uint64_t waits = g_waits.exchange(0))
+      log("%3us dx12 draws waited %llu times for a new copy or pipeline, %.1f ms in all, %llu gave up", seconds,
+        static_cast<unsigned long long>(waits), double(g_waitTotalUs.exchange(0)) / 1000.0,
+        static_cast<unsigned long long>(gaveUp));
 
     uint64_t csOk = g_csOk.exchange(0), csFailed = g_csFailed.exchange(0);
 

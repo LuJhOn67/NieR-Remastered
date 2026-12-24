@@ -7,9 +7,11 @@
 #include <vector>
 
 #include "../src/dds.h"
+#include "../src/grass.h"
 #include "../src/dxbc.h"
 #include "../src/writewatch.h"
 #include "../src/frame.h"
+#include "../src/preview.h"
 #include "../src/srvdesc.h"
 #include "../src/samplerset.h"
 #include "../src/texeldiff.h"
@@ -54,6 +56,28 @@ int main() {
   auto rgba = dds(64, 64, 0, nullptr, 32, 16512);      // mips 0 in the header means one
   assert(parseDds(rgba, info) && info.mips == 1 && info.pixelBytes == 4);
   assert(info.dataOffset + payload(info) == 16512);
+
+  auto font = dds(64, 32, 1, nullptr, 8, 128 + 64 * 32);   // legacy header, alpha only: the game's font
+  assert(!parseDds(font, info));                           // 8 bits of something else
+  font[80] = 0x2;
+  assert(parseDds(font, info) && info.format == DXGI_FORMAT_A8_UNORM && payload(info) == 64 * 32);
+
+  // Extra grass: near its plant, at its height and size, the same every time; anything but a plain matrix is no plant
+  {
+    float plants[32] = { 2, 0, 0, 10, 0, 2, 0, 5, 0, 0, 2, -30, 0, 0, 0, 1,   1, 0, 0, 0, 0, 1, 0, 7, 0, 0, 1, 0, 0, 0, 0, 1 };
+    auto more = grassCopies(plants, 2, 1), second = grassCopies(plants, 2, 2);
+    assert(more.size() == 32 && second.size() == 32 && more != second && more == grassCopies(plants, 2, 1));
+    more.insert(more.end(), second.begin(), second.end());
+    for (uint32_t i = 0; i < 4; i++) {
+      const float* m = &more[16 * i];
+      const float* p = &plants[16 * (i % 2)];
+      float away = std::hypot(m[3] - p[3], m[11] - p[11]), size = std::hypot(m[0], m[4], m[8]);
+      assert(m[7] == p[7] && m[15] == 1.0f && std::abs(size - p[0]) < 1e-4f && away > 0.49f * p[0] && away < 1.21f * p[0]);
+    }
+    assert(more[3] != more[35]);                            // the second copy stands elsewhere
+    plants[31] = 0.5f;
+    assert(grassCopies(plants, 2, 2).empty());
+  }
 
   auto bc7 = dds(4, 4, 1, "DX10", 0, 148 + 16);
   uint32_t fmt = DXGI_FORMAT_BC7_UNORM;
@@ -230,6 +254,20 @@ int main() {
     }
   }
 
+  // A ruined row of the HDR target: huge or infinite values in more than 1 of 16 pixels
+  {
+    const TexelLayout& hdr = *texelLayout(DXGI_FORMAT_R11G11B10_FLOAT);
+    std::vector<uint32_t> row(32u, 0x3C0u | 0x3C0u << 11 | 0x1E0u << 22);              // 1, 1, 1
+    auto blown = [&](uint32_t& x) { return blownRow(reinterpret_cast<const uint8_t*>(row.data()), 32u, hdr, x); };
+    uint32_t x = 0;
+    assert(!blown(x));
+    row[5] = 0x7BFu << 11;                         // green 65024
+    row[9] = 0x3E0u << 22;                         // blue infinite
+    assert(!blown(x));                             // 2 of 32: a few sparks
+    row[20] = 0x7C1u;                              // red not a number
+    assert(blown(x) && x == 5u);
+  }
+
   // Dynamic VB map: only written pages come back, adjacent ones merged, the last clipped to the buffer size
   const uint32_t vbSize = 3u * 4096u + 100u;       // 4 pages, the last one partly past the buffer
   auto mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, vbSize, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE));
@@ -247,6 +285,26 @@ int main() {
   writtenRanges(mem, vbSize, ranges);
   assert(ranges.empty());                           // the call reset the watch
   VirtualFree(mem, 0, MEM_RELEASE);
+
+  // The contents kept for a second ring write follow every write, with their alignment; too big a buffer keeps none
+  {
+    DynamicVersion v;
+    std::vector<uint8_t> now(DynamicVersion::ShadowMax + 1u, 7);
+    v.keep(now.data(), 96u, 48u);
+    assert(v.shadow.size() == 96u && v.align == 48u);
+    now[50] = 9;                                    // the game rewrites one part
+    v.keep(now.data(), DynamicVersion::ShadowMax, 0u);
+    assert(v.shadow.size() == DynamicVersion::ShadowMax && v.shadow[50] == 9 && v.align == 0u);
+    v.keep(now.data(), DynamicVersion::ShadowMax + 1u, 0u);
+    assert(v.shadow.empty());
+  }
+
+  // Dynamic ring: whatever a draw may still read is not written over before the GPU ran that draw's list, even if the
+  // frame changed between looking the version up and recording the draw
+  for (uint32_t written = 0xFFFFFFF0u, i = 0; i < 40u; i++, written++) {
+    for (uint32_t age = 0; ringFresh(written + age, written); age++)
+      assert(age + 1u <= RingFrames - FrameSlots);  // at written + RingFrames, lists up to FrameSlots back are done
+  }
 
   // Frame fences (WARP, no GPU needed): a retired resource lives until its frame slot comes round again
   Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
@@ -296,13 +354,59 @@ int main() {
   }
   assert(raw->Release() == 0);                      // ours was the last reference
 
+  // The preview window: a list with a copy shows exactly one image, a list without one shows none
+  {
+    D3D12_RESOURCE_DESC pd = { D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 64, 64, 1, 1, DXGI_FORMAT_R8G8B8A8_TYPELESS, { 1, 0 } };
+    Microsoft::WRL::ComPtr<ID3D12Resource> picture, other;
+    assert(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &pd, D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr,
+      IID_PPV_ARGS(&picture))));
+    pd.Width = 32;
+    assert(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &pd, D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr,
+      IID_PPV_ARGS(&other))));
+    uint32_t frame = 5;
+    auto copy = [](ID3D12Resource* r) { auto open = frameList(); return previewCopy(open.list, open.queue, r); };
+    assert(!copy(picture.Get()));                   // off
+    previewSet(true);
+    bool ready = false;
+    for (int i = 0; i < 300 && !(ready = copy(picture.Get())); i++)
+      Sleep(10);
+    assert(ready && !copy(picture.Get()) && previewShown() == 0);   // once per list, shown only when it is submitted
+    frameNext(device.Get(), nullptr, frame++);
+    assert(previewShown() == 1);
+    frameNext(device.Get(), nullptr, frame++);      // no copy in that one
+    assert(previewShown() == 1 && !copy(other.Get()));
+    for (int i = 0; i < 20; i++) {                  // more frames than images
+      assert(copy(picture.Get()));
+      frameNext(device.Get(), nullptr, frame++);
+    }
+    assert(previewShown() == 21 && device->GetDeviceRemovedReason() == S_OK);
+    HWND w = FindWindowW(L"NierEnginePreview", L"NieR DX12");
+    assert(w && GetWindow(w, GW_OWNER) && w != GetForegroundWindow());   // scripts and the game's focus are left alone
+    previewSet(false);
+    assert(!copy(picture.Get()));
+  }
+
   // Colour comparison: each channel on its own, small steps pass, alpha does not count
-  const ColorLayout& rgba8 = *colorLayout(DXGI_FORMAT_R8G8B8A8_UNORM);
-  const ColorLayout& hdr = *colorLayout(DXGI_FORMAT_R11G11B10_FLOAT);
-  assert(sameColor(0xFF102030u, 0x00112231u, rgba8) && !sameColor(0xFF102030u, 0xFF102330u, rgba8) && !sameColor(0x000100u, 0x0000FFu, rgba8));
-  assert(sameColor(0x3C0u, 0x3C2u, hdr) && !sameColor(0x3C0u, 0x3C3u, hdr));                       // red, 1.0 and up
-  assert(sameColor(0x1E0u << 22, 0x1E1u << 22, hdr) && !sameColor(0x1E0u << 22, 0x1E2u << 22, hdr));   // blue
-  assert(isBlack(0xFF000000u, rgba8) && !isBlack(0x00100000u, rgba8) && !colorLayout(DXGI_FORMAT_R16G16B16A16_FLOAT));
+  auto same = [](DXGI_FORMAT f, uint64_t x, uint64_t y) {
+    const TexelLayout& l = *texelLayout(f);
+    float a[3], b[3];
+    readTexel(reinterpret_cast<const uint8_t*>(&x), l, a);
+    readTexel(reinterpret_cast<const uint8_t*>(&y), l, b);
+    return sameTexel(a, b, l);
+  };
+  constexpr auto rgba8 = DXGI_FORMAT_R8G8B8A8_UNORM, hdr = DXGI_FORMAT_R11G11B10_FLOAT, half4 = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  assert(same(rgba8, 0xFF102030u, 0x00112231u) && !same(rgba8, 0xFF102030u, 0xFF102330u) && !same(rgba8, 0x000100u, 0x0000FFu));
+  assert(same(hdr, 0x3C0u, 0x3C2u) && !same(hdr, 0x3C0u, 0x3C3u));                       // red, 1.0 and up
+  assert(same(hdr, 0x1E0u << 22, 0x1E1u << 22) && !same(hdr, 0x1E0u << 22, 0x1E2u << 22));   // blue
+  assert(same(half4, 0x3C0000003C00ull, 0xFFFF3C0000003C00ull) && !same(half4, 0x3C0000003C00ull, 0x380000003C00ull)
+    && !same(half4, 0x3C00u, 0xBC00u) && !same(half4, 0x7E00u, 0x3C00u) && same(half4, 0x7E00u, 0x7E01u));   // alpha, blue, sign, NaN
+  assert(same(DXGI_FORMAT_R8_UNORM, 0xFF80u, 0x0081u) && !same(DXGI_FORMAT_R8_UNORM, 0x80u, 0x90u));
+  assert(same(DXGI_FORMAT_R16_FLOAT, 0xFFFF3C00u, 0x3C01u) && !same(DXGI_FORMAT_R16G16_FLOAT, 0xFFFF3C00u, 0x3C01u));
+  assert(!same(DXGI_FORMAT_R32_FLOAT, 0x3F800000u, 0x3F900000u) && !texelLayout(DXGI_FORMAT_D32_FLOAT));
+  float rgb[3];
+  const uint32_t oneTwoHalf = 0x3C0u | 0x400u << 11 | 0x1C0u << 22;
+  readTexel(reinterpret_cast<const uint8_t*>(&oneTwoHalf), *texelLayout(hdr), rgb);
+  assert(rgb[0] == 1.0f && rgb[1] == 2.0f && rgb[2] == 0.5f);
 
   testTables(device.Get(), warp.Get());
   testShaders();
