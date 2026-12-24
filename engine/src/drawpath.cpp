@@ -72,6 +72,8 @@ namespace nier {
     uint64_t                                        g_recorded = 0, g_skipped[SkipCount] = { };
     uint64_t                                        g_clears = 0, g_clearsSkipped = 0, g_copies = 0, g_copiesSkipped = 0, g_scissorEmpty = 0;
     enum DispatchSkip : uint32_t { DsNoList, DsShader, DsPso, DsTables, DsFeedback, DsArgs, DsCount };
+    std::atomic<uint64_t>                           g_skippedAll[SkipCount], g_skipFrames;   // every frame, until the next report
+
     const char* const DispatchSkipName[DsCount] = { "no open command list", "CS bytecode unknown", "no compute PSO",
       "tables not built or input missing", "reads a copy it writes", "indirect args without copy" };
     uint64_t                                        g_dispatches = 0, g_dispatchSkipped[DsCount] = { };
@@ -869,6 +871,14 @@ namespace nier {
     g_clears = g_clearsSkipped = g_copies = g_copiesSkipped = g_scissorEmpty = 0;
     g_dispatches = 0;
     std::memset(g_dispatchSkipped, 0, sizeof(g_dispatchSkipped));
+
+    for (uint32_t s = 0, any = 0; s < SkipCount; s++) {
+      g_skippedAll[s].fetch_add(g_skipped[s], std::memory_order_relaxed);
+
+      if (g_skipped[s] && !any++)
+        g_skipFrames.fetch_add(1, std::memory_order_relaxed);
+    }
+
     std::memset(g_skipped, 0, sizeof(g_skipped));
     g_cmps.clear();
     g_colors.clear();
@@ -1681,6 +1691,20 @@ namespace nier {
     g_pending.clear();
     g_outReady = true;
     ::QueryPerformanceCounter(&g_outTime);
+  }
+
+
+  void drawPathSkips(uint32_t seconds) {
+    char line[512];
+    int len = 0;
+
+    for (uint32_t s = 0; s < SkipCount; s++) {
+      if (uint64_t n = g_skippedAll[s].exchange(0))
+        addf(line, sizeof(line), len, " %llu (%s)", static_cast<unsigned long long>(n), SkipName[s]);
+    }
+
+    if (len)
+      log("%3us dx12 draws left out, in %llu frames:%s", seconds, static_cast<unsigned long long>(g_skipFrames.exchange(0)), line);
   }
 
 

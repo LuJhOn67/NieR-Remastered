@@ -45,5 +45,6 @@ namespace nier {
   void drawPathPoll(ID3D11DeviceContext* d3d);
   // Reporter thread: compares the two copies once both are in and logs the result
   void drawPathReport();
+  void drawPathSkips(uint32_t seconds);   // draws left out since the last call, every frame
 
 }

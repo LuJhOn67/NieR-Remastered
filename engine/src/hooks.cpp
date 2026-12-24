@@ -10,6 +10,7 @@
 #include "buffers.h"
 #include "draws.h"
 #include "dx12.h"
+#include "drawpath.h"
 #include "dynamic.h"
 #include "log.h"
 #include "passes.h"
@@ -120,6 +121,7 @@ namespace nier {
       reportBindings(tick * 10u);
       reportState(tick * 10u);
       dx12Report(tick * 10u);
+      drawPathSkips(tick * 10u);
     }
   }
 

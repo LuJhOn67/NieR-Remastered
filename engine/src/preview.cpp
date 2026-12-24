@@ -18,7 +18,7 @@ namespace nier {
     constexpr UINT Images = 3u;
 
     std::atomic<bool>       g_on, g_failed, g_ready;
-    std::atomic<HWND>       g_window{ nullptr };
+    std::atomic<HWND>       g_game{ nullptr };
     std::atomic<uint64_t>   g_shown, g_other;
     bool                    g_started = false, g_copied = false;   // under frameList()'s lock
     ComPtr<IDXGISwapChain3> g_chain;                               // written before g_ready
@@ -53,12 +53,54 @@ namespace nier {
       return SUCCEEDED(hr) ? chain.As(&g_chain) : hr;
     }
 
+    // Lies exactly over the game's window while that has the focus and pictures keep coming; otherwise hidden, so it never
+    // covers another program or leaves a stuck picture on screen
+    void place(HWND window) {
+      static uint64_t last = 0;
+      static ULONGLONG moved = 0;
+      uint64_t shown = g_shown.load();
+
+      if (shown != last) {
+        last = shown;
+        moved = ::GetTickCount64();
+      }
+
+      HWND game = ::GetForegroundWindow();
+      DWORD pid = 0;
+      RECT r = { };
+      ::GetWindowThreadProcessId(game, &pid);
+
+      if (!previewOn() || !shown || ::GetTickCount64() - moved > 1000u || pid != ::GetCurrentProcessId() || game == window
+       || !::GetClientRect(game, &r) || r.right <= 0 || r.bottom <= 0) {
+        ::ShowWindow(window, SW_HIDE);
+        return;
+      }
+
+      g_game = game;
+      ::MapWindowPoints(game, nullptr, reinterpret_cast<POINT*>(&r), 2);
+      ::SetWindowPos(window, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
+    }
+
+    LRESULT CALLBACK windowProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
+      // The mouse belongs to the game under it (same rectangle, so the same coordinates)
+      if (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) {
+        ::PostMessageW(g_game.load(), msg, wp, lp);
+        return 0;
+      }
+
+      switch (msg) {
+        case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+        case WM_SETCURSOR:     ::SetCursor(nullptr); return TRUE;
+        case WM_TIMER:         place(window); return 0;
+        default:               return ::DefWindowProcW(window, msg, wp, lp);
+      }
+    }
+
     // A thread of its own: it must never wait for the render thread, whose Present may wait for this window
     void windowThread(ComPtr<ID3D12CommandQueue> queue) {
       WNDCLASSW wc = { };
-      wc.lpfnWndProc = ::DefWindowProcW;
+      wc.lpfnWndProc = windowProc;
       wc.hInstance = ::GetModuleHandleW(nullptr);
-      wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
       wc.lpszClassName = L"NierEnginePreview";
       ::RegisterClassW(&wc);
 
@@ -67,7 +109,7 @@ namespace nier {
       HWND owner = ::CreateWindowExW(0, wc.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, wc.hInstance, nullptr);
       // A tool window: programs that animate ordinary windows crash in Present when DXVK's DLLs are in the process
       HWND window = ::CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, wc.lpszClassName, L"NieR DX12",
-        WS_POPUP | WS_CAPTION | WS_THICKFRAME, 40, 40, 976, 579, owner, nullptr, wc.hInstance, nullptr);
+        WS_POPUP, 0, 0, 16, 16, owner, nullptr, wc.hInstance, nullptr);
       HRESULT hr = window ? makeChain(queue.Get(), window) : HRESULT_FROM_WIN32(::GetLastError());
 
       if (FAILED(hr)) {
@@ -80,9 +122,8 @@ namespace nier {
         return;
       }
 
-      g_window = window;
       g_ready.store(true, std::memory_order_release);
-      ::ShowWindow(window, g_on.load() ? SW_SHOWNOACTIVATE : SW_HIDE);
+      ::SetTimer(window, 1, 100, nullptr);
       log("preview: window ready, picture %ux%u format %d", g_desc.Width, g_desc.Height, int(g_desc.Format));
 
       for (MSG m; ::GetMessageW(&m, nullptr, 0, 0) > 0; )
@@ -93,11 +134,7 @@ namespace nier {
 
 
   void previewSet(bool on) {
-    if (g_on.exchange(on) == on)
-      return;
-
-    if (HWND w = g_window.load())
-      ::ShowWindowAsync(w, on ? SW_SHOWNOACTIVATE : SW_HIDE);
+    g_on = on;
   }
 
 

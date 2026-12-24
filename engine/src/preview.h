@@ -6,8 +6,8 @@
 
 namespace nier {
 
-  // Our DX12 picture in a window of its own beside the game's (the game's window belongs to DXVK's swap chain).
-  // Any thread: off hides the window
+  // Our DX12 picture in a window of its own that covers the game's (that one belongs to DXVK's swap chain) while the game
+  // has the focus. Any thread: off hides it
   void previewSet(bool on);
   bool previewOn();
   // frameList()'s lock held: copies `picture` (in COPY_SOURCE state) to the window's next image. False if the window is not

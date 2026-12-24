@@ -775,8 +775,12 @@ namespace nier {
     // the others stay empty. All of them when the PSO or its shaders' slots are not known yet.
     DxbcUse use[2];
     bool known = dx12PipelineUse(pso, use[0], use[1]);
+    bool build = known;
     // A PSO still being built cannot draw. Its tables would claim every slot, left-over samplers of other draws included
-    bool build = known || dx12FindPipeline(pso) == DxPso::Ok;
+    if (!known && dx12FindPipeline(pso) == DxPso::Ok) {      // may have waited for it: its slots are known now
+      build = true;
+      known = dx12PipelineUse(pso, use[0], use[1]);
+    }
 
     for (uint32_t s = 0; s < 2u; s++) {
       StageBindings b;
