@@ -41,6 +41,13 @@ You cannot test the DirectX 12 engine. You can still help:
 1. **Task A** (the Vulkan plan): a web-based coding agent can read the repo, write the document and open a pull request.
 2. **Code tasks** through pull requests: GitHub builds the engine and runs `parsers_test` on every pull request that touches `engine/`. A first-time contributor's run waits until the owner approves it. To show a test fails without the change, push the test first, then the fix. `dx12_test` is not run by GitHub, so say so in the pull request.
 3. **Optional: try the old Android package.** `NieR-Remastered-v0.2-alpha-Android-emulator.zip` on the [v0.2-alpha release](https://github.com/LuJhOn67/NieR-Remastered/releases/tag/v0.2-alpha), in Winlator, GameHub or similar. Follow its `README.txt`. It is the old DXVK build, **not** the new engine, and was never tried on a phone. It needs your own PC copy of the game, and a Vulkan 1.3 driver (Turnip on Snapdragon). Report as a GitHub issue: phone and chip, emulator and driver versions, settings, frame rate, and what happened.
+4. **Optional: try the new test zip on the phone**, in GameNative or a similar app that runs PC games with Proton and FEX. Never tried. The goal is **finding errors, not performance**.
+   - You need your own copy of the game. Extract the zip into the game folder.
+   - Set the environment variable `WINEDLLOVERRIDES=dinput8=n,b`, or our `dinput8.dll` is ignored.
+   - First run: delete `nier_engine\continuous` and `preview`. Does the game start, and does `nier_engine\engine.log` appear?
+   - Second run: create `continuous`. Third run: create `preview` too.
+   - After each run send `engine.log`, especially lines with `dx12: device`, `FAILED`, `STOPPED`, `REFUSED`, `887A`.
+   - A visual bug seen only on the phone may come from the translation layers, not from the engine. Say where you saw it.
 
 ## Where things are (`engine/src`)
 
