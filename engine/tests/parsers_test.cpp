@@ -78,6 +78,21 @@ int main() {
     }
 
     assert(g_seen == 8);
+
+    // Another tool's pointer in the slot is left alone (else the two hooks call each other forever), and the runtime's
+    // function is still taken over when such a pointer was there before ours. Neither pointer is ever called
+    void** slot = *reinterpret_cast<void***>(context) + 48;
+    context->Flush();
+    void* runtime = *slot;
+    *slot = &g_seen;
+    g_kept.keep();
+    assert(*slot == &g_seen);
+    nier::KeptSlot late;
+    assert(late.install(slot, &g_kept));
+    *slot = runtime;
+    late.keep();
+    assert(*slot == &g_kept);
+    *slot = runtime;
     texture->Release();
     context->Release();
     device->Release();

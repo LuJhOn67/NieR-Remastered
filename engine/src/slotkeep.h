@@ -7,8 +7,8 @@ namespace nier {
 
   // A hook in a vtable slot of an object of Windows' own D3D11. The runtime puts its function back into such a slot
   // (UpdateSubresource: on every call and at each Flush), so ours has to go in again: keep() after the original and
-  // wherever a Flush may have been. DXVK's table never changes. Only functions of the first original's module are taken
-  // over: another tool's hook there would call ours back, forever
+  // wherever a Flush may have been. DXVK's table never changes. Only d3d11.dll's own functions are taken over: another
+  // tool's hook there would call ours back, forever
   struct KeptSlot {
     void**         slot = nullptr;
     void*          hook = nullptr;
@@ -22,10 +22,8 @@ namespace nier {
       if (!::VirtualProtect(at, sizeof(void*), PAGE_READWRITE, &old))
         return false;
 
-      HMODULE m = nullptr;
-
-      if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-          static_cast<LPCWSTR>(*at), &m)) {
+      // Not the module of *at: that may already be another tool's hook
+      if (HMODULE m = ::GetModuleHandleW(L"d3d11.dll")) {
         module = reinterpret_cast<const uint8_t*>(m);
         auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module);
         size = reinterpret_cast<const IMAGE_NT_HEADERS*>(module + dos->e_lfanew)->OptionalHeader.SizeOfImage;
