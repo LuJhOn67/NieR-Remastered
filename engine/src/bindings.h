@@ -47,6 +47,7 @@ namespace nier {
   // instances = the instanced slots' count
   // a3 / a4: the draw's 3rd / 4th arguments (instances for vf47 / vf48; args buffer object and offset for vf49 / vf50)
   void bindCensusDraw(const void* ctx, uint64_t pso, uint32_t slot, const int* desc, uint64_t a3, uint64_t a4);
+  bool bindGameDrawsOff();   // after bindCensusDraw: our picture is on screen and nier_engine\nodraw exists
   // Render thread, Context vf11 (clear): recorded on the census frame
   void bindCensusClear(const void* ctx, const uint32_t* desc);
   // Render thread, Context vf18 (copy of a bound render target into another target): recorded on the census frame

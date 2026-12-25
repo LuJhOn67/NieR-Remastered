@@ -18,6 +18,7 @@
 #include <wrl/client.h>
 
 #include "drawpath.h"
+#include "draws.h"
 #include "dx12.h"
 #include "dynamic.h"
 #include "frame.h"
@@ -123,6 +124,8 @@ namespace nier {
     std::atomic<bool>      g_request;
     uint64_t               g_contFrames = 0;
     bool                   g_compared = false;         // drawing every frame: this frame's pictures are compared (it was asked for)
+    std::atomic<bool>      g_noDraw;                   // nier_engine\nodraw exists: the game's own draws are not wanted
+    std::atomic<bool>      g_gameDrawsOff;             // and are left out now
     std::atomic<bool>      g_continuous;               // nier_engine\continuous exists: a census on every frame, compared only when asked
     uint64_t               g_censusFrame = ~0ull;      // frame being checked
     bool                   g_armed = false;
@@ -745,10 +748,15 @@ namespace nier {
 
     if (!continuous) {
       g_compared = false;
+      g_gameDrawsOff = false;
       return false;
     }
 
     drawPathCompare(g_compared = asked);
+
+    // A compared frame needs the game's picture too
+    static GameDraws gameDraws;
+    g_gameDrawsOff = gameDraws.leaveOut(g_noDraw.load(std::memory_order_relaxed) && previewOn() && !asked, previewShown());
 
     // Our list of the new frame is opened first: that waits for the GPU to be done with the heap part taken next
     dynamicNoteFrame();
@@ -769,6 +777,11 @@ namespace nier {
       return nextCensus(frame, d3d);
 
     return frame == g_censusFrame;
+  }
+
+
+  bool bindGameDrawsOff() {
+    return g_gameDrawsOff.load(std::memory_order_relaxed) && !frameStopped();
   }
 
 
@@ -1214,6 +1227,11 @@ namespace nier {
 
     if (uint64_t n = g_grassDraws.exchange(0))
       log("%3us extra grass: %llu draws", seconds, static_cast<unsigned long long>(n));
+
+    bool noDraw = !engineDir().empty() && ::GetFileAttributesW((engineDir() + L"nodraw").c_str()) != INVALID_FILE_ATTRIBUTES;
+
+    if (g_noDraw.exchange(noDraw) != noDraw)
+      log("engine: the game's own draws are %s", noDraw ? "left out while our picture is on screen" : "ON");
 
     // Our picture in its own window: while nier_engine\preview exists too
     previewSet(continuous && ::GetFileAttributesW((engineDir() + L"preview").c_str()) != INVALID_FILE_ATTRIBUTES);

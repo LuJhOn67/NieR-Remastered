@@ -103,10 +103,10 @@ namespace nier {
 
         std::sort(busy.rbegin(), busy.rend());
 
-        char line[900];
+        char line[1000];
         int len = snprintf(line, sizeof(line), "%3us %-8s", tick * 10u, cls.label);
 
-        for (size_t k = 0; k < busy.size() && k < 14 && len < int(sizeof(line)) - 24; k++)
+        for (size_t k = 0; k < busy.size() && len < int(sizeof(line)) - 24; k++)
           len += snprintf(line + len, sizeof(line) - len, " vf%u:%llu", busy[k].second, static_cast<unsigned long long>(busy[k].first));
 
         log("%s", busy.empty() ? (std::string(line) + " (idle)").c_str() : line);

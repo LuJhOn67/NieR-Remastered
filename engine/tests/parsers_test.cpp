@@ -17,6 +17,7 @@
 #include "../src/samplerset.h"
 #include "../src/texeldiff.h"
 #include "../src/slotkeep.h"
+#include "../src/draws.h"
 
 #include <dxgi1_4.h>
 
@@ -68,6 +69,22 @@ static void STDMETHODCALLTYPE countResolve(ID3D11DeviceContext* c, ID3D11Resourc
 }
 
 int main() {
+  // The game's draws are left out only while our picture keeps coming, and come back when it stops
+  {
+    nier::GameDraws d;
+    assert(!d.leaveOut(true, 0));                 // nothing shown yet
+    assert(d.leaveOut(true, 1));
+    assert(!d.leaveOut(false, 2));                // not wanted
+    assert(d.leaveOut(true, 3));
+
+    for (uint32_t i = 1; i < nier::GameDraws::Grace; i++)
+      assert(d.leaveOut(true, 3));
+
+    assert(!d.leaveOut(true, 3));
+    assert(!d.leaveOut(true, 3));
+    assert(d.leaveOut(true, 4));
+  }
+
   // A hook on Windows' own D3D11 stays: the runtime writes its function back into the slot, at Flush and on each call
   {
     ID3D11Device* device = nullptr;

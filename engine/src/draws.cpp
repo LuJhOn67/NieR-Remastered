@@ -27,6 +27,7 @@ namespace nier {
     std::atomic<uint64_t>  g_byType[PrimTypes];
     std::atomic<uint64_t>  g_prims;
     std::atomic<uint64_t>  g_total;
+    std::atomic<uint64_t>  g_leftOut;
 
     void note(uint32_t slot, const int* desc) {
       g_calls[slot].fetch_add(1, std::memory_order_relaxed);
@@ -55,6 +56,12 @@ namespace nier {
         uint32_t type = desc && uint32_t(desc[0]) < PrimTypes ? uint32_t(desc[0]) : 3u;
         uint64_t pso = notePipeline(cached(self, 0xA0), cached(self, 0xA8), cached(self, 0x140), self, type);
         bindCensusDraw(self, pso, Slot, desc, a3, a4);
+
+        // The state the game set stays in its cache; its next draw sends it to D3D11
+        if (bindGameDrawsOff()) {
+          g_leftOut.fetch_add(1, std::memory_order_relaxed);
+          return 1;
+        }
       }
 
       return g_original[Slot](self, desc, a3, a4);
@@ -111,7 +118,8 @@ namespace nier {
       len += snprintf(line + len, sizeof(line) - len, " %s:%llu", types[t],
         static_cast<unsigned long long>(g_byType[t].exchange(0)));
 
-    snprintf(line + len, sizeof(line) - len, " | primitives %llu", static_cast<unsigned long long>(g_prims.exchange(0)));
+    snprintf(line + len, sizeof(line) - len, " | primitives %llu | not drawn by the game %llu",
+      static_cast<unsigned long long>(g_prims.exchange(0)), static_cast<unsigned long long>(g_leftOut.exchange(0)));
     log("%s", line);
   }
 

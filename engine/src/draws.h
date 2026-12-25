@@ -13,4 +13,18 @@ namespace nier {
   void reportDraws(uint32_t seconds);
   uint64_t drawTotal();   // draw calls since start
 
+  // Whether the game's own D3D11 draws can be left out this frame: only while our picture keeps coming (`shown` = pictures
+  // shown so far), so that the game's is back on screen a few frames after ours stops
+  struct GameDraws {
+    static constexpr uint32_t Grace = 8u;
+    uint64_t last = 0;
+    uint32_t still = Grace;
+
+    bool leaveOut(bool wanted, uint64_t shown) {
+      still = shown != last ? 0u : still < Grace ? still + 1u : Grace;
+      last = shown;
+      return wanted && still < Grace;
+    }
+  };
+
 }
