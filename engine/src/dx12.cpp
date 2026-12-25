@@ -232,7 +232,7 @@ namespace nier {
           rd.DepthOrArraySize = UINT16(d.ArraySize);
           rd.MipLevels = UINT16(d.MipLevels);
           rd.Format = d.Format;
-          rd.SampleDesc = { d.SampleDesc.Count, d.SampleDesc.Quality };
+          rd.SampleDesc.Count = d.SampleDesc.Count;   // quality 0: a vendor's D3D11 levels need not exist here, and our PSOs say 0
           rd.Flags = flagsFor(d.BindFlags);
           hash = hashOf(d);
           bind = d.BindFlags;

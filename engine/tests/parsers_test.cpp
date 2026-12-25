@@ -58,6 +58,15 @@ static void STDMETHODCALLTYPE countUpdate(ID3D11DeviceContext* c, ID3D11Resource
   g_kept.keep();
 }
 
+static nier::KeptSlot g_keptResolve;
+static int            g_resolves;
+
+static void STDMETHODCALLTYPE countResolve(ID3D11DeviceContext* c, ID3D11Resource* dst, UINT dstSub, ID3D11Resource* src, UINT srcSub, DXGI_FORMAT f) {
+  g_resolves++;
+  reinterpret_cast<decltype(&countResolve)>(g_keptResolve.original)(c, dst, dstSub, src, srcSub, f);
+  g_keptResolve.keep();
+}
+
 int main() {
   // A hook on Windows' own D3D11 stays: the runtime writes its function back into the slot, at Flush and on each call
   {
@@ -78,6 +87,30 @@ int main() {
     }
 
     assert(g_seen == 8);
+
+    // The same for ResolveSubresource: the first clear after a Flush takes the hook out once more
+    ID3D11Texture2D* ms = nullptr;
+    ID3D11RenderTargetView* view = nullptr;
+    desc.SampleDesc.Count = 4;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    assert(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &ms)) && SUCCEEDED(device->CreateRenderTargetView(ms, nullptr, &view)));
+    assert(g_keptResolve.install(*reinterpret_cast<void***>(context) + 57, reinterpret_cast<void*>(&countResolve)));
+
+    for (int i = 0; i < 4; i++) {
+      const float color[4] = { };
+      context->Flush();
+      g_keptResolve.keep();
+      context->OMSetRenderTargets(1, &view, nullptr);
+      context->ClearRenderTargetView(view, color);
+      g_keptResolve.keep();
+      context->ResolveSubresource(texture, 0, ms, 0, desc.Format);
+      context->OMSetRenderTargets(0, nullptr, nullptr);
+      context->ResolveSubresource(texture, 0, ms, 0, desc.Format);
+    }
+
+    assert(g_resolves == 8);
+    view->Release();
+    ms->Release();
 
     // Another tool's pointer in the slot is left alone (else the two hooks call each other forever), and the runtime's
     // function is still taken over when such a pointer was there before ours. Neither pointer is ever called

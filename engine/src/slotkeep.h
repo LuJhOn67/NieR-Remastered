@@ -6,7 +6,7 @@
 namespace nier {
 
   // A hook in a vtable slot of an object of Windows' own D3D11. The runtime puts its function back into such a slot
-  // (UpdateSubresource: on every call and at each Flush), so ours has to go in again: keep() after the original and
+  // (at each Flush, at the first clear or draw after it, and UpdateSubresource on every call), so ours has to go in again: keep() after the original and
   // wherever a Flush may have been. DXVK's table never changes. Only d3d11.dll's own functions are taken over: another
   // tool's hook there would call ours back, forever
   struct KeptSlot {

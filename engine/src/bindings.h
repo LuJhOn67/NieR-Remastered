@@ -30,6 +30,9 @@ namespace nier {
   void bindUnregisterKey(const void* key);
   // Any thread, before the game's UpdateSubresource: the same data onto our copy, if `res` is a texture that has one
   void bindTextureUpdate(ID3D11Resource* res, UINT sub, const D3D11_BOX* box, const void* data, UINT rowPitch);
+  // Before the game's ResolveSubresource (MSAA): the same on our copies. The Hw layer calls it from three places, one of
+  // them any change of render targets
+  void bindResolve(ID3D11DeviceContext* d3d, ID3D11Resource* dst, UINT dstSub, ID3D11Resource* src, UINT srcSub, DXGI_FORMAT format);
 
   // A buffer made with its data by Device vf16 / vf19 / vf28 and mirrored keyed by the ID3D11Buffer itself: registers
   // the buffer and its SRV (may be null); copy and registration go when D3D11 destroys the buffer

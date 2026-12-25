@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "bindings.h"
+#include "dynamic.h"
 #include "draws.h"
 #include "log.h"
 
@@ -17,6 +18,7 @@ namespace nier {
 
     constexpr uint32_t Slot = 2u;
     constexpr uint32_t ClearSlot = 11u;   // Clear(ctx, {ARGB, depth, stencil, flags}) on the bound targets
+    constexpr uint32_t TargetsSlot = 16u; // SetTargets(ctx, targets, screen): resolves the multisampled ones it takes off
     constexpr uint32_t CopySlot = 18u;    // CopyTarget(ctx, dst target, bound target index, {x, y, w, h}, ?)
     constexpr uint32_t FrameSlot = 3u;   // Device vf3 runs once per frame
 
@@ -32,6 +34,8 @@ namespace nier {
     using ClearFn = int(__fastcall*)(void* context, const uint32_t* desc);
     using CopyFn = int(__fastcall*)(void* context, void* dst, int index, const int* rect, uint8_t flag);
     CopyFn                 g_copyOriginal = nullptr;
+    using TargetsFn = uint64_t(__fastcall*)(void* context, void* targets, void* screen);
+    TargetsFn              g_targetsOriginal = nullptr;
 
     SetTargetFn            g_original = nullptr;
     ClearFn                g_clearOriginal = nullptr;
@@ -89,9 +93,15 @@ namespace nier {
       bindCensusCopy(context, dst, index, rect);
       // Between different formats the game draws the copy: it binds dst, draws, then binds the old targets again.
       g_targetChanges.fetch_add(1, std::memory_order_relaxed);
+      keepContextHooks();   // a copy out of a multisampled target is a resolve
       int result = g_copyOriginal(context, dst, index, rect, flag);
       g_targetChanges.fetch_add(1, std::memory_order_relaxed);
       return result;
+    }
+
+    uint64_t __fastcall targetsHook(void* context, void* targets, void* screen) {
+      keepContextHooks();
+      return g_targetsOriginal(context, targets, screen);
     }
 
     int __fastcall clearHook(void* context, const uint32_t* desc) {
@@ -133,7 +143,15 @@ namespace nier {
       ::VirtualProtect(copy, sizeof(void*), old, &old);
     }
 
-    log("typed hooks: Context vf2 (render target), vf11 (clear), vf18 (target copy)");
+    void** targets = context.vtable.slots + TargetsSlot;
+
+    if (::VirtualProtect(targets, sizeof(void*), PAGE_READWRITE, &old)) {
+      g_targetsOriginal = reinterpret_cast<TargetsFn>(context.original[TargetsSlot]);
+      *targets = reinterpret_cast<void*>(&targetsHook);
+      ::VirtualProtect(targets, sizeof(void*), old, &old);
+    }
+
+    log("typed hooks: Context vf2 (render target), vf11 (clear), vf16 (render targets), vf18 (target copy)");
   }
 
 

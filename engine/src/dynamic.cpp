@@ -92,6 +92,8 @@ namespace nier {
     D3dUnmapFn               g_d3dUnmap = nullptr;
     using D3dUpdateFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, const D3D11_BOX*, const void*, UINT, UINT);
     KeptSlot                 g_update;      // UpdateSubresource, context slot 48
+    using D3dResolveFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, ID3D11Resource*, UINT, DXGI_FORMAT);
+    KeptSlot                 g_resolve;     // ResolveSubresource, context slot 57
     std::once_flag           g_d3dPatched;
     std::atomic<uint32_t>    g_watchedCount;
     struct Watched { const void* mapped = nullptr; uint32_t size = 0; };
@@ -118,7 +120,7 @@ namespace nier {
     constexpr GUID DynWatchId = { 0x3d90a6e2, 0x51c7, 0x4f3b, { 0x9e, 0x08, 0x7a, 0x2b, 0xc4, 0x6d, 0x11, 0xf5 } };
 
     void noteFrame() {
-      g_update.keep();   // called at every write of the game: after its Present, the first one puts our hook back
+      keepContextHooks();   // called at every write of the game: after its Present, the first one puts our hooks back
 
       uint64_t frame = *reinterpret_cast<const volatile uint64_t*>(g_frameCounter);
 
@@ -385,6 +387,13 @@ namespace nier {
       g_update.keep();
     }
 
+    void STDMETHODCALLTYPE d3dResolveHook(ID3D11DeviceContext* ctx, ID3D11Resource* dst, UINT dstSub, ID3D11Resource* src, UINT srcSub,
+        DXGI_FORMAT format) {
+      bindResolve(ctx, dst, dstSub, src, srcSub, format);
+      reinterpret_cast<D3dResolveFn>(g_resolve.original)(ctx, dst, dstSub, src, srcSub, format);
+      g_resolve.keep();
+    }
+
     // vf7 / vf9 only do Map(WRITE_DISCARD) and store pData in *out (2021 0x140255970 / 0x140255A00), so swapping
     // *out is all the game sees
     void redirectMap(const void* impl, uint64_t out) {
@@ -600,9 +609,22 @@ namespace nier {
   }
 
 
-  void watchTextureUpdates(ID3D11DeviceContext* immediate) {
+  void keepContextHooks() {
+    g_update.keep();
+    g_resolve.keep();
+  }
+
+
+  void watchContext(ID3D11DeviceContext* immediate) {
     static std::once_flag once;
+
+    if (!immediate || immediate->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+      return;
+
     std::call_once(once, [immediate] {
+      if (!g_resolve.install(*reinterpret_cast<void***>(immediate) + 57, reinterpret_cast<void*>(&d3dResolveHook)))
+        log("dynamic: D3D11 ResolveSubresource could NOT be hooked: no picture with MSAA");
+
       if (!g_update.install(*reinterpret_cast<void***>(immediate) + 48, reinterpret_cast<void*>(&d3dUpdateHook)))
         return log("dynamic: D3D11 UpdateSubresource could NOT be hooked: light maps stay as they were first read");
 

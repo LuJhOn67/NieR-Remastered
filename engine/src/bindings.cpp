@@ -223,8 +223,6 @@ namespace nier {
 
       tex->GetDesc(&td);
 
-      watchTextureUpdates(g_d3d);
-
       if (td.SampleDesc.Count != 1u || (td.BindFlags & D3D11_BIND_DEPTH_STENCIL))
         return;                                   // cannot be copied like this; our own draws fill it
 
@@ -784,6 +782,7 @@ namespace nier {
 
     std::lock_guard lock(g_lock, std::adopt_lock);
     g_d3d = field<ID3D11DeviceContext*>(ctx, 8);
+    watchContext(g_d3d);
     g_census.draws++;
     g_census.lockWaits += waited != 0u;
     g_census.lockTicks += waited;
@@ -919,6 +918,15 @@ namespace nier {
   }
 
 
+  void bindResolve(ID3D11DeviceContext* d3d, ID3D11Resource* dst, UINT dstSub, ID3D11Resource* src, UINT srcSub, DXGI_FORMAT format) {
+    if (!inCensus(d3d))
+      return;
+
+    std::lock_guard lock(g_lock);
+    drawPathResolve(src, srcSub, dst, dstSub, format);
+  }
+
+
   void bindCensusClear(const void* ctx, const uint32_t* desc) {
     if (!ctx || !inCensus(field<ID3D11DeviceContext*>(ctx, 8)))
       return;
@@ -942,8 +950,11 @@ namespace nier {
     if (src && dst && field<int32_t>(src, 0x28) != field<int32_t>(dst, 0x28))
       return;                                             // a format conversion: the game draws it, recorded as that draw
 
-    if (!srcImpl || !dstImpl || !rect || field<int32_t>(srcImpl, 0x18) != 0) {
-      drawPathCopy(nullptr, nullptr, nullptr, nullptr);   // a resolve: counted, not recorded
+    if (srcImpl && field<int32_t>(srcImpl, 0x18) != 0)
+      return;                                             // a resolve: recorded in bindResolve
+
+    if (!srcImpl || !dstImpl || !rect) {
+      drawPathCopy(nullptr, nullptr, nullptr, nullptr);   // counted, not recorded
       return;
     }
 

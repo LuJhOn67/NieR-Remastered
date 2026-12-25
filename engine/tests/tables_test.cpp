@@ -165,6 +165,66 @@ static void testDispatches(ID3D12Device* device, ID3D11Device* d3d11) {
   g_copies.clear();
 }
 
+// MSAA: a multisampled target is cleared, and the game's resolve of it reaches the plain texture
+static void testResolve(ID3D12Device* device, ID3D11Device* d3d11) {
+  using namespace nier;
+  constexpr UINT Size = 64u;
+  D3D11_TEXTURE2D_DESC td = { Size, Size, 1u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, { 4u, 0u }, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET };
+  D3D12_HEAP_PROPERTIES gpu = { D3D12_HEAP_TYPE_DEFAULT }, back = { D3D12_HEAP_TYPE_READBACK };
+  D3D12_RESOURCE_DESC rd = { D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0u, Size, Size, 1u, 1u, td.Format, { 4u, 0u }, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET };
+  ComPtr<ID3D11Texture2D> ms, plain, unknown;
+  ComPtr<ID3D11RenderTargetView> view;
+  ComPtr<ID3D11DeviceContext> context;
+  assert(SUCCEEDED(d3d11->CreateTexture2D(&td, nullptr, &ms)) && SUCCEEDED(d3d11->CreateRenderTargetView(ms.Get(), nullptr, &view)));
+  assert(SUCCEEDED(d3d11->CreateTexture2D(&td, nullptr, &unknown)));
+  td.SampleDesc.Count = 1u;
+  assert(SUCCEEDED(d3d11->CreateTexture2D(&td, nullptr, &plain)));
+
+  for (auto t : { ms.Get(), plain.Get() }) {
+    DxCopy& c = g_copies[t];
+    c.flags = rd.Flags;
+    assert(SUCCEEDED(device->CreateCommittedResource(&gpu, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&c.resource))));
+    rd.SampleDesc.Count = 1u;
+  }
+
+  ID3D12Resource* result = g_copies[plain.Get()].resource.Get();
+  const uint32_t clear[4] = { 0x80FF4020u, 0u, 0u, 1u };      // ARGB, colour only
+  d3d11->GetImmediateContext(&context);
+  context->OMSetRenderTargets(1, view.GetAddressOf(), nullptr);
+  drawPathBegin(true);
+  drawPathClear(context.Get(), clear);
+  drawPathResolve(ms.Get(), 0u, plain.Get(), 0u, td.Format);
+  drawPathResolve(unknown.Get(), 0u, plain.Get(), 0u, td.Format);   // a target we have no copy of: left out
+  drawPathEnd(nullptr);
+  context->OMSetRenderTargets(0, nullptr, nullptr);
+
+  ComPtr<ID3D12Resource> readback;
+  D3D12_RESOURCE_DESC bd = { D3D12_RESOURCE_DIMENSION_BUFFER, 0u, Size * Size * 4u, 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN, { 1u, 0u }, D3D12_TEXTURE_LAYOUT_ROW_MAJOR };
+  assert(SUCCEEDED(device->CreateCommittedResource(&back, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))));
+  D3D12_RESOURCE_BARRIER b = { };
+  b.Transition = { result, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE };
+  D3D12_TEXTURE_COPY_LOCATION dl = { readback.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT }, sl = { result, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+  dl.PlacedFootprint.Footprint = { td.Format, Size, Size, 1u, Size * 4u };
+  {
+    auto frame = frameList();
+    assert(frame.list);
+    frame.list->ResourceBarrier(1, &b);
+    frame.list->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
+  }
+  uint64_t fence = frameFence();
+  frameNext(device, nullptr, 7);
+
+  for (int i = 0; i < 200 && !frameDone(fence); i++)
+    Sleep(10);
+
+  const uint32_t* got = nullptr;
+  assert(frameDone(fence) && SUCCEEDED(readback->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint32_t**>(&got)))));
+  assert(got[0] == 0x802040FFu && got[Size * Size - 1u] == 0x802040FFu);   // RGBA in memory
+  assert(SUCCEEDED(device->GetDeviceRemovedReason()));
+  g_copies.clear();
+}
+
 // The CPU's writes into a light map (texture array): all of a big slice, then a box of it. Only that box changes
 static void testTextureUpdate(ID3D12Device* device, ID3D11Device* d3d11) {
   using namespace nier;
@@ -612,4 +672,5 @@ void testTables(ID3D12Device* device, IDXGIAdapter* warp) {
   testTableContents(device, d3d11.Get());
   testDispatches(device, d3d11.Get());
   testTextureUpdate(device, d3d11.Get());
+  testResolve(device, d3d11.Get());
 }

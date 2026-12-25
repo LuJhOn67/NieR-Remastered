@@ -50,10 +50,19 @@ namespace nier {
     // clear goes by the part, or a second view (a read-only DSV, another RTV) would wipe what was drawn before
     std::set<std::tuple<ID3D12Resource*, UINT, UINT>> g_cleared;
 
-    // {mip, first slice} of a 2D / 2D array view (D3D11 RTV and DSV descs keep these at the same place)
-    template <typename Desc> std::pair<UINT, UINT> partOf(const Desc& vd, bool array) {
-      return array ? std::pair<UINT, UINT>{ vd.Texture2DArray.MipSlice, vd.Texture2DArray.FirstArraySlice }
-                   : std::pair<UINT, UINT>{ vd.Texture2D.MipSlice, 0u };
+    // {mip, first slice} of a view (D3D11 RTV and DSV descs keep these at the same place); a multisampled one has no mips
+    std::pair<UINT, UINT> partOf(const D3D11_RENDER_TARGET_VIEW_DESC& vd) {
+      if (vd.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DARRAY)
+        return { vd.Texture2DArray.MipSlice, vd.Texture2DArray.FirstArraySlice };
+
+      return { vd.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D ? vd.Texture2D.MipSlice : 0u, 0u };
+    }
+
+    std::pair<UINT, UINT> partOf(const D3D11_DEPTH_STENCIL_VIEW_DESC& vd) {
+      if (vd.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DARRAY)
+        return { vd.Texture2DArray.MipSlice, vd.Texture2DArray.FirstArraySlice };
+
+      return { vd.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2D ? vd.Texture2D.MipSlice : 0u, 0u };
     }
 
     bool firstUse(ID3D12Resource* r, std::pair<UINT, UINT> part) {
@@ -186,7 +195,7 @@ namespace nier {
       return true;
     }
 
-    // The DX12 RTV for the game's view (2D and 2D array views only), cleared like the depth target on first use
+    // The DX12 RTV for the game's view (2D, 2D array and multisampled 2D views only), cleared like the depth target on first use
     bool rtvFor(ID3D12Device* device, ID3D12GraphicsCommandList* list, ID3D11RenderTargetView* view,
         ID3D12Resource* ours, float clear, D3D12_CPU_DESCRIPTOR_HANDLE& out) {
       if (!dsvHeap(device))
@@ -211,6 +220,8 @@ namespace nier {
           d.Texture2DArray.MipSlice = vd.Texture2DArray.MipSlice;
           d.Texture2DArray.FirstArraySlice = vd.Texture2DArray.FirstArraySlice;
           d.Texture2DArray.ArraySize = vd.Texture2DArray.ArraySize;
+        } else if (vd.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DMS) {
+          d.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
         } else {
           return false;
         }
@@ -221,7 +232,7 @@ namespace nier {
         it = g_rtvOf.emplace(view, UINT(g_rtvOf.size())).first;
         const float color[4] = { clear, clear, clear, clear };
 
-        if (firstUse(ours, partOf(vd, vd.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DARRAY)))
+        if (firstUse(ours, partOf(vd)))
           list->ClearRenderTargetView(h, color, 0, nullptr);
       }
 
@@ -258,7 +269,7 @@ namespace nier {
         it = g_dsvOf.emplace(view, UINT(g_dsvOf.size())).first;
         // A read-only view draws no depth and cannot be cleared: the part waits for a writable view
         if (!(d.Flags & (D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL))) {
-          auto part = partOf(vd, vd.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DARRAY);
+          auto part = partOf(vd);
 
           if (g_depthFresh.emplace(ours, part.first, part.second).second && g_depthOld++ < 4u) {
             auto rd = ours->GetDesc();
@@ -965,7 +976,7 @@ namespace nier {
           continue;
         }
 
-        firstUse(ours.resource.Get(), partOf(vd, vd.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DARRAY));   // no guessed clear
+        firstUse(ours.resource.Get(), partOf(vd));   // no guessed clear
         moveTo(list, ours.resource.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
 
         if (!rtvFor(device, list, v.Get(), ours.resource.Get(), 0.0f, h)) {
@@ -1000,7 +1011,7 @@ namespace nier {
 
       float value;
       std::memcpy(&value, &desc[1], sizeof(value));
-      auto part = partOf(vd, vd.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DARRAY);
+      auto part = partOf(vd);
       firstUse(ours.resource.Get(), part);
 
       if (flags & D3D12_CLEAR_FLAG_DEPTH)
@@ -1055,6 +1066,27 @@ namespace nier {
     list->CopyTextureRegion(&dl, 0, 0, 0, &sl, &box);
     firstUse(d, { 0u, 0u });       // it holds the copy now: no guessed clear on its first use as a target
     g_depthFresh.emplace(d, 0u, 0u);
+    g_copies++;
+  }
+
+
+  void drawPathResolve(ID3D11Resource* src, UINT srcSub, ID3D11Resource* dst, UINT dstSub, DXGI_FORMAT format) {
+    auto frame = frameList();
+    DxCopy from, to;
+
+    // src: only a target we drew on; ours for dst may not be made yet
+    if (!src || !dst || !dx12Device() || !frame.list || dx12FindCopy(BindKind::GpuResource, src, from) != DxFind::Ok || !from.resource
+     || !copyOf(dst, to) || homeOf(to.resource.Get()) == D3D12_RESOURCE_STATE_COMMON) {
+      g_copiesSkipped++;
+      return;
+    }
+
+    ID3D12Resource* d = to.resource.Get();
+    moveTo(frame.list, from.resource.Get(), D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+    moveTo(frame.list, d, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+    frame.list->ResolveSubresource(d, dstSub, from.resource.Get(), srcSub, format);
+    const UINT mips = d->GetDesc().MipLevels;
+    firstUse(d, { dstSub % mips, dstSub / mips });   // like drawPathCopy: no guessed clear over it
     g_copies++;
   }
 
