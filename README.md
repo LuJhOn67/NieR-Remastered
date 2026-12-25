@@ -86,6 +86,7 @@ BC7 replacements of BC1/BC3 originals are supported; the game's sRGB choice is k
 
 - DLSS only knows the camera motion, not the motion of characters, so fast-moving characters can leave a slight trail.
 - DLSS needs the game's Anti-Aliasing (MSAA) off. The menu tells you if it is on.
+- In the experimental DX12 picture (the engine's test mode), turning the game's Anti-Aliasing (MSAA) on turns the screen black. The DX12 renderer does not support MSAA yet, so keep it off there. Not fixed yet.
 - LodMod (`xinput1_4.dll`) does not load on the October 2026 update, so its settings do nothing there.
 - With the 4K AI texture pack from Nexus, some buildings turn black. Found by testing with and without the pack (the engine, ReShade and our own upscaled textures are not the cause). The file that does it is not found yet.
 - With our own upscaled textures, the desert ground can show one flat colour with a white band moving over it. Not fixed yet.
@@ -221,6 +222,7 @@ To try it, build it (see below) and copy `engine\build\dinput8.dll` next to `Nie
 
 - يعرف DLSS حركة الكاميرا فقط لا حركة الشخصيات، فقد يظهر أثر خفيف خلف الشخصيات السريعة.
 - يحتاج DLSS إطفاء Anti-Aliasing (MSAA) في اللعبة، والقائمة تنبّهك إن كان مشغّلاً.
+- في صورة DX12 التجريبية (وضع اختبار المحرك)، تشغيل Anti-Aliasing (MSAA) في اللعبة يجعل الشاشة سوداء. رسّام DX12 لا يدعم MSAA بعد، فأبقِه مطفأً هناك. لم تُصلح بعد.
 - لا يعمل LodMod (`xinput1_4.dll`) مع تحديث أكتوبر 2026، فإعداداته بلا أثر هناك.
 - مع حزمة خامات 4K بالذكاء الاصطناعي من Nexus تظهر بعض المباني سوداء. تبيّن ذلك بالتجربة مع الحزمة وبدونها (المحرك وReShade وخاماتنا المكبّرة ليست السبب). لم نجد الملف المسبّب بعد.
 - مع خاماتنا المكبّرة قد تظهر أرض الصحراء بلون واحد مسطّح ويمرّ فوقها شريط أبيض متحرك. لم تُصلح بعد.
