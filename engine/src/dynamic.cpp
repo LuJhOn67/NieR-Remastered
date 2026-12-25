@@ -1,4 +1,5 @@
 #include "dynamic.h"
+#include "slotkeep.h"
 
 #include <windows.h>
 
@@ -90,7 +91,7 @@ namespace nier {
     D3dMapFn                 g_d3dMap = nullptr;
     D3dUnmapFn               g_d3dUnmap = nullptr;
     using D3dUpdateFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, const D3D11_BOX*, const void*, UINT, UINT);
-    D3dUpdateFn              g_d3dUpdate = nullptr;
+    KeptSlot                 g_update;      // UpdateSubresource, context slot 48
     std::once_flag           g_d3dPatched;
     std::atomic<uint32_t>    g_watchedCount;
     struct Watched { const void* mapped = nullptr; uint32_t size = 0; };
@@ -117,6 +118,8 @@ namespace nier {
     constexpr GUID DynWatchId = { 0x3d90a6e2, 0x51c7, 0x4f3b, { 0x9e, 0x08, 0x7a, 0x2b, 0xc4, 0x6d, 0x11, 0xf5 } };
 
     void noteFrame() {
+      g_update.keep();   // called at every write of the game: after its Present, the first one puts our hook back
+
       uint64_t frame = *reinterpret_cast<const volatile uint64_t*>(g_frameCounter);
 
       if (g_lastFrame.exchange(frame, std::memory_order_relaxed) != frame)
@@ -378,7 +381,8 @@ namespace nier {
     void STDMETHODCALLTYPE d3dUpdateHook(ID3D11DeviceContext* ctx, ID3D11Resource* res, UINT sub, const D3D11_BOX* box,
         const void* data, UINT rowPitch, UINT depthPitch) {
       bindTextureUpdate(res, sub, box, data, rowPitch);
-      g_d3dUpdate(ctx, res, sub, box, data, rowPitch, depthPitch);
+      reinterpret_cast<D3dUpdateFn>(g_update.original)(ctx, res, sub, box, data, rowPitch, depthPitch);
+      g_update.keep();
     }
 
     // vf7 / vf9 only do Map(WRITE_DISCARD) and store pData in *out (2021 0x140255970 / 0x140255A00), so swapping
@@ -599,15 +603,9 @@ namespace nier {
   void watchTextureUpdates(ID3D11DeviceContext* immediate) {
     static std::once_flag once;
     std::call_once(once, [immediate] {
-      auto slot = *reinterpret_cast<void***>(immediate) + 48;
-      DWORD old = 0;
-
-      if (!::VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old))
+      if (!g_update.install(*reinterpret_cast<void***>(immediate) + 48, reinterpret_cast<void*>(&d3dUpdateHook)))
         return log("dynamic: D3D11 UpdateSubresource could NOT be hooked: light maps stay as they were first read");
 
-      g_d3dUpdate = reinterpret_cast<D3dUpdateFn>(*slot);
-      *slot = reinterpret_cast<void*>(&d3dUpdateHook);
-      ::VirtualProtect(slot, sizeof(void*), old, &old);
       log("dynamic: D3D11 UpdateSubresource hooked for textures made outside the Hw hooks");
     });
   }

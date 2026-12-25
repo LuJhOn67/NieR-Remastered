@@ -16,6 +16,7 @@
 #include "../src/srvdesc.h"
 #include "../src/samplerset.h"
 #include "../src/texeldiff.h"
+#include "../src/slotkeep.h"
 
 #include <dxgi1_4.h>
 
@@ -47,7 +48,41 @@ static size_t payload(const DdsInfo& info) {
   return n * info.faces;
 }
 
+static nier::KeptSlot g_kept;
+static int            g_seen;
+
+static void STDMETHODCALLTYPE countUpdate(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, const D3D11_BOX* box, const void* data,
+    UINT row, UINT depth) {
+  g_seen++;
+  reinterpret_cast<decltype(&countUpdate)>(g_kept.original)(c, r, sub, box, data, row, depth);
+  g_kept.keep();
+}
+
 int main() {
+  // A hook on Windows' own D3D11 stays: the runtime writes its function back into the slot, at Flush and on each call
+  {
+    ID3D11Device* device = nullptr;
+    ID3D11DeviceContext* context = nullptr;
+    assert(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context)));
+    D3D11_TEXTURE2D_DESC desc = { 4, 4, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+    ID3D11Texture2D* texture = nullptr;
+    assert(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &texture)));
+    uint32_t texels[16] = { };
+    assert(g_kept.install(*reinterpret_cast<void***>(context) + 48, reinterpret_cast<void*>(&countUpdate)));
+
+    for (int i = 0; i < 4; i++) {
+      context->Flush();
+      g_kept.keep();
+      context->UpdateSubresource(texture, 0, nullptr, texels, 16, 0);
+      context->UpdateSubresource(texture, 0, nullptr, texels, 16, 0);
+    }
+
+    assert(g_seen == 8);
+    texture->Release();
+    context->Release();
+    device->Release();
+  }
+
   DdsInfo info;
 
   auto bc1 = dds(256, 256, 9, "DXT1", 0, 43832);
