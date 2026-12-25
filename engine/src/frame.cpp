@@ -223,10 +223,18 @@ namespace nier {
       g_freeWake.notify_one();
     }
 
+    uint32_t g_refused = 0;
+
     void submit() {
-      g_list->Close();
-      ID3D12CommandList* lists[] = { g_list.Get() };
-      g_queue->ExecuteCommandLists(1, lists);
+      // A refused command shows here; running the list anyway removes the device. Left out, every resource is still in the
+      // state the next list expects: a list ends with them as it found them
+      if (HRESULT hr = g_list->Close(); SUCCEEDED(hr)) {
+        ID3D12CommandList* lists[] = { g_list.Get() };
+        g_queue->ExecuteCommandLists(1, lists);
+      } else if (g_refused++ < 8u) {
+        log("dx12 frame: commands REFUSED %08X, frame of %zu draws and dispatches left out", uint32_t(hr), g_slots[g_slot].notes.size());
+      }
+
       previewPresent();
       g_queue->Signal(g_fence.Get(), ++g_fenceValue);
 
@@ -287,36 +295,41 @@ namespace nier {
     g_parts[1].store(ticksMs(p2.QuadPart - p1.QuadPart), std::memory_order_relaxed);
     g_parts[2].store(0.0, std::memory_order_relaxed);
 
+    const uint32_t last = g_slot;
     g_slot = frame % FrameSlots;
     Slot& s = g_slots[g_slot];
+    const uint64_t done = g_fence->GetCompletedValue();
+    const bool lost = done == UINT64_MAX;         // a removed device: every fence counts as passed
+    bool stuck = false;
 
-    if (g_fence->GetCompletedValue() < s.fence) {
+    if (!lost && done < s.fence) {
       LARGE_INTEGER t0, t1;
       ::QueryPerformanceCounter(&t0);
       g_fence->SetEventOnCompletion(s.fence, g_event);
 
       // Never hang the game on our queue (a layer such as ReShade may hold it): log why and stop submitting
-      if (::WaitForSingleObject(g_event, 2000) == WAIT_TIMEOUT) {
-        HRESULT removed = device->GetDeviceRemovedReason();
-        log("dx12 frame: GPU did not reach fence %llu in 2 s (completed %llu, device removed reason %08X): graphics "
-          "queue STOPPED, frames no longer submitted", static_cast<unsigned long long>(s.fence),
-          static_cast<unsigned long long>(g_fence->GetCompletedValue()), uint32_t(removed));
-        g_failed = true;
-
-        // Windows resets the GPU a moment after our 2 s: wait for that on a thread of its own, not on the game's
-        std::thread([dev = ComPtr<ID3D12Device>(device), notes = s.notes, slot = g_slot] {
-          for (int i = 0; i < 100 && dev->GetDeviceRemovedReason() == S_OK; i++)
-            ::Sleep(100);
-
-          frameLogHang(dev.Get(), notes, slot);
-        }).detach();
-        return;
-      }
-
+      stuck = ::WaitForSingleObject(g_event, 2000) == WAIT_TIMEOUT;
       ::QueryPerformanceCounter(&t1);
       g_parts[2].store(ticksMs(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
       g_waits.fetch_add(1, std::memory_order_relaxed);
       g_waitTicks.fetch_add(uint64_t(t1.QuadPart - t0.QuadPart), std::memory_order_relaxed);
+    }
+
+    if (lost || stuck) {
+      log("dx12 frame: %s (fence %llu, completed %llu, device removed reason %08X): graphics queue STOPPED, frames no longer submitted",
+        lost ? "the device is gone" : "GPU did not reach the fence in 2 s", static_cast<unsigned long long>(s.fence),
+        static_cast<unsigned long long>(done), uint32_t(device->GetDeviceRemovedReason()));
+      g_failed = true;
+
+      // Windows resets the GPU a moment after our 2 s: wait for that on a thread of its own, not on the game's
+      const uint32_t slot = lost ? last : g_slot;
+      std::thread([dev = ComPtr<ID3D12Device>(device), notes = g_slots[slot].notes, slot] {
+        for (int i = 0; i < 100 && dev->GetDeviceRemovedReason() == S_OK; i++)
+          ::Sleep(100);
+
+        frameLogHang(dev.Get(), notes, slot);
+      }).detach();
+      return;
     }
 
     ::QueryPerformanceCounter(&p3);
