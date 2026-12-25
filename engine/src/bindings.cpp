@@ -58,25 +58,18 @@ namespace nier {
     // the draw path looks objects up (bindFind) with the lock held
     class BindingsLock {
     public:
-      void lock() { m_mutex.lock(); entered(); }
-      void unlock() { m_depth--; m_mutex.unlock(); }
+      void lock() {
+        m_mutex.lock();
 
-      bool try_lock() {
-        if (!m_mutex.try_lock())
-          return false;
-
-        entered();
-        return true;
+        if (!m_depth++ && g_anyGone.load(std::memory_order_acquire))
+          forgetGone();
       }
+
+      void unlock() { m_depth--; m_mutex.unlock(); }
 
     private:
       std::recursive_mutex m_mutex;
       uint32_t             m_depth = 0;
-
-      void entered() {
-        if (!m_depth++ && g_anyGone.load(std::memory_order_acquire))
-          forgetGone();
-      }
     };
 
     BindingsLock                                              g_lock;
@@ -101,7 +94,6 @@ namespace nier {
 
     struct Census {
       uint64_t draws = 0, timed = 0, ticks = 0;      // ticks: QueryPerformanceCounter time inside the hook of the timed draws (timed of draws)
-      uint64_t lockWaits = 0, lockTicks = 0;         // draws that had to wait for g_lock, and the time they waited (every draw, not sampled)
       uint64_t lap[3] = { };                         // of which: counting the bindings, building the tables, checkDraw (the rest is drawPathDraw)
       uint64_t dispatches = 0, indirect = 0, csUnknown = 0, uavs = 0, uavMissing = 0;
       uint64_t ready = 0;                            // draws with PSO, buffers and targets on the DX12 side
@@ -616,12 +608,6 @@ namespace nier {
         ms(g_census.ticks - g_census.lap[0] - g_census.lap[1] - g_census.lap[2]));
       lines.push_back(buf);
 
-      if (g_census.lockWaits) {
-        snprintf(buf, sizeof(buf), "  g_lock: %llu draws waited %.2f ms in all (not in the time above)",
-          static_cast<unsigned long long>(g_census.lockWaits), 1000.0 * double(g_census.lockTicks) / double(freq.QuadPart));
-        lines.push_back(buf);
-      }
-
       if (g_census.dispatches) {
         snprintf(buf, sizeof(buf), "  compute: %llu dispatches (%llu indirect, CS bytecode unknown %llu), UAV bindings %llu (without DX12 copy %llu); "
           "their CB / SRV / sampler bindings are counted below", static_cast<unsigned long long>(g_census.dispatches), static_cast<unsigned long long>(g_census.indirect),
@@ -816,23 +802,10 @@ namespace nier {
 
     LARGE_INTEGER t0 = { }, t1 = { }, l0 = { }, l1 = { }, l2 = { };
 
-    // Another thread (loading, registering objects) can hold g_lock: a wait is timed on every draw, but only when there is one
-    LARGE_INTEGER w0, w1;
-    uint64_t waited = 0;
-
-    if (!g_lock.try_lock()) {
-      ::QueryPerformanceCounter(&w0);
-      g_lock.lock();
-      ::QueryPerformanceCounter(&w1);
-      waited = uint64_t(w1.QuadPart - w0.QuadPart);
-    }
-
-    std::lock_guard lock(g_lock, std::adopt_lock);
+    std::lock_guard lock(g_lock);
     g_d3d = field<ID3D11DeviceContext*>(ctx, 8);
     watchContext(g_d3d);
     g_census.draws++;
-    g_census.lockWaits += waited != 0u;
-    g_census.lockTicks += waited;
 
     // shortcut: every-frame drawing times one draw in 16 (a timed draw makes 17 QueryPerformanceCounter calls, estimated
     // 0.4 us of the 3-5 us measured, not yet measured itself); the report scales the sums back. The one-shot census times
