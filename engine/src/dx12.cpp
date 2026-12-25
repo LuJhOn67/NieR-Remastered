@@ -50,6 +50,7 @@ namespace nier {
       uint64_t             ticket = 0;     // matches g_live[kind][key] while the game's resource still exists
       std::vector<uint8_t> data;           // DDS file (textures) or raw contents (buffers), copied from the game
       bool                 srgb = false;
+      bool                 hd = false;     // data is our HD texture: it follows the game's own copy
     };
 
     struct Mirror {
@@ -62,10 +63,11 @@ namespace nier {
     };
 
     std::mutex                  g_lock;
-    std::condition_variable     g_wake, g_psoWake;
+    std::condition_variable     g_wake, g_psoWake, g_hdWake;
     std::condition_variable     g_landed;                  // g_lock: a batch of copies is done
     uint64_t                    g_doneTicket = 0;          // g_lock: jobs up to this one are done or failed (first in, first out)
     std::deque<Job>             g_jobs;
+    std::deque<Job>             g_hdJobs;                  // g_lock: textures copied, to look up in our pack
     std::deque<PipelineJob>     g_pipelineJobs;
     std::once_flag              g_start;
 
@@ -362,17 +364,37 @@ namespace nier {
       return true;
     }
 
-    // Records the copy of one texture job; false = skipped / failed (counted)
-    bool recordTexture(Job& job, ComPtr<ID3D12Resource>& texture, ComPtr<ID3D12Resource>& upload, uint64_t& bytes) {
-      // Our HD texture in its place, at the DXVK fork's size limit. shortcut: read on this thread, so the copies behind it
-      // wait for the disk; a thread of its own if draws give up waiting (see "gave up" in the log)
-      if (!engineDir().empty()) {
-        if (auto hd = texturePackLoad(job.data, engineDir() + L"..\\nier_textures\\", 2048u); !hd.empty()) {
-          job.data = std::move(hd);
-          g_hdTextures.fetch_add(1, std::memory_order_relaxed);
-        }
+    // Upload memory of the current batch: making a buffer per job took longer than the copies. What does not fit gets its own
+    constexpr uint64_t     StageBytes = 64ull << 20;
+    ComPtr<ID3D12Resource> g_stage;          // worker thread only, like the next two
+    uint8_t*               g_stageCpu = nullptr;
+    uint64_t               g_stageUsed = 0;  // back to 0 each batch: the one before it has left the GPU
+
+    uint8_t* stage(uint64_t bytes, ComPtr<ID3D12Resource>& upload, uint64_t& offset) {
+      D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_UPLOAD };
+      void* p = nullptr;
+      auto make = [&](uint64_t size, ComPtr<ID3D12Resource>& out) {
+        D3D12_RESOURCE_DESC bd = bufferDesc(size);
+        return SUCCEEDED(g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ,
+          nullptr, IID_PPV_ARGS(&out))) && SUCCEEDED(out->Map(0, nullptr, &p));
+      };
+
+      if (!g_stageCpu && make(StageBytes, g_stage))
+        g_stageCpu = static_cast<uint8_t*>(p);
+
+      if (g_stageCpu && bytes <= StageBytes - g_stageUsed) {
+        offset = g_stageUsed;
+        g_stageUsed = std::min(StageBytes, (offset + bytes + 511u) & ~uint64_t(511u));   // texture data starts at 512s
+        upload = g_stage;
+        return g_stageCpu + offset;
       }
 
+      offset = 0;
+      return make(bytes, upload) ? static_cast<uint8_t*>(p) : nullptr;
+    }
+
+    // Records the copy of one texture job; false = skipped / failed (counted)
+    bool recordTexture(Job& job, ComPtr<ID3D12Resource>& texture, ComPtr<ID3D12Resource>& upload, uint64_t& bytes) {
       DdsInfo info;
 
       if (!parseDds(job.data, info)) {
@@ -405,19 +427,15 @@ namespace nier {
       g_device->GetCopyableFootprints(&rd, 0, subresources, 0, fp.data(), rowCount.data(), rowSize.data(), &uploadBytes);
 
       D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_DEFAULT };
-      D3D12_HEAP_PROPERTIES upHeap = { D3D12_HEAP_TYPE_UPLOAD };
-      D3D12_RESOURCE_DESC bd = bufferDesc(uploadBytes);
+      uint8_t* mapped = nullptr;
+      uint64_t start = 0;
 
       if (FAILED(g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON,
             nullptr, IID_PPV_ARGS(&texture)))
-       || FAILED(g_device->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ,
-            nullptr, IID_PPV_ARGS(&upload)))) {
+       || !(mapped = stage(uploadBytes, upload, start))) {
         g_count[KindTexture].failed.fetch_add(1, std::memory_order_relaxed);
         return false;
       }
-
-      uint8_t* mapped = nullptr;
-      upload->Map(0, nullptr, reinterpret_cast<void**>(&mapped));
 
       // DDS order: face 0 mips 0..n, face 1 mips 0..n, ...
       size_t src = info.dataOffset;
@@ -441,8 +459,6 @@ namespace nier {
         }
       }
 
-      upload->Unmap(0, nullptr);
-
       if (!ok) {
         g_count[KindTexture].failed.fetch_add(1, std::memory_order_relaxed);
         return false;
@@ -453,6 +469,7 @@ namespace nier {
         dst.SubresourceIndex = sub;
         D3D12_TEXTURE_COPY_LOCATION from = { upload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
         from.PlacedFootprint = fp[sub];
+        from.PlacedFootprint.Offset += start;
         g_list->CopyTextureRegion(&dst, 0, 0, 0, &from, nullptr);
       }
 
@@ -464,24 +481,20 @@ namespace nier {
     bool recordBuffer(Job& job, ComPtr<ID3D12Resource>& buffer, ComPtr<ID3D12Resource>& upload, uint64_t& bytes) {
       uint64_t size = (uint64_t(job.data.size()) + 255u) & ~uint64_t(255u);
       D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_DEFAULT };
-      D3D12_HEAP_PROPERTIES upHeap = { D3D12_HEAP_TYPE_UPLOAD };
       D3D12_RESOURCE_DESC bd = bufferDesc(size);
+      uint8_t* mapped = nullptr;
+      uint64_t start = 0;
 
       if (job.data.empty()
        || FAILED(g_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON,
             nullptr, IID_PPV_ARGS(&buffer)))
-       || FAILED(g_device->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ,
-            nullptr, IID_PPV_ARGS(&upload)))) {
+       || !(mapped = stage(size, upload, start))) {
         g_count[KindBuffer].failed.fetch_add(1, std::memory_order_relaxed);
         return false;
       }
 
-      uint8_t* mapped = nullptr;
-      upload->Map(0, nullptr, reinterpret_cast<void**>(&mapped));
       std::memcpy(mapped, job.data.data(), job.data.size());
-      upload->Unmap(0, nullptr);
-
-      g_list->CopyBufferRegion(buffer.Get(), 0, upload.Get(), 0, job.data.size());
+      g_list->CopyBufferRegion(buffer.Get(), 0, upload.Get(), start, job.data.size());
       bytes = g_device->GetResourceAllocationInfo(0, 1, &bd).SizeInBytes;
       return true;
     }
@@ -497,7 +510,7 @@ namespace nier {
       g_count[kind].mirrored.fetch_add(1, std::memory_order_relaxed);
     }
 
-    // Uploads a batch: one upload buffer per job, one copy command list, one fence wait
+    // Uploads a batch: one copy command list, one fence wait
     void uploadBatch(std::vector<Job>& batch) {
       struct Made { Kind kind; const void* key; uint64_t ticket; Mirror mirror; };
       std::vector<ComPtr<ID3D12Resource>> uploads;
@@ -505,6 +518,7 @@ namespace nier {
 
       g_allocator->Reset();
       g_list->Reset(g_allocator.Get(), nullptr);
+      g_stageUsed = 0;
 
       for (auto& job : batch) {
         ComPtr<ID3D12Resource> resource, upload;
@@ -546,8 +560,15 @@ namespace nier {
           keepMirror(m.kind, m.key, std::move(m.mirror));
       }
 
-      g_doneTicket = batch.back().ticket;
+      for (auto& job : batch) {
+        g_doneTicket = std::max(g_doneTicket, job.ticket);        // an HD job comes back with its old ticket
+
+        if (job.kind == KindTexture && !job.hd && !engineDir().empty())
+          g_hdJobs.push_back(std::move(job));
+      }
+
       g_landed.notify_all();
+      g_hdWake.notify_one();
     }
 
     // Why a PSO failed, from the shaders' signatures: VS inputs the layout lacks, PS inputs no VS output matches
@@ -780,6 +801,37 @@ namespace nier {
       }
     }
 
+    // Our HD texture in place of the game's, at the DXVK fork's size limit. A thread of its own: the disk is slow, and
+    // until it answers the game's own texture is drawn
+    void hdWorker() {
+      const std::wstring dir = engineDir() + L"..\\nier_textures\\";
+      std::unique_lock lock(g_lock);
+
+      for (;;) {
+        g_hdWake.wait(lock, [] { return !g_hdJobs.empty(); });
+        Job job = std::move(g_hdJobs.front());
+        g_hdJobs.pop_front();
+        auto live = g_live[KindTexture].find(job.key);
+
+        if (live == g_live[KindTexture].end() || live->second != job.ticket)
+          continue;                          // released meanwhile
+
+        lock.unlock();
+        job.data = texturePackLoad(job.data, dir, 2048u);
+        job.hd = true;
+        lock.lock();
+        live = g_live[KindTexture].find(job.key);
+
+        if (job.data.empty() || live == g_live[KindTexture].end() || live->second != job.ticket)
+          continue;
+
+        g_hdTextures.fetch_add(1, std::memory_order_relaxed);
+        g_queuedBytes.fetch_add(job.data.size(), std::memory_order_relaxed);
+        g_jobs.push_back(std::move(job));
+        g_wake.notify_one();
+      }
+    }
+
     void worker() {
       if (!createDevice()) {
         log("dx12: device creation FAILED, mirroring disabled");
@@ -796,6 +848,8 @@ namespace nier {
 
       if (g_rootSignature)
         std::thread(pipelineWorker).detach();
+
+      std::thread(hdWorker).detach();
 
       for (;;) {
         std::vector<Job> batch;

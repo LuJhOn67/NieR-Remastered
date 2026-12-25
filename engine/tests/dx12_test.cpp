@@ -12,7 +12,10 @@
 #include <vector>
 
 #include "../src/bindings.h"
+#include "../src/dds.h"
 #include "../src/dx12.h"
+#include "../src/log.h"
+#include "../src/texpack.h"
 
 using namespace nier;
 using Microsoft::WRL::ComPtr;
@@ -24,7 +27,66 @@ static std::shared_ptr<const std::vector<uint8_t>> shader(const char* code, cons
   return std::make_shared<const std::vector<uint8_t>>(p, p + blob->GetBufferSize());
 }
 
+// The first bytes of a copy, read back from the GPU
+static std::vector<uint8_t> readBack(ID3D12Resource* from, uint32_t bytes) {
+  auto device = dx12Device();
+  ComPtr<ID3D12CommandQueue> queue;
+  ComPtr<ID3D12CommandAllocator> allocator;
+  ComPtr<ID3D12GraphicsCommandList> list;
+  ComPtr<ID3D12Fence> fence;
+  ComPtr<ID3D12Resource> back;
+  D3D12_COMMAND_QUEUE_DESC qd = { };
+  D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_READBACK };
+  D3D12_RESOURCE_DESC rd = from->GetDesc(), bd = { D3D12_RESOURCE_DIMENSION_BUFFER, 0u, 1u << 20, 1u, 1u, 1u, DXGI_FORMAT_UNKNOWN,
+    { 1u, 0u }, D3D12_TEXTURE_LAYOUT_ROW_MAJOR };
+  assert(SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))));
+  assert(SUCCEEDED(device->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(&allocator))));
+  assert(SUCCEEDED(device->CreateCommandList(0, qd.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&list))));
+  assert(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
+  assert(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&back))));
+
+  if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+    list->CopyBufferRegion(back.Get(), 0, from, 0, bytes);
+  } else {
+    D3D12_TEXTURE_COPY_LOCATION dst = { back.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT }, src = { from, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
+    device->GetCopyableFootprints(&rd, 0, 1, 0, &dst.PlacedFootprint, nullptr, nullptr, nullptr);
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+  }
+
+  list->Close();
+  ID3D12CommandList* lists[] = { list.Get() };
+  queue->ExecuteCommandLists(1, lists);
+  queue->Signal(fence.Get(), 1);
+  fence->SetEventOnCompletion(1, nullptr);                   // no event: returns once it is done
+  uint8_t* p = nullptr;
+  assert(SUCCEEDED(back->Map(0, nullptr, reinterpret_cast<void**>(&p))));
+  return { p, p + bytes };
+}
+
+// A game texture: DXT5, one mip, every byte `fill`
+static std::vector<uint8_t> gameTexture(uint32_t size, uint8_t fill) {
+  std::vector<uint8_t> d(128u + size * size, fill);
+  auto head = ddsHeader(DXGI_FORMAT_BC3_UNORM, size, size, 1u, 0u);
+  std::memcpy(d.data(), head.data(), 128u);
+  std::memcpy(&d[84], "DXT5", 4);
+  return d;
+}
+
 int main() {
+  // Our pack holds a 256 texture for the 128 one filled with 3
+  wchar_t temp[MAX_PATH];
+  ::GetTempPathW(MAX_PATH, temp);
+  const std::wstring root = std::wstring(temp) + L"nier_dx12_test\\", pack = root + L"nier_textures\\";
+  ::CreateDirectoryW(root.c_str(), nullptr);
+  ::CreateDirectoryW(pack.c_str(), nullptr);
+  logInit(root);
+  auto small3 = gameTexture(128u, 3u);
+  wchar_t name[24];
+  swprintf(name, 24, L"%016llx.dds", static_cast<unsigned long long>(textureKey(&small3[128], small3.size() - 128u, 128u, 128u)));
+  auto ours = ddsHeader(DXGI_FORMAT_BC7_UNORM, 256u, 256u, 1u, 256u * 256u);
+  std::memset(&ours[148], 42, 256u * 256u);
+  std::ofstream(pack + name, std::ios::binary).write(reinterpret_cast<const char*>(ours.data()), std::streamsize(ours.size()));
+
   static int keys[400];
   std::vector<uint8_t> data(1u << 20, 7u);
   DxCopy copy;
@@ -42,6 +104,48 @@ int main() {
     dx12MirrorBuffer(&keys[i], data.data(), uint32_t(data.size()));
     assert(dx12FindCopy(BindKind::StaticBuffer, &keys[i], copy) == DxFind::Ok && copy.resource);
     dx12ReleaseBuffer(&keys[i]);
+  }
+
+  // Copies made together keep their own bytes, also one too big for the shared upload memory
+  {
+    static int k[60];
+    std::vector<uint8_t> big(65u << 20, 200u);
+    dx12FrameEnd();
+    for (int i = 0; i < 60; i++) {
+      if (i % 2) {
+        auto t = gameTexture(256u, uint8_t(100 + i));
+        dx12MirrorTexture(&k[i], t.data(), uint32_t(t.size()), false);
+      } else {
+        std::vector<uint8_t> b(size_t(1000 + 77 * i), uint8_t(100 + i));
+        dx12MirrorBuffer(&k[i], b.data(), uint32_t(b.size()));
+      }
+    }
+    dx12MirrorBuffer(&keys[2], big.data(), uint32_t(big.size()));
+    for (int i = 0; i < 200 && dx12FindCopy(BindKind::StaticBuffer, &keys[2], copy) != DxFind::Ok; i++)
+      dx12FrameEnd();
+    assert(readBack(copy.resource.Get(), 1000u) == std::vector<uint8_t>(1000u, 200u));
+    for (int i = 0; i < 60; i++) {
+      assert(dx12FindCopy(i % 2 ? BindKind::Texture : BindKind::StaticBuffer, &k[i], copy) == DxFind::Ok);
+      assert(readBack(copy.resource.Get(), 1000u) == std::vector<uint8_t>(1000u, uint8_t(100 + i)));
+    }
+    dx12ReleaseBuffer(&keys[2]);
+  }
+
+  // The game's texture is there at once, ours takes its place after it; a released one does not come back
+  {
+    auto width = [&](const void* key) { return dx12FindCopy(BindKind::Texture, key, copy) == DxFind::Ok ? copy.resource->GetDesc().Width : 0u; };
+    dx12FrameEnd();
+    dx12MirrorTexture(&keys[3], small3.data(), uint32_t(small3.size()), false);
+    assert(width(&keys[3]) != 0u);
+    dx12MirrorTexture(&keys[4], small3.data(), uint32_t(small3.size()), false);
+    dx12ReleaseTexture(&keys[4]);
+    for (int i = 0; i < 300 && width(&keys[3]) != 256u; i++)
+      Sleep(10);
+    assert(width(&keys[3]) == 256u && readBack(copy.resource.Get(), 1000u) == std::vector<uint8_t>(1000u, 42u));
+    Sleep(50);
+    assert(!width(&keys[4]));
+    dx12ReleaseTexture(&keys[3]);
+    ::DeleteFileW((pack + name).c_str());
   }
 
   // The newest contents of a changing buffer can be read back; asking for more than there is fails
