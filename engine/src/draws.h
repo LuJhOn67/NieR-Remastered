@@ -1,5 +1,8 @@
 #pragma once
 
+#include <atomic>
+
+#include "frame.h"
 #include "hooks.h"
 
 namespace nier {
@@ -19,11 +22,18 @@ namespace nier {
     static constexpr uint32_t Grace = 8u;
     uint64_t last = 0;
     uint32_t still = Grace;
+    std::atomic<bool> off = false;
 
-    bool leaveOut(bool wanted, uint64_t shown) {
+    // Once a frame
+    void step(bool wanted, uint64_t shown) {
       still = shown != last ? 0u : still < Grace ? still + 1u : Grace;
       last = shown;
-      return wanted && still < Grace;
+      off = wanted && still < Grace;
+    }
+
+    // Any thread, each draw. After a GPU hang or a lost device no frame of ours comes to step any more
+    bool leftOut() const {
+      return off.load(std::memory_order_relaxed) && !frameStopped();
     }
   };
 

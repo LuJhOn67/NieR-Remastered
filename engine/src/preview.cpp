@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <thread>
+#include <utility>
 
 #include "log.h"
 
@@ -17,7 +18,7 @@ namespace nier {
 
     constexpr UINT Images = 3u;
 
-    std::atomic<bool>       g_on, g_failed, g_ready;
+    std::atomic<bool>       g_on, g_failed, g_ready, g_visible;
     std::atomic<HWND>       g_game{ nullptr };
     std::atomic<uint64_t>   g_shown, g_other;
     bool                    g_started = false, g_copied = false;   // under frameList()'s lock
@@ -72,6 +73,7 @@ namespace nier {
 
       if (!previewOn() || !shown || ::GetTickCount64() - moved > 1000u || pid != ::GetCurrentProcessId() || game == window
        || !::GetClientRect(game, &r) || r.right <= 0 || r.bottom <= 0) {
+        g_visible = false;
         ::ShowWindow(window, SW_HIDE);
         return;
       }
@@ -80,6 +82,7 @@ namespace nier {
       ::MapWindowPoints(game, nullptr, reinterpret_cast<POINT*>(&r), 2);
       ::SetWindowPos(window, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS
         | (::IsWindowVisible(window) ? SWP_NOZORDER : 0u));   // on top once: overlays of other programs may go above it
+      g_visible = true;
     }
 
     LRESULT CALLBACK windowProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
@@ -195,11 +198,10 @@ namespace nier {
   }
 
 
-  void previewPresent() {
-    if (!g_copied)
+  void previewPresent(bool ran) {
+    if (!std::exchange(g_copied, false) || !ran)
       return;
 
-    g_copied = false;
     HRESULT hr = g_chain->Present(0, 0);
 
     if (SUCCEEDED(hr)) {
@@ -225,6 +227,11 @@ namespace nier {
 
   uint64_t previewShown() {
     return g_shown.load();
+  }
+
+
+  bool previewVisible() {
+    return g_visible.load(std::memory_order_relaxed);
   }
 
 }

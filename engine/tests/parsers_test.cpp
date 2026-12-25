@@ -72,17 +72,18 @@ int main() {
   // The game's draws are left out only while our picture keeps coming, and come back when it stops
   {
     nier::GameDraws d;
-    assert(!d.leaveOut(true, 0));                 // nothing shown yet
-    assert(d.leaveOut(true, 1));
-    assert(!d.leaveOut(false, 2));                // not wanted
-    assert(d.leaveOut(true, 3));
+    auto off = [&](bool wanted, uint64_t shown) { d.step(wanted, shown); return d.leftOut(); };
+    assert(!off(true, 0));                        // nothing shown yet
+    assert(off(true, 1));
+    assert(!off(false, 2));                       // not wanted
+    assert(off(true, 3));
 
     for (uint32_t i = 1; i < nier::GameDraws::Grace; i++)
-      assert(d.leaveOut(true, 3));
+      assert(off(true, 3));
 
-    assert(!d.leaveOut(true, 3));
-    assert(!d.leaveOut(true, 3));
-    assert(d.leaveOut(true, 4));
+    assert(!off(true, 3));
+    assert(!off(true, 3));
+    assert(off(true, 4));
   }
 
   // A hook on Windows' own D3D11 stays: the runtime writes its function back into the slot, at Flush and on each call
@@ -507,6 +508,8 @@ int main() {
       frameNext(device.Get(), nullptr, frame++);
     }
     assert(previewShown() == 21 && device->GetDeviceRemovedReason() == S_OK);
+    Sleep(300);
+    assert(!previewVisible());                      // pictures keep coming, but another program has the focus
     HWND w = FindWindowW(L"NierEnginePreview", L"NieR DX12");
     assert(w && GetWindow(w, GW_OWNER) && w != GetForegroundWindow());   // scripts and the game's focus are left alone
     previewSet(false);
@@ -538,7 +541,8 @@ int main() {
   testTables(device.Get(), warp.Get());
   testShaders();
 
-  // A frame with a command DX12 refuses (rows of a multisampled target) is left out: the device and later frames live on
+  // A frame with a command DX12 refuses (rows of a multisampled target) is left out: the device and later frames live on,
+  // and its picture does not count as shown
   {
     Microsoft::WRL::ComPtr<ID3D12Resource> ms, buffer;
     D3D12_HEAP_PROPERTIES gpu = { D3D12_HEAP_TYPE_DEFAULT }, back = { D3D12_HEAP_TYPE_READBACK };
@@ -550,9 +554,32 @@ int main() {
     D3D12_TEXTURE_COPY_LOCATION dst = { buffer.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT }, src = { ms.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
     dst.PlacedFootprint.Footprint = { hdr, 64u, 1u, 1u, 256u };
     D3D12_BOX row = { 0u, 32u, 0u, 64u, 33u, 1u };
+    Microsoft::WRL::ComPtr<ID3D12Resource> picture;
+    D3D12_RESOURCE_DESC pd = { D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 64, 64, 1, 1, DXGI_FORMAT_R8G8B8A8_TYPELESS, { 1, 0 } };
+    assert(SUCCEEDED(device->CreateCommittedResource(&gpu, D3D12_HEAP_FLAG_NONE, &pd, D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr, IID_PPV_ARGS(&picture))));
+    auto copy = [&] { auto open = frameList(); return previewCopy(open.list, open.queue, picture.Get()); };
+    const uint64_t shown = previewShown();
+    previewSet(true);
+    assert(copy());
     frameList().list->CopyTextureRegion(&dst, 0, 0, 0, &src, &row);
+    frameNext(device.Get(), nullptr, 8);
+    assert(previewShown() == shown && copy());
+    frameNext(device.Get(), nullptr, 9);
+    assert(previewShown() == shown + 1u);
+    previewSet(false);
+    {
+      auto open = frameList();
+      frameNote({ 1u, 0u, 3u, 1u });                // the hang marks go on the new list too
+    }
+    const uint64_t noted = frameFence();
+    frameNext(device.Get(), nullptr, 10);
 
-    for (uint32_t f = 8; f < 16u; f++) {
+    for (int i = 0; i < 200 && !frameDone(noted); i++)
+      Sleep(10);
+
+    assert(frameMarks(0, finished, started) && finished == 1u && started == 1u);
+
+    for (uint32_t f = 11; f < 16u; f++) {
       frameNext(device.Get(), nullptr, f);
       assert(frameList().list);
     }
@@ -563,12 +590,16 @@ int main() {
   // A removed device: the hang report runs through (no log file here), a healthy queue does not count as stopped
   Microsoft::WRL::ComPtr<ID3D12Device5> device5;
   assert(!frameStopped() && SUCCEEDED(device.As(&device5)));
+  nier::GameDraws draws;
+  draws.step(true, 1u);
+  assert(draws.leftOut());
   device5->RemoveDevice();
   assert(FAILED(device->GetDeviceRemovedReason()));
   frameLogHang(device.Get(), { { 1u, 0u, 3u, 1u } }, 0u);
   frameNext(device.Get(), nullptr, 16);
   frameNext(device.Get(), nullptr, 17);
   assert(frameStopped() && !frameList().list);    // noticed, though every fence of a removed device counts as passed
+  assert(!draws.leftOut());                       // the game draws again, without another step
   Sleep(200);                                     // its hang report, on a thread of its own
 
   std::puts("parsers_test: all checks passed");

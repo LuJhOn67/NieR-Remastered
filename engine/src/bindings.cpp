@@ -125,7 +125,7 @@ namespace nier {
     uint64_t               g_contFrames = 0;
     bool                   g_compared = false;         // drawing every frame: this frame's pictures are compared (it was asked for)
     std::atomic<bool>      g_noDraw;                   // nier_engine\nodraw exists: the game's own draws are not wanted
-    std::atomic<bool>      g_gameDrawsOff;             // and are left out now
+    GameDraws              g_gameDraws;
     std::atomic<bool>      g_continuous;               // nier_engine\continuous exists: a census on every frame, compared only when asked
     uint64_t               g_censusFrame = ~0ull;      // frame being checked
     bool                   g_armed = false;
@@ -748,15 +748,14 @@ namespace nier {
 
     if (!continuous) {
       g_compared = false;
-      g_gameDrawsOff = false;
+      g_gameDraws.off = false;
       return false;
     }
 
     drawPathCompare(g_compared = asked);
 
     // A compared frame needs the game's picture too
-    static GameDraws gameDraws;
-    g_gameDrawsOff = gameDraws.leaveOut(g_noDraw.load(std::memory_order_relaxed) && previewOn() && !asked, previewShown());
+    g_gameDraws.step(g_noDraw.load(std::memory_order_relaxed) && previewVisible() && !asked, previewShown());
 
     // Our list of the new frame is opened first: that waits for the GPU to be done with the heap part taken next
     dynamicNoteFrame();
@@ -781,7 +780,7 @@ namespace nier {
 
 
   bool bindGameDrawsOff() {
-    return g_gameDrawsOff.load(std::memory_order_relaxed) && !frameStopped();
+    return g_gameDraws.leftOut();
   }
 
 

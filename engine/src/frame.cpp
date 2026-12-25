@@ -228,14 +228,16 @@ namespace nier {
     void submit() {
       // A refused command shows here; running the list anyway removes the device. Left out, every resource is still in the
       // state the next list expects: a list ends with them as it found them
-      if (HRESULT hr = g_list->Close(); SUCCEEDED(hr)) {
+      HRESULT hr = g_list->Close();
+
+      if (SUCCEEDED(hr)) {
         ID3D12CommandList* lists[] = { g_list.Get() };
         g_queue->ExecuteCommandLists(1, lists);
       } else if (g_refused++ < 8u) {
         log("dx12 frame: commands REFUSED %08X, frame of %zu draws and dispatches left out", uint32_t(hr), g_slots[g_slot].notes.size());
       }
 
-      previewPresent();
+      previewPresent(SUCCEEDED(hr));
       g_queue->Signal(g_fence.Get(), ++g_fenceValue);
 
       Slot& s = g_slots[g_slot];
@@ -344,7 +346,14 @@ namespace nier {
     ::QueryPerformanceCounter(&p4);
     g_parts[3].store(ticksMs(p4.QuadPart - p3.QuadPart), std::memory_order_relaxed);
     s.allocator->Reset();
-    g_list->Reset(s.allocator.Get(), nullptr);
+
+    // After a refused Close the list never resets again: a new one. If that fails too, this frame has no list
+    if (!g_list || FAILED(g_list->Reset(s.allocator.Get(), nullptr))) {
+      if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, s.allocator.Get(), nullptr, IID_PPV_ARGS(&g_list))))
+        return;
+
+      g_list.As(&g_list2);                        // the hang marks go on it
+    }
 
     if (root)
       g_list->SetGraphicsRootSignature(root);

@@ -13,9 +13,10 @@ namespace nier {
   // frameList()'s lock held: copies `picture` (in COPY_SOURCE state) to the window's next image. False if the window is not
   // ready yet, or the picture has another size or format than the window's
   bool previewCopy(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, ID3D12Resource* picture);
-  // Right after a list went to the queue: shows the image if that list has a previewCopy
-  void previewPresent();
+  // Once a list is done with: shows the image if that list has a previewCopy and `ran` (went to the queue)
+  void previewPresent(bool ran);
   void previewReport(uint32_t seconds);
   uint64_t previewShown();
+  bool previewVisible();   // the window covers the game's now; hidden, it still takes pictures
 
 }
