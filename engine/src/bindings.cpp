@@ -47,8 +47,39 @@ namespace nier {
       BindKind    kind;
     };
 
-    // Recursive: a release watcher can run inside a D3D11 call made while the census holds the lock
-    std::recursive_mutex                                      g_lock;
+    // Keys of destroyed objects, not forgotten yet. D3D11 runs the release watchers under its own lock, and we call D3D11
+    // with g_lock held: a watcher that waited for g_lock froze the game. So it only leaves the key here
+    std::mutex                                                g_goneLock;
+    std::vector<const void*>                                  g_gone;
+    std::atomic<bool>                                         g_anyGone;
+    void forgetGone();
+
+    // Whoever takes it first forgets the destroyed objects, so an address used again never finds the old one. Recursive:
+    // the draw path looks objects up (bindFind) with the lock held
+    class BindingsLock {
+    public:
+      void lock() { m_mutex.lock(); entered(); }
+      void unlock() { m_depth--; m_mutex.unlock(); }
+
+      bool try_lock() {
+        if (!m_mutex.try_lock())
+          return false;
+
+        entered();
+        return true;
+      }
+
+    private:
+      std::recursive_mutex m_mutex;
+      uint32_t             m_depth = 0;
+
+      void entered() {
+        if (!m_depth++ && g_anyGone.load(std::memory_order_acquire))
+          forgetGone();
+      }
+    };
+
+    BindingsLock                                              g_lock;
     constexpr GUID BindWatchId = { 0x91d40c6a, 0x5f2e, 0x47b3, { 0x8c, 0x0d, 0x6a, 0xe1, 0x24, 0x9b, 0x3f, 0x70 } };
     std::unordered_map<const void*, Entry>                    g_objects;   // D3D11 object -> DX12 copy
     std::unordered_multimap<const void*, const void*>         g_byKey;     // key -> D3D11 objects
@@ -109,6 +140,31 @@ namespace nier {
 
     const char* const KindName[size_t(BindKind::Count)] = { "texture", "static", "immutable CB", "dynamic CB (ring)",
       "dynamic VB/IB", "structured (ring)", "GPU resource", "texture outside the hooks" };
+
+    // g_lock held
+    void forgetGone() {
+      std::vector<const void*> gone;
+      {
+        std::lock_guard lock(g_goneLock);
+        gone.swap(g_gone);
+        g_anyGone = false;
+      }
+
+      for (auto key : gone) {
+        auto range = g_byKey.equal_range(key);
+
+        for (auto it = range.first; it != range.second; ++it) {
+          auto obj = g_objects.find(it->second);
+
+          if (obj != g_objects.end() && obj->second.key == key)
+            g_objects.erase(obj);
+        }
+
+        g_byKey.erase(range.first, range.second);
+      }
+
+      g_copyVersion++;
+    }
 
     // g_lock held
     void enroll(const void* obj, const void* key, BindKind kind) {
@@ -655,18 +711,9 @@ namespace nier {
 
 
   void bindUnregisterKey(const void* key) {
-    std::lock_guard lock(g_lock);
-    auto range = g_byKey.equal_range(key);
-
-    for (auto it = range.first; it != range.second; ++it) {
-      auto obj = g_objects.find(it->second);
-
-      if (obj != g_objects.end() && obj->second.key == key)
-        g_objects.erase(obj);
-    }
-
-    g_byKey.erase(range.first, range.second);
-    g_copyVersion++;
+    std::lock_guard lock(g_goneLock);
+    g_gone.push_back(key);
+    g_anyGone.store(true, std::memory_order_release);
   }
 
 

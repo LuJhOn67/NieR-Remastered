@@ -8,7 +8,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #include "../src/bindings.h"
@@ -100,7 +102,50 @@ static void testTargetHook() {
   assert(g_gameCalls == 1 && drawStateVersion() != before);
 }
 
+// D3D11 destroys an object under its own lock while another thread, holding the bindings lock, waits for D3D11: the
+// destruction must not wait for the bindings (the game froze like this, 2026-12-25). The made-up resource is that D3D11
+// call: it returns only after the destruction on the other thread went through.
+static const char g_gone = 0, g_goneView = 0;
+
+struct BusyResource final : ID3D11Resource {
+  bool passed = false;
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
+  ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+  ULONG STDMETHODCALLTYPE Release() override { return 1; }
+  void STDMETHODCALLTYPE GetDevice(ID3D11Device** out) override { *out = nullptr; }
+  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override { return E_FAIL; }
+  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return E_FAIL; }
+  void STDMETHODCALLTYPE GetType(D3D11_RESOURCE_DIMENSION* out) override { *out = D3D11_RESOURCE_DIMENSION_UNKNOWN; }
+  void STDMETHODCALLTYPE SetEvictionPriority(UINT) override { }
+  UINT STDMETHODCALLTYPE GetEvictionPriority() override { return 0; }
+
+  HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override {
+    std::promise<void> done;
+    auto landed = done.get_future();
+    std::thread([done = std::move(done)]() mutable { bindUnregisterKey(&g_gone); done.set_value(); }).detach();
+    passed = landed.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    return E_FAIL;
+  }
+};
+
+static void testReleaseDuringCall() {
+  const void* key = nullptr;
+  BindKind kind;
+  bindRegister(&g_goneView, &g_gone, BindKind::Texture);
+  assert(bindFind(&g_goneView, key, kind) && key == &g_gone);
+  BusyResource busy;
+  bindRegisterBuffer(&busy, nullptr);
+  assert(busy.passed);
+  assert(!bindFind(&g_goneView, key, kind));      // and it is forgotten before anyone looks again
+  bindRegister(&g_goneView, &g_gone, BindKind::Texture);
+  assert(bindFind(&g_goneView, key, kind));       // a new object at the same address is not hit by the old release
+  bindUnregisterKey(&g_gone);
+  assert(!bindFind(&g_goneView, key, kind));
+}
+
 int main() {
+  testReleaseDuringCall();
   testTargetHook();
 
   // Our pack holds a 256 texture for the 128 one filled with 3
