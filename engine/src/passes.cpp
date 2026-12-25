@@ -146,7 +146,7 @@ namespace nier {
     void** targets = context.vtable.slots + TargetsSlot;
 
     if (::VirtualProtect(targets, sizeof(void*), PAGE_READWRITE, &old)) {
-      g_targetsOriginal = reinterpret_cast<TargetsFn>(context.original[TargetsSlot]);
+      g_targetsOriginal = reinterpret_cast<TargetsFn>(*targets);   // the counting thunk, not the game's function: fixedstate.cpp watches the count
       *targets = reinterpret_cast<void*>(&targetsHook);
       ::VirtualProtect(targets, sizeof(void*), old, &old);
     }

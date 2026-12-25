@@ -14,7 +14,10 @@
 #include "../src/bindings.h"
 #include "../src/dds.h"
 #include "../src/dx12.h"
+#include "../src/fixedstate.h"
+#include "../src/hooks.h"
 #include "../src/log.h"
+#include "../src/passes.h"
 #include "../src/texpack.h"
 
 using namespace nier;
@@ -72,7 +75,34 @@ static std::vector<uint8_t> gameTexture(uint32_t size, uint8_t fill) {
   return d;
 }
 
+static int g_gameCalls;
+static uint64_t gameTargets(void*, void*, void*) { g_gameCalls++; return 7u; }
+
+// Hw classes made up of one function: a change of render targets (vf16) through our hooks reaches the game's function, and
+// the draw state kept from the last draw is no longer good
+static void testTargetHook() {
+  static void* slots[2][54];
+  static HookedClass device, context;
+
+  for (int i = 0; i < 2; i++) {
+    std::fill(std::begin(slots[i]), std::end(slots[i]), reinterpret_cast<void*>(&gameTargets));
+    HookedClass& c = i ? context : device;
+    c.label = "test";
+    c.vtable.slots = slots[i];
+    c.vtable.count = 54u;
+    assert(hookClass(c));
+  }
+
+  hookFixedState(context);
+  hookPasses(context, device);
+  const uint64_t before = drawStateVersion();
+  assert(reinterpret_cast<decltype(&gameTargets)>(slots[1][16])(nullptr, nullptr, nullptr) == 7u);
+  assert(g_gameCalls == 1 && drawStateVersion() != before);
+}
+
 int main() {
+  testTargetHook();
+
   // Our pack holds a 256 texture for the 128 one filled with 3
   wchar_t temp[MAX_PATH];
   ::GetTempPathW(MAX_PATH, temp);
