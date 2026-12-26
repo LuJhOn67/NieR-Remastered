@@ -9,11 +9,12 @@ You are helping on a team project. Answer your user in their language (Arabic is
 - Repo: https://github.com/LuJhOn67/NieR-Remastered (`git clone` it; submodules are only needed for the old DXVK fork, not for your work).
 - `engine/` builds `dinput8.dll`, a DirectX 12 renderer that loads into NieR:Automata, finds the game's own D3D11 rendering classes through RTTI, and records the same frame on DX12. Vulkan comes later as a second backend of the same engine, switchable by the user.
 - `dxvk-nier/` is no longer being worked on. Do not change it.
-- The engine draws most of the frame on DX12 behind a test switch. Visual bugs are still open (MSAA not confirmed, "vertex explosions", texture flicker). The game still runs its own D3D11 work alongside.
+- The engine draws most of the frame on DX12 behind a test switch. Visual bugs are still open ("vertex explosions", texture flicker). The game still runs its own D3D11 work alongside.
+- The game asks how many pixels of something passed the depth test (occlusion queries). With its own draws left out (`nodraw`) the engine now answers from DX12. Confirmed on one computer: an 8 minute round with `nodraw` on looked normal.
 
 ## Base and branches
 
-- `git fetch` and start from the latest `origin/main`. On 2026-12-26 it had all the engine code that is in the test zip (commit `cee68e3`).
+- `git fetch` and start from the latest `origin/main`. On 2026-12-26 it has the engine code of the test zip (commit `cee68e3`) plus the occlusion query answers, which the zip does not have.
 - Work on your own branch and open a pull request. Never push to `main`.
 
 ## Build and test (no game needed)
@@ -59,6 +60,7 @@ You cannot test the DirectX 12 engine. You can still help:
 | `drawpath`, `draws`, `passes`, `fixedstate` | Record draws, clears, copies and dispatches |
 | `frame` | Our graphics queue, one command list per frame, fences, hang report |
 | `preview` | The window that shows our DX12 picture |
+| `occlusion` | The game's occlusion queries: counted on our draws, compared with D3D11's, answered from DX12 under `nodraw` |
 | `texpack`, `dds` | HD texture replacement and DDS reading |
 | `log` | `nier_engine\engine.log` |
 
@@ -84,7 +86,7 @@ You cannot test the DirectX 12 engine. You can still help:
 A second computer finds bugs much faster. Your user plays; you set the switches, read the log and write the report.
 
 **Setup**
-1. Your user needs their own copy of NieR:Automata on PC (tested on the October 2026 update only) and the test zip from the owner. The zip was built from engine commit `cee68e3`.
+1. Your user needs their own copy of NieR:Automata on PC (tested on the October 2026 update only) and the test zip from the owner. The zip was built from engine commit `cee68e3`. For rounds with `nodraw`, use a `dinput8.dll` built from `main` (or ask the owner for a newer zip): the old one does not answer occlusion queries.
 2. Back up the saves first: `Documents\My Games\NieR_Automata`.
 3. Extract the zip into the game folder. Turn off ReShade and overlays.
 
@@ -94,17 +96,19 @@ A second computer finds bugs much faster. Your user plays; you set the switches,
 |---|---|
 | `continuous` | The engine draws every frame on DX12 (in the zip) |
 | `preview` | With `continuous`: our DX12 picture covers the game's (in the zip) |
-| `nodraw` | The game's own D3D11 draws are skipped while our picture is visible |
+| `nodraw` | The game's own D3D11 draws are skipped while our picture is visible; its occlusion queries are answered from DX12 |
 | `census` | Once: compare the game's picture with ours and log it. The engine deletes the file |
 
 If the screen goes black or the game freezes: delete `preview` and `nodraw`. If it continues, remove `dinput8.dll`.
 
 **Rounds, one at a time** (copy `nier_engine\engine.log` after each: the next start overwrites it)
 1. MSAA **off**, about 10 minutes: fights, cutscenes, menu, pause, area change. Look for "vertex explosions" (stretched shapes), flicker, black buildings or shadows.
-2. MSAA **on**, about 10 minutes: black screen? freeze? shadows and edges? (MSAA was broken before and the fix is not confirmed.)
+2. MSAA **on**, about 10 minutes: black screen? freeze? shadows and edges? (This was broken before; fixed, and confirmed on one computer.)
 3. Same spot, 2 minutes without `nodraw`, 2 minutes with it: compare frame rate and GPU load.
 
 **In the log**, search for: `STOPPED`, `REFUSED`, `GPU hang`, `FAILED`, `887A` (DirectX device errors), `skipped`, `spike:`.
+
+Lines with `occlusion queries:` come every 10 seconds. Without `nodraw`, "differ" should be small next to "compared" (about 2% on the owner's computer). With `nodraw`, "answered" should be close to "counted". Watch the sun glare: it should not show through walls or blink.
 
 **Report** as a GitHub issue: graphics card and driver, resolution, MSAA on or off, round number, what was seen and when, and the matching log lines. A `nier_engine\hang...` folder contains the game's own shaders: send it to the owner privately, **never** upload it.
 
