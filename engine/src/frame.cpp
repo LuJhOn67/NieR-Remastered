@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <tlhelp32.h>
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cwchar>
@@ -73,6 +74,39 @@ namespace nier {
     std::atomic<uint64_t> g_frames, g_waits, g_waitTicks, g_freed, g_otherThread;
     DWORD                 g_thread = 0;                  // the thread that opened the first frame
 
+    // Occlusion counts of what we record. shortcut: a ring, a count is read before 256 later ones began (the game reads
+    // its own within a few frames, about 2 a frame)
+    constexpr uint32_t       Queries = 256u;
+    ComPtr<ID3D12QueryHeap>  g_queryHeap;
+    ComPtr<ID3D12Resource>   g_queryBuffer;
+    const volatile uint64_t* g_queryCounts = nullptr;
+    uint32_t                 g_queryNext = 0;         // under g_listLock, as g_queriesOpen
+    std::vector<uint32_t>    g_queriesOpen;
+
+    void initQueries(ID3D12Device* device) {
+      D3D12_QUERY_HEAP_DESC qh = { D3D12_QUERY_HEAP_TYPE_OCCLUSION, Queries };
+      D3D12_HEAP_PROPERTIES back = { D3D12_HEAP_TYPE_READBACK };
+      D3D12_RESOURCE_DESC d = { };
+      d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+      d.Width = Queries * sizeof(uint64_t);
+      d.Height = d.DepthOrArraySize = d.MipLevels = 1;
+      d.SampleDesc.Count = 1;
+      d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+      void* counts = nullptr;
+
+      if (SUCCEEDED(device->CreateQueryHeap(&qh, IID_PPV_ARGS(&g_queryHeap)))
+       && SUCCEEDED(device->CreateCommittedResource(&back, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+            IID_PPV_ARGS(&g_queryBuffer)))
+       && SUCCEEDED(g_queryBuffer->Map(0, nullptr, &counts)))
+        g_queryCounts = static_cast<const volatile uint64_t*>(counts);
+    }
+
+    // g_listLock held, list open
+    void endQuery(uint32_t i) {
+      g_list->EndQuery(g_queryHeap.Get(), D3D12_QUERY_TYPE_OCCLUSION, i);
+      g_list->ResolveQueryData(g_queryHeap.Get(), D3D12_QUERY_TYPE_OCCLUSION, i, 1, g_queryBuffer.Get(), i * sizeof(uint64_t));
+    }
+
     bool init(ID3D12Device* device) {
       D3D12_COMMAND_QUEUE_DESC qd = { };
       qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -92,6 +126,7 @@ namespace nier {
 
       g_list->Close();
       initMarks(device);
+      initQueries(device);
       g_event = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
       return g_event != nullptr;
     }
@@ -226,6 +261,12 @@ namespace nier {
     uint32_t g_refused = 0;
 
     void submit() {
+      // A list cannot close with a query open: the game's End did not come in this frame
+      for (uint32_t i : g_queriesOpen)
+        endQuery(i);
+
+      g_queriesOpen.clear();
+
       // A refused command shows here; running the list anyway removes the device. Left out, every resource is still in the
       // state the next list expects: a list ends with them as it found them
       HRESULT hr = g_list->Close();
@@ -380,6 +421,45 @@ namespace nier {
 
     std::lock_guard lock(g_pendingLock);
     g_pending.push_back(std::move(resource));
+  }
+
+
+  int frameQueryBegin() {
+    if (!g_ready.load(std::memory_order_acquire))
+      return -1;
+
+    std::lock_guard lock(g_listLock);
+
+    if (!g_open || !g_queryCounts || g_failed.load(std::memory_order_relaxed))
+      return -1;
+
+    const uint32_t i = g_queryNext++ % Queries;
+    g_list->BeginQuery(g_queryHeap.Get(), D3D12_QUERY_TYPE_OCCLUSION, i);
+    g_queriesOpen.push_back(i);
+    return int(i);
+  }
+
+
+  bool frameQueryEnd(int index, uint64_t& fence) {
+    std::lock_guard lock(g_listLock);
+    auto it = std::find(g_queriesOpen.begin(), g_queriesOpen.end(), uint32_t(index));
+
+    if (it == g_queriesOpen.end() || !g_open)
+      return false;
+
+    endQuery(*it);
+    g_queriesOpen.erase(it);
+    fence = g_fenceValue + 1u;
+    return true;
+  }
+
+
+  bool frameQueryRead(int index, uint64_t fence, uint64_t& samples) {
+    if (!frameDone(fence))
+      return false;
+
+    samples = g_queryCounts[index];
+    return true;
   }
 
 

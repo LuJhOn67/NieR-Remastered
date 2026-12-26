@@ -1,4 +1,5 @@
 #include "dynamic.h"
+#include "occlusion.h"
 #include "slotkeep.h"
 
 #include <windows.h>
@@ -612,6 +613,7 @@ namespace nier {
   void keepContextHooks() {
     g_update.keep();
     g_resolve.keep();
+    occlusionKeep();
   }
 
 
@@ -622,6 +624,8 @@ namespace nier {
       return;
 
     std::call_once(once, [immediate] {
+      occlusionWatch(immediate, &bindDrawsEveryFrame, &bindGameDrawsOff);
+
       if (!g_resolve.install(*reinterpret_cast<void***>(immediate) + 57, reinterpret_cast<void*>(&d3dResolveHook)))
         log("dynamic: D3D11 ResolveSubresource could NOT be hooked: no picture with MSAA");
 

@@ -18,8 +18,10 @@
 #include "../src/texeldiff.h"
 #include "../src/slotkeep.h"
 #include "../src/draws.h"
+#include "../src/occlusion.h"
 
 #include <dxgi1_4.h>
+#include <d3dcompiler.h>
 
 using namespace nier;
 
@@ -540,6 +542,129 @@ int main() {
 
   testTables(device.Get(), warp.Get());
   testShaders();
+
+  // The game's occlusion query counted on our draws: its own D3D11 draws nothing here, as when they are left out
+  {
+    static bool answering = false;
+    Microsoft::WRL::ComPtr<ID3D11Device> d11;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+    assert(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &d11, nullptr, &context)));
+    occlusionWatch(context.Get(), [] { return true; }, [] { return answering; });
+    D3D11_QUERY_DESC qd = { D3D11_QUERY_OCCLUSION };
+    Microsoft::WRL::ComPtr<ID3D11Query> query;
+    assert(SUCCEEDED(d11->CreateQuery(&qd, &query)));
+
+    // 64x64 pixels, no target and no depth: every one passes
+    const char* hlsl = "float4 vs(uint i : SV_VertexID) : SV_Position { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }"
+      "void ps() { }";
+    Microsoft::WRL::ComPtr<ID3DBlob> vs, ps, blob;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
+    D3D12_ROOT_SIGNATURE_DESC empty = { };
+    assert(SUCCEEDED(D3DCompile(hlsl, std::strlen(hlsl), nullptr, nullptr, nullptr, "vs", "vs_5_0", 0, 0, &vs, nullptr)));
+    assert(SUCCEEDED(D3DCompile(hlsl, std::strlen(hlsl), nullptr, nullptr, nullptr, "ps", "ps_5_0", 0, 0, &ps, nullptr)));
+    assert(SUCCEEDED(D3D12SerializeRootSignature(&empty, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr)));
+    assert(SUCCEEDED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root))));
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC gd = { };
+    gd.pRootSignature = root.Get();
+    gd.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+    gd.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+    gd.RasterizerState = { D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE };
+    gd.SampleMask = ~0u;
+    gd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    gd.SampleDesc.Count = 1;
+    assert(SUCCEEDED(device->CreateGraphicsPipelineState(&gd, IID_PPV_ARGS(&pso))));
+    auto draw = [&] {
+      auto open = frameList();
+      const D3D12_VIEWPORT v = { 0, 0, 64, 64, 0, 1 };
+      const D3D12_RECT r = { 0, 0, 64, 64 };
+      open.list->SetGraphicsRootSignature(root.Get());
+      open.list->SetPipelineState(pso.Get());
+      open.list->RSSetViewports(1, &v);
+      open.list->RSSetScissorRects(1, &r);
+      open.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      open.list->DrawInstanced(3, 1, 0, 0);
+    };
+    uint32_t frame = 30u;
+    auto run = [&] {
+      const uint64_t submitted = frameFence();
+      frameNext(device.Get(), nullptr, frame++);
+
+      for (int i = 0; i < 200 && !frameDone(submitted); i++)
+        Sleep(10);
+
+      assert(frameDone(submitted));
+    };
+    UINT64 count = 77u;
+    auto get = [&] { return context->GetData(query.Get(), &count, sizeof(count), D3D11_ASYNC_GETDATA_DONOTFLUSH); };
+    auto ask = [&] {
+      HRESULT hr = S_FALSE;
+
+      for (int i = 0; i < 200 && (hr = context->GetData(query.Get(), &count, sizeof(count), 0)) == S_FALSE; i++)
+        Sleep(10);
+
+      assert(hr == S_OK);
+    };
+    frameNext(device.Get(), nullptr, frame++);
+
+    // Game draws left out: its GetData gets our count, and only once our frame ran
+    answering = true;
+    context->Begin(query.Get());
+    draw();
+    context->End(query.Get());
+    assert(get() == S_FALSE);
+    run();
+    ask();
+    assert(count == 64u * 64u);
+
+    // The game draws: its own count stays (nothing here), ours is only compared
+    answering = false;
+    occlusionReport(0);
+    context->Begin(query.Get());
+    draw();
+    context->End(query.Get());
+    run();
+    ask();
+    assert(count == 0u);
+    assert(occlusionReport(0) == 1u);
+
+    // The game has D3D11's count before our frame was even submitted: still compared, once ours arrives
+    context->Begin(query.Get());
+    draw();
+    context->End(query.Get());
+    ask();
+    assert(occlusionReport(0) == 0u);
+    run();
+    assert(occlusionReport(0) == 1u);
+
+    // Ours never arrives (nothing submitted): after 1000 asks the game gets D3D11's answer, it never waits for ever
+    answering = true;
+    context->Begin(query.Get());
+    draw();
+    context->End(query.Get());
+
+    for (int i = 0; i < 1000; i++)
+      assert(get() == S_FALSE);
+
+    count = 77u;
+    ask();
+    assert(count == 0u);
+    run();
+
+    // A frame change inside a query: that frame still runs (the query ended before it has its count), D3D11 answers
+    answering = true;
+    Microsoft::WRL::ComPtr<ID3D11Query> other;
+    assert(SUCCEEDED(d11->CreateQuery(&qd, &other)));
+    context->Begin(other.Get());
+    draw();
+    context->End(other.Get());
+    context->Begin(query.Get());
+    run();
+    context->End(query.Get());
+    ask();
+    assert(count == 0u && !frameStopped() && SUCCEEDED(device->GetDeviceRemovedReason()));
+    assert(context->GetData(other.Get(), &count, sizeof(count), 0) == S_OK && count == 64u * 64u);
+  }
 
   // A frame with a command DX12 refuses (rows of a multisampled target) is left out: the device and later frames live on,
   // and its picture does not count as shown

@@ -51,6 +51,12 @@ namespace nier {
   // Render thread, frameList()'s lock held: call right after recording the draw or dispatch
   void frameNote(const FrameNote& note);
 
+  // Occlusion counting of what is recorded next. Begin: its index, or -1 with no open list. End: false if the frame
+  // changed since Begin; `fence` is then the one to wait for. Read: false until the GPU ran it
+  int frameQueryBegin();
+  bool frameQueryEnd(int index, uint64_t& fence);
+  bool frameQueryRead(int index, uint64_t fence, uint64_t& samples);
+
   // The GPU did not finish a frame: our queue takes no more work until the game restarts
   bool frameStopped();
 

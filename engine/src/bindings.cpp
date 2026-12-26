@@ -24,6 +24,7 @@
 #include "frame.h"
 #include "grass.h"
 #include "log.h"
+#include "occlusion.h"
 #include "preview.h"
 #include "tables.h"
 #include "watch.h"
@@ -779,6 +780,11 @@ namespace nier {
   }
 
 
+  bool bindDrawsEveryFrame() {
+    return g_continuous.load(std::memory_order_relaxed) && !frameStopped();
+  }
+
+
   bool bindGameDrawsOff() {
     return g_gameDraws.leftOut();
   }
@@ -1223,6 +1229,7 @@ namespace nier {
     }
 
     readGrassDensity();
+    occlusionReport(seconds);
 
     if (uint64_t n = g_grassDraws.exchange(0))
       log("%3us extra grass: %llu draws", seconds, static_cast<unsigned long long>(n));
