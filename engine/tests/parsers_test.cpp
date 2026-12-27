@@ -626,7 +626,15 @@ int main() {
     run();
     ask();
     assert(count == 0u);
-    assert(occlusionReport(0) == 1u);
+    uint64_t differ = 0;
+    assert(occlusionReport(0, &differ) == 1u && differ == 1u);   // the game 0, ours 64x64
+
+    // Nothing drawn inside the query: both count 0, no difference
+    context->Begin(query.Get());
+    context->End(query.Get());
+    run();
+    ask();
+    assert(occlusionReport(0, &differ) == 1u && differ == 0u);
 
     // The game has D3D11's count before our frame was even submitted: still compared, once ours arrives
     context->Begin(query.Get());

@@ -195,7 +195,7 @@ namespace nier {
   }
 
 
-  uint64_t occlusionReport(uint32_t seconds) {
+  uint64_t occlusionReport(uint32_t seconds, uint64_t* differOut) {
     {
       std::lock_guard lock(g_lock);
       settle();
@@ -204,7 +204,10 @@ namespace nier {
     const uint64_t counted = g_counted.exchange(0), answered = g_answered.exchange(0), compared = g_compared.exchange(0), differ = g_differ.exchange(0),
       lost = g_lost.exchange(0);
 
-    if (counted || lost)
+    if (differOut)
+      *differOut = differ;
+
+    if (counted || compared || lost)
       log("%3us occlusion queries: %llu counted on DX12, %llu answered from it, %llu compared with the game's, %llu differ (last: game %llu, ours %llu), "
         "%llu cut by a frame change", seconds, static_cast<unsigned long long>(counted), static_cast<unsigned long long>(answered), static_cast<unsigned long long>(compared),
         static_cast<unsigned long long>(differ), static_cast<unsigned long long>(g_gameCount.load()),

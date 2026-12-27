@@ -104,7 +104,7 @@ If the screen goes black or the game freezes: delete `preview` and `nodraw`. If 
 **Rounds, one at a time** (copy `nier_engine\engine.log` after each: the next start overwrites it)
 1. MSAA **off**, about 10 minutes: fights, cutscenes, menu, pause, area change. Look for "vertex explosions" (stretched shapes), flicker, black buildings or shadows.
 2. MSAA **on**, about 10 minutes: black screen? freeze? shadows and edges? (This was broken before; fixed, and confirmed on one computer.)
-3. Same spot, 2 minutes without `nodraw`, 2 minutes with it: compare frame rate and GPU load.
+3. Same spot, 2 minutes without `nodraw`, 2 minutes with it: compare GPU power (watts) and load. The game is capped at 60 fps, so the frame rate alone shows little. With `nodraw`, check that `not drawn by the game` in the log is not 0, or the old drawing never stopped.
 
 **In the log**, search for: `STOPPED`, `REFUSED`, `GPU hang`, `FAILED`, `887A` (DirectX device errors), `skipped`, `spike:`.
 

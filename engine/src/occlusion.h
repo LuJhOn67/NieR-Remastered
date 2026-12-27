@@ -12,6 +12,7 @@ namespace nier {
   // GetData gets our count. While the game draws, the two counts are compared and reported
   void occlusionWatch(ID3D11DeviceContext* immediate, bool (*counting)(), bool (*answering)());
   void occlusionKeep();
-  uint64_t occlusionReport(uint32_t seconds);   // logs the counts since the last call; returns how many were compared
+  // Logs the counts since the last call; returns how many were compared, and in differ how many of those did not agree
+  uint64_t occlusionReport(uint32_t seconds, uint64_t* differ = nullptr);
 
 }
