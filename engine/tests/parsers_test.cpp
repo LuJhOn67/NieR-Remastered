@@ -18,6 +18,7 @@
 #include "../src/texeldiff.h"
 #include "../src/slotkeep.h"
 #include "../src/draws.h"
+#include "../src/drawpath.h"
 #include "../src/occlusion.h"
 
 #include <dxgi1_4.h>
@@ -712,11 +713,60 @@ int main() {
 
     assert(frameMarks(0, finished, started) && finished == 1u && started == 1u);
 
+    // A value copied on our list reads back once its frame ran
+    Microsoft::WRL::ComPtr<ID3D12Resource> source;
+    D3D12_HEAP_PROPERTIES up = { D3D12_HEAP_TYPE_UPLOAD };
+    D3D12_RESOURCE_DESC four = { D3D12_RESOURCE_DIMENSION_BUFFER, 0, 4, 1, 1, 1, DXGI_FORMAT_UNKNOWN, { 1, 0 },
+      D3D12_TEXTURE_LAYOUT_ROW_MAJOR };
+    assert(SUCCEEDED(device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &four, D3D12_RESOURCE_STATE_GENERIC_READ,
+      nullptr, IID_PPV_ARGS(&source))));
+    void* bytes = nullptr;
+    assert(SUCCEEDED(source->Map(0, nullptr, &bytes)));
+    *static_cast<uint32_t*>(bytes) = 1234u;
+    nier::FrameValue value;
+    uint32_t read = 0;
+    {
+      auto open = frameList();
+      value = nier::frameCopyValue(source.Get());
+    }
+    assert(value.fence && !nier::frameReadValue(value, &read, 1));     // not submitted yet
+
     for (uint32_t f = 11; f < 16u; f++) {
       frameNext(device.Get(), nullptr, f);
       assert(frameList().list);
     }
 
+    for (int i = 0; i < 200 && !frameDone(value.fence); i++)
+      Sleep(10);
+
+    assert(nier::frameReadValue(value, &read, 1) && read == 1234u);
+
+    // Ring wrap-around: filling past 65536 words invalidates the first copy while the newest copy reads back right
+    constexpr uint32_t Chunk = 4096u;
+    D3D12_RESOURCE_DESC chunkDesc = { D3D12_RESOURCE_DIMENSION_BUFFER, 0, Chunk * sizeof(uint32_t), 1, 1, 1,
+      DXGI_FORMAT_UNKNOWN, { 1, 0 }, D3D12_TEXTURE_LAYOUT_ROW_MAJOR };
+    Microsoft::WRL::ComPtr<ID3D12Resource> big;
+    assert(SUCCEEDED(device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &chunkDesc, D3D12_RESOURCE_STATE_GENERIC_READ,
+      nullptr, IID_PPV_ARGS(&big))));
+    void* bigBytes = nullptr;
+    assert(SUCCEEDED(big->Map(0, nullptr, &bigBytes)));
+    auto* words = static_cast<uint32_t*>(bigBytes);
+    words[0] = 5678u;
+    words[Chunk - 1u] = 9012u;
+    nier::FrameValue wrappedVal;
+    {
+      auto open = frameList();
+      assert(!nier::frameCopyValue(big.Get(), 0, 0).fence);
+      assert(!nier::frameCopyValue(big.Get(), 0, 100000u).fence);
+      for (uint32_t i = 0; i < 17u; i++)
+        wrappedVal = nier::frameCopyValue(big.Get(), 0, Chunk);
+    }
+    frameNext(device.Get(), nullptr, 16u);
+    for (int i = 0; i < 200 && !frameDone(wrappedVal.fence); i++)
+      Sleep(10);
+    uint32_t gotChunk[Chunk] = { };
+    assert(!nier::frameReadValue(value, &read, 1));                    // overwritten by wrap-around
+    assert(nier::frameReadValue(wrappedVal, gotChunk, Chunk) && gotChunk[0] == 5678u && gotChunk[Chunk - 1u] == 9012u);
     assert(!frameStopped() && SUCCEEDED(device->GetDeviceRemovedReason()));
   }
 

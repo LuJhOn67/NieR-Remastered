@@ -1092,10 +1092,16 @@ namespace nier {
     // vf18 / vf19 bind a structured buffer (SRV / UAV; both upload it first when the CPU filled it), vf31 / vf32
     // CopyStructureCount(ctx, dst, byte offset, structured buffer)
     constexpr uint32_t SrvSlot = 18u, UavSlot = 19u, DispatchSlot = 29u, IndirectSlot = 30u, CountSlot = 31u, CountArgsSlot = 32u;
+    constexpr uint32_t ReadSlot = 9u;
     using DispatchFn = int(__fastcall*)(void* ctx, const uint32_t* desc);
     DispatchFn g_dispatch = nullptr;
 
     int __fastcall dispatchHook(void* ctx, const uint32_t* desc) {
+      if (ctx) {
+        watchContext(field<ID3D11DeviceContext*>(ctx, 8));
+        keepContextHooks();
+      }
+
       bindCensusDispatch(ctx, desc);
       return g_dispatch(ctx, desc);
     }
@@ -1177,6 +1183,43 @@ namespace nier {
       return g_compute[IndirectSlot](ctx, desc, a2, a3);
     }
 
+    // For giving the game its particle counts from DX12: ours are compared with what it reads
+    uint32_t     g_countReads = 0, g_countBytes = 0;    // under g_lock, as g_countCompare
+    CountCompare g_countCompare;
+
+    // vf9(ctx, void** data, buffer): maps the buffer's read-back twin, impl +0x28
+    int __fastcall countReadHook(void* ctx, uint64_t data, uint64_t hw, uint64_t a3) {
+      if (ctx) {
+        watchContext(field<ID3D11DeviceContext*>(ctx, 8));
+        keepContextHooks();
+      }
+
+      int result = g_compute[ReadSlot](ctx, data, hw, a3);
+      auto impl = result && hw ? field<const void*>(hw, 0x38) : nullptr;
+      auto buffer = impl ? field<ID3D11Buffer*>(impl, 0x28) : nullptr;
+
+      if (auto mapped = buffer && data ? field<const uint32_t*>(data, 0) : nullptr) {
+        D3D11_BUFFER_DESC desc;
+        buffer->GetDesc(&desc);
+        CountCompare local;
+        drawPathCountCompare(buffer, mapped, desc.ByteWidth, local);
+        std::lock_guard lock(g_lock);
+        g_countReads++;
+        g_countBytes = desc.ByteWidth;
+        g_countCompare.compared += local.compared;
+        g_countCompare.nonzero += local.nonzero;
+        g_countCompare.early += local.early;
+
+        if (local.differ) {
+          g_countCompare.differ += local.differ;
+          g_countCompare.game = local.game;
+          g_countCompare.ours = local.ours;
+        }
+      }
+
+      return result;
+    }
+
     template <uint32_t Slot, size_t Impl>
     int __fastcall countHook(void* ctx, uint64_t dst, uint64_t offset, uint64_t hw) {
       ID3D11Resource* to = bufferOf(dst, Impl);
@@ -1202,7 +1245,7 @@ namespace nier {
     patchSlot(compute, DispatchSlot, reinterpret_cast<void*>(&dispatchHook));
 
     const std::pair<uint32_t, ComputeFn> hooks[] = { { SrvSlot, &srvHook }, { UavSlot, &uavHook }, { IndirectSlot, &indirectHook },
-      { CountSlot, &countHook<CountSlot, 0x38> }, { CountArgsSlot, &countHook<CountArgsSlot, 0x18> } };
+      { CountSlot, &countHook<CountSlot, 0x38> }, { CountArgsSlot, &countHook<CountArgsSlot, 0x18> }, { ReadSlot, &countReadHook } };
 
     for (auto [slot, hook] : hooks) {
       g_compute[slot] = reinterpret_cast<ComputeFn>(compute.original[slot]);
@@ -1214,6 +1257,16 @@ namespace nier {
 
 
   void reportBindings(uint32_t seconds) {
+    {
+      std::lock_guard lock(g_lock);
+      log("%3us particle counts: %u buffers copied, %u reads (%u bytes) | %u words compared with ours (%u not zero), "
+        "%u differ (last: game %u, ours %u), %u reads too early",
+        seconds, drawPathCountCopies(), g_countReads, g_countBytes, g_countCompare.compared, g_countCompare.nonzero,
+        g_countCompare.differ, g_countCompare.game, g_countCompare.ours, g_countCompare.early);
+      g_countReads = 0;
+      g_countCompare = { };
+    }
+
     // A census stalls the render thread for a frame: one at 30 s, then only when nier_engine\census exists (deleted here).
     // It also makes the DX12 copies of new render targets, so after a new area ask twice: the second one is right
     if (seconds == 30u || (!engineDir().empty() && ::DeleteFileW((engineDir() + L"census").c_str())))

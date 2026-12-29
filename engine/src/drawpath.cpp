@@ -24,7 +24,9 @@
 #include "hooks.h"
 #include "log.h"
 #include "preview.h"
+#include "slotkeep.h"
 #include "texeldiff.h"
+#include "watch.h"
 
 namespace nier {
 
@@ -43,6 +45,7 @@ namespace nier {
       "no PSO", "target without copy or view", "reads a target it draws to", "buffer without copy" };
 
     // Render thread, census frame
+    std::atomic<bool>                               g_recording;
     ComPtr<ID3D12DescriptorHeap>                    g_dsvHeap, g_rtvHeap;
     UINT                                            g_dsvInc = 0, g_rtvInc = 0;
     std::unordered_map<const void*, UINT>           g_dsvOf, g_rtvOf;   // D3D11 view -> slot (this census)
@@ -797,6 +800,9 @@ namespace nier {
 
   void drawPathCompare(bool on) {
     g_compareOn = on;
+
+    if (on)
+      g_recording.store(false, std::memory_order_relaxed);
   }
 
 
@@ -837,6 +843,7 @@ namespace nier {
     g_cutoff = chained ? 0u : cuts[g_censusNo++ % 4u];
     g_lastDsv = nullptr;
     g_states.clear();
+    g_recording.store(true, std::memory_order_relaxed);
   }
 
 
@@ -1210,6 +1217,176 @@ namespace nier {
   }
 
 
+  namespace {
+
+    // By the game's buffer and byte offset. Own lock: our own copies reach the hooks with the bindings lock held.
+    // Order: frame list lock, then this one; never the other way round
+    // The game's buffer -> our words of what was copied into it
+    std::unordered_map<const void*, std::pair<FrameValue, uint32_t>> g_countSnapshots;
+    std::mutex            g_countLock;
+    std::atomic<uint32_t> g_countCopies;
+    KeptSlot              g_copyAll, g_copyRegion;
+    constexpr GUID        CountWatchId = { 0x4f7a2d19, 0x83b1, 0x4c05, { 0xa9, 0x2e, 0x61, 0x5c, 0x10, 0x9b, 0x44, 0xd2 } };
+
+    // shortcut: the first 16 KB of a buffer, raise it if the game reads a bigger one
+    constexpr uint32_t SnapshotWords = 4096u;
+
+    // The game copied a buffer its compute fills: ours, at the same point of our list, is kept for the destination
+    void snapshot(ID3D11Resource* dst, ID3D11Resource* src, uint64_t srcOffset = 0, uint64_t copyBytes = 0) {
+      if (!g_recording.load(std::memory_order_relaxed) || !dst || !src)
+        return;
+
+      D3D11_RESOURCE_DIMENSION dim;
+      dst->GetType(&dim);
+
+      if (dim != D3D11_RESOURCE_DIMENSION_BUFFER)
+        return;
+
+      FrameValue value;
+      uint32_t words = 0;
+      {
+        auto frame = frameList();
+        DxCopy from;
+
+        if (frame.list && dx12FindCopy(BindKind::GpuResource, src, from) == DxFind::Ok
+         && (from.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && srcOffset < from.size) {
+          uint64_t avail = from.size - srcOffset;
+          uint64_t bytes = copyBytes ? std::min(copyBytes, avail) : avail;
+          words = uint32_t(std::min<uint64_t>(bytes / sizeof(uint32_t), SnapshotWords));
+
+          if (words) {
+            moveTo(frame.list, from.resource.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+            value = frameCopyValue(from.resource.Get(), srcOffset, words);
+            moveTo(frame.list, from.resource.Get(), homeOf(from.resource.Get()));
+          }
+        }
+      }
+
+      bool added = false;
+      {
+        std::lock_guard lock(g_countLock);
+
+        if (g_countSnapshots.size() > 256u)
+          g_countSnapshots.clear();               // buffers of areas long gone
+
+        if (value.fence) {
+          added = g_countSnapshots.find(dst) == g_countSnapshots.end();
+          g_countSnapshots[dst] = { value, words };
+          g_countCopies++;
+        } else {
+          g_countSnapshots.erase(dst);            // overwritten by something we do not have
+        }
+      }
+
+      if (added) {
+        watchRelease(dst, CountWatchId, [dst] {
+          std::lock_guard lock(g_countLock);
+          g_countSnapshots.erase(dst);
+        });
+      }
+    }
+
+    using CopyAllFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, ID3D11Resource*);
+    using CopyRegionFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, UINT, UINT, UINT,
+      ID3D11Resource*, UINT, const D3D11_BOX*);
+
+    void STDMETHODCALLTYPE copyAllHook(ID3D11DeviceContext* ctx, ID3D11Resource* dst, ID3D11Resource* src) {
+      reinterpret_cast<CopyAllFn>(g_copyAll.original)(ctx, dst, src);
+      g_copyAll.keep();
+      snapshot(dst, src);
+    }
+
+    void STDMETHODCALLTYPE copyRegionHook(ID3D11DeviceContext* ctx, ID3D11Resource* dst, UINT dstSub, UINT dstX, UINT dstY,
+        UINT dstZ, ID3D11Resource* src, UINT srcSub, const D3D11_BOX* srcBox) {
+      reinterpret_cast<CopyRegionFn>(g_copyRegion.original)(ctx, dst, dstSub, dstX, dstY, dstZ, src, srcSub, srcBox);
+      g_copyRegion.keep();
+
+      if (dstSub == 0u && srcSub == 0u && dstX == 0u) {
+        if (srcBox && srcBox->right <= srcBox->left)
+          return;
+
+        uint64_t off = srcBox ? srcBox->left : 0u;
+        uint64_t len = srcBox ? srcBox->right - srcBox->left : 0u;
+        snapshot(dst, src, off, len);
+      } else if (dst) {
+        std::lock_guard lock(g_countLock);
+        g_countSnapshots.erase(dst);
+      }
+    }
+
+  }
+
+
+  uint32_t drawPathCountCopies() {
+    return g_countCopies.exchange(0u);
+  }
+
+
+  void drawPathCountWatch(ID3D11DeviceContext* immediate) {
+    static std::once_flag once;
+
+    if (!immediate || immediate->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+      return;
+
+    std::call_once(once, [&] {
+      void** slots = *reinterpret_cast<void***>(immediate);
+
+      if (!g_copyRegion.install(slots + 46, reinterpret_cast<void*>(&copyRegionHook)))
+        log("particle counts: D3D11 CopySubresourceRegion could NOT be hooked");
+
+      if (!g_copyAll.install(slots + 47, reinterpret_cast<void*>(&copyAllHook)))
+        log("particle counts: D3D11 CopyResource could NOT be hooked");
+    });
+  }
+
+
+  void drawPathCountKeep() {
+    g_copyRegion.keep();
+    g_copyAll.keep();
+  }
+
+
+  void drawPathCountCompare(const void* buffer, const uint32_t* mapped, uint32_t bytes, CountCompare& out) {
+    FrameValue value;
+    uint32_t words = 0;
+    {
+      std::lock_guard lock(g_countLock);
+      auto it = g_countSnapshots.find(buffer);
+
+      if (it == g_countSnapshots.end() || !it->second.first.fence)
+        return;
+
+      value = it->second.first;
+      words = std::min(it->second.second, bytes / uint32_t(sizeof(uint32_t)));
+    }
+    uint32_t ours[SnapshotWords];
+
+    if (!frameReadValue(value, ours, words)) {
+      out.early++;
+      return;
+    }
+
+    {
+      std::lock_guard lock(g_countLock);
+      auto it = g_countSnapshots.find(buffer);
+
+      if (it != g_countSnapshots.end() && it->second.first.seq == value.seq && it->second.first.fence == value.fence)
+        it->second.first.fence = 0u;            // consumed; keep the key so watchRelease is not replaced next frame
+    }
+
+    for (uint32_t i = 0; i < words; i++) {
+      out.compared++;
+      out.nonzero += mapped[i] != 0u;
+
+      if (mapped[i] != ours[i]) {
+        out.differ++;
+        out.game = mapped[i];
+        out.ours = ours[i];
+      }
+    }
+  }
+
+
   void drawPathCounterCopy(ID3D11Resource* dst, UINT offset, ID3D11Resource* src) {
     auto frame = frameList();
     DxCopy to, from;
@@ -1222,6 +1399,7 @@ namespace nier {
       moveTo(frame.list, counter.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
       moveTo(frame.list, to.resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
       frame.list->CopyBufferRegion(to.resource.Get(), offset, counter.Get(), 0, sizeof(uint32_t));
+
       moveTo(frame.list, to.resource.Get(), homeOf(to.resource.Get()));
       dx12MarkWritten(to.resource.Get());
     }
@@ -1572,6 +1750,9 @@ namespace nier {
     }
 
     restoreStates(list);   // every target copy back to its own state (or just forgotten if no list is open)
+
+    if (!g_chained || g_compareOn)
+      g_recording.store(false, std::memory_order_relaxed);
 
     char line[2048];
     int len = 0;

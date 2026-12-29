@@ -83,6 +83,11 @@ namespace nier {
     uint32_t                 g_queryNext = 0;         // under g_listLock, as g_queriesOpen
     std::vector<uint32_t>    g_queriesOpen;
 
+    constexpr uint32_t       Values = 1u << 16;         // frameCopyValue's ring
+    ComPtr<ID3D12Resource>   g_valueBuffer;
+    const volatile uint32_t* g_values = nullptr;
+    uint64_t                 g_valueNext = 0;         // under g_listLock
+
     void initQueries(ID3D12Device* device) {
       D3D12_QUERY_HEAP_DESC qh = { D3D12_QUERY_HEAP_TYPE_OCCLUSION, Queries };
       D3D12_HEAP_PROPERTIES back = { D3D12_HEAP_TYPE_READBACK };
@@ -99,6 +104,13 @@ namespace nier {
             IID_PPV_ARGS(&g_queryBuffer)))
        && SUCCEEDED(g_queryBuffer->Map(0, nullptr, &counts)))
         g_queryCounts = static_cast<const volatile uint64_t*>(counts);
+
+      d.Width = Values * sizeof(uint32_t);
+
+      if (SUCCEEDED(device->CreateCommittedResource(&back, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+            IID_PPV_ARGS(&g_valueBuffer)))
+       && SUCCEEDED(g_valueBuffer->Map(0, nullptr, &counts)))
+        g_values = static_cast<const volatile uint32_t*>(counts);
     }
 
     // g_listLock held, list open
@@ -459,6 +471,36 @@ namespace nier {
       return false;
 
     samples = g_queryCounts[index];
+    return true;
+  }
+
+
+  FrameValue frameCopyValue(ID3D12Resource* src, uint64_t offset, uint32_t words) {
+    if (!g_open || !g_values || !words || words > Values || g_failed.load(std::memory_order_relaxed))
+      return { };
+
+    if (g_valueNext % Values + words > Values)
+      g_valueNext += Values - g_valueNext % Values;    // in one piece: the rest of the ring is skipped
+
+    const uint64_t seq = g_valueNext;
+    g_valueNext += words;
+    g_list->CopyBufferRegion(g_valueBuffer.Get(), seq % Values * sizeof(uint32_t), src, offset, words * sizeof(uint32_t));
+    return { seq, g_fenceValue + 1u };
+  }
+
+
+  bool frameReadValue(const FrameValue& value, uint32_t* out, uint32_t words) {
+    if (!value.fence || !frameDone(value.fence))
+      return false;
+
+    std::lock_guard lock(g_listLock);
+
+    if (g_valueNext - value.seq > Values)
+      return false;
+
+    for (uint32_t i = 0; i < words; i++)
+      out[i] = g_values[value.seq % Values + i];
+
     return true;
   }
 

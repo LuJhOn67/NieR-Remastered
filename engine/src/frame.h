@@ -57,6 +57,14 @@ namespace nier {
   bool frameQueryEnd(int index, uint64_t& fence);
   bool frameQueryRead(int index, uint64_t fence, uint64_t& samples);
 
+  // 32-bit words of ours read back on the CPU (the particle counts). Copy: frameList()'s lock held, list open, `src` in
+  // COPY_SOURCE. Read: false until the GPU ran that frame, and once 65536 later words took their place
+  struct FrameValue {
+    uint64_t seq = 0, fence = 0;                  // fence 0: nothing was copied
+  };
+  FrameValue frameCopyValue(ID3D12Resource* src, uint64_t offset = 0, uint32_t words = 1);
+  bool frameReadValue(const FrameValue& value, uint32_t* out, uint32_t words);
+
   // The GPU did not finish a frame: our queue takes no more work until the game restarts
   bool frameStopped();
 

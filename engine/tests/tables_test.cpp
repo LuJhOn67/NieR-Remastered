@@ -146,7 +146,23 @@ static void testDispatches(ID3D12Device* device, ID3D11Device* d3d11) {
   drawPathDispatch(&bytecode, bytecode, tables, 1u, 2u, 1u, nullptr, 0u);         // direct: + 10 = 88
   drawPathCounterCopy(result.Get(), 4u, list.Get());
   drawPathCounterCopy(result.Get(), Bytes, list.Get());                            // past the end: ignored
+
+  // The game copies a compute buffer to read it: ours is taken at the same point. A source we lack leaves nothing
+  ComPtr<ID3D11DeviceContext> immediate;
+  d3d11->GetImmediateContext(&immediate);
+  ComPtr<ID3D11Buffer> twin, regionTwin, unknown;
+  assert(SUCCEEDED(d3d11->CreateBuffer(&bd, nullptr, &twin)) && SUCCEEDED(d3d11->CreateBuffer(&bd, nullptr, &regionTwin))
+      && SUCCEEDED(d3d11->CreateBuffer(&bd, nullptr, &unknown)));
+  drawPathCountWatch(immediate.Get());
+  immediate->CopyResource(twin.Get(), result.Get());
+  D3D11_BOX box = { 4u, 0u, 0u, 8u, 1u, 1u };
+  immediate->CopySubresourceRegion(regionTwin.Get(), 0u, 0u, 0u, 0u, result.Get(), 0u, &box);
+  drawPathCountKeep();
+  immediate->CopyResource(unknown.Get(), lone.Get());
+  assert(drawPathCountCopies() == 2u);
   drawPathEnd(nullptr);
+  immediate->CopyResource(twin.Get(), result.Get());                               // outside a recorded frame: ignored
+  assert(drawPathCountCopies() == 0u);
 
   ComPtr<ID3D12Resource> readback;
   rd.Flags = D3D12_RESOURCE_FLAG_NONE;
@@ -161,6 +177,32 @@ static void testDispatches(ID3D12Device* device, ID3D11Device* d3d11) {
   const uint32_t* got = nullptr;
   assert(frameDone(fence) && SUCCEEDED(readback->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint32_t**>(&got)))));
   assert(got[0] == 0u && got[1] == 88u && got[2] == 0u);
+  uint32_t game[Bytes / 4u] = { 0u, 87u };
+  CountCompare counts;
+  drawPathCountCompare(unknown.Get(), game, Bytes, counts);
+  assert(counts.compared == 0u);
+  drawPathCountCompare(twin.Get(), game, Bytes, counts);
+  assert(counts.compared == Bytes / 4u && counts.nonzero == 1u && counts.differ == 1u && counts.game == 87u && counts.ours == 88u);
+  CountCompare again;
+  drawPathCountCompare(twin.Get(), game, Bytes, again);                            // consumed after reading once
+  assert(again.compared == 0u);
+  // Second copy into the same dst buffer must survive (watchRelease must not fire and erase it)
+  drawPathBegin(true);
+  immediate->CopyResource(twin.Get(), result.Get());
+  D3D11_BOX emptyBox = { 4u, 0u, 0u, 4u, 1u, 1u };
+  immediate->CopySubresourceRegion(twin.Get(), 0u, 0u, 0u, 0u, result.Get(), 0u, &emptyBox);   // empty box: ignored
+  assert(drawPathCountCopies() == 1u);
+  drawPathEnd(nullptr);
+  frameNext(device, nullptr, 6u);
+  for (int i = 0; i < 200 && !frameDone(fence + 1u); i++)
+    Sleep(10);
+  CountCompare second;
+  drawPathCountCompare(twin.Get(), game, Bytes, second);
+  assert(second.compared == Bytes / 4u && second.differ == 1u && second.ours == 88u);
+  CountCompare reg;
+  uint32_t regGame = 88u;
+  drawPathCountCompare(regionTwin.Get(), &regGame, sizeof(regGame), reg);
+  assert(reg.compared == 1u && reg.nonzero == 1u && reg.differ == 0u);
   assert(SUCCEEDED(device->GetDeviceRemovedReason()));
   g_copies.clear();
 }

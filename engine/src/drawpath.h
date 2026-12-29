@@ -8,6 +8,7 @@
 
 #include "tables.h"
 
+
 namespace nier {
 
   // Stage 3, draws on DX12: on the census frame every draw the census found ready (any pass: render targets, a depth
@@ -42,6 +43,16 @@ namespace nier {
   // Same: the hidden counter of the game's append buffer is set / copied to byte `offset` of another buffer
   void drawPathCounterSet(ID3D11Resource* game, uint32_t count);
   void drawPathCounterCopy(ID3D11Resource* dst, UINT offset, ID3D11Resource* src);
+  // The game mapped `buffer` to read what its compute wrote (particle counts): compares it with our words, taken when it
+  // copied the buffer there (drawPathCountWatch: CopyResource of the immediate context. Keep: as for the other hooks on it)
+  struct CountCompare {
+    uint32_t compared = 0, nonzero = 0, differ = 0, game = 0, ours = 0;   // words; game / ours: the last that differed
+    uint32_t early = 0;                                                   // reads whose copy of ours was not done yet
+  };
+  void drawPathCountCompare(const void* buffer, const uint32_t* mapped, uint32_t bytes, CountCompare& out);
+  uint32_t drawPathCountCopies();   // buffers copied since the last call
+  void drawPathCountWatch(ID3D11DeviceContext* immediate);
+  void drawPathCountKeep();
   // Render thread, first draw of the next frame on the census context: copies the target if its pass ran to the end
   void drawPathEnd(ID3D11DeviceContext* d3d);
   // Render thread, bindings lock held, after drawPathEnd until it is done: reads the game's copy without waiting
