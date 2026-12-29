@@ -11,6 +11,7 @@ You are helping on a team project. Answer your user in their language (Arabic is
 - `dxvk-nier/` is no longer being worked on. Do not change it.
 - The engine draws most of the frame on DX12 behind a test switch. Visual bugs are still open ("vertex explosions", texture flicker). The game still runs its own D3D11 work alongside.
 - The game asks how many pixels of something passed the depth test (occlusion queries). With its own draws left out (`nodraw`) the engine now answers from DX12. Confirmed on one computer: an 8 minute round with `nodraw` on looked normal.
+- Particle-count read-back comparison (`Compute vf9` + `CopyResource` / `CopySubresourceRegion`, commit `7b88397`) is in `main`; a 7m13s diagnostic run confirmed all `Compute vf9` reads return zero (`Compute vf34` is never called), so skipping D3D11 compute dispatches under `nodraw` is next.
 
 ## Base and branches
 
