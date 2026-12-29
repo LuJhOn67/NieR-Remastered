@@ -96,7 +96,7 @@ A second computer finds bugs much faster. Your user plays; you set the switches,
 |---|---|
 | `continuous` | The engine draws every frame on DX12 (in the zip) |
 | `preview` | With `continuous`: our DX12 picture covers the game's (in the zip) |
-| `nodraw` | The game's own D3D11 draws are skipped while our picture is visible; its occlusion queries are answered from DX12 |
+| `nodraw` | The game's own D3D11 draws, colour clears and target copies are skipped while our picture is visible; its occlusion queries are answered from DX12 |
 | `census` | Once: compare the game's picture with ours and log it. The engine deletes the file |
 
 If the screen goes black or the game freezes: delete `preview` and `nodraw`. If it continues, remove `dinput8.dll`.
@@ -104,7 +104,7 @@ If the screen goes black or the game freezes: delete `preview` and `nodraw`. If 
 **Rounds, one at a time** (copy `nier_engine\engine.log` after each: the next start overwrites it)
 1. MSAA **off**, about 10 minutes: fights, cutscenes, menu, pause, area change. Look for "vertex explosions" (stretched shapes), flicker, black buildings or shadows.
 2. MSAA **on**, about 10 minutes: black screen? freeze? shadows and edges? (This was broken before; fixed, and confirmed on one computer.)
-3. Same spot, 2 minutes without `nodraw`, 2 minutes with it: compare GPU power (watts) and load. The game is capped at 60 fps, so the frame rate alone shows little. With `nodraw`, check that `not drawn by the game` in the log is not 0, or the old drawing never stopped.
+3. Same spot, 2 minutes without `nodraw`, 2 minutes with it: compare GPU power (watts) and load. The game is capped at 60 fps, so the frame rate alone shows little. With `nodraw`, check that `not drawn by the game` and `not cleared / not copied by the game` in the log are not 0, or the old drawing never stopped.
 
 **In the log**, search for: `STOPPED`, `REFUSED`, `GPU hang`, `FAILED`, `887A` (DirectX device errors), `skipped`, `spike:`.
 

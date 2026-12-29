@@ -939,7 +939,7 @@ namespace nier {
   }
 
 
-  void drawPathCopy(ID3D11DeviceContext* d3d, ID3D11Resource* src, ID3D11Resource* dst, const int* rect) {
+  bool drawPathCopy(ID3D11DeviceContext* d3d, ID3D11Resource* src, ID3D11Resource* dst, const int* rect) {
     auto device = dx12Device();
     auto frame = frameList();
     DxCopy from, to;
@@ -948,7 +948,7 @@ namespace nier {
      || dx12FindCopy(BindKind::GpuResource, src, from) != DxFind::Ok || !from.resource
      || dx12FindCopy(BindKind::GpuResource, dst, to) != DxFind::Ok || !to.resource) {
       g_copiesSkipped++;
-      return;
+      return false;
     }
 
     ID3D12GraphicsCommandList* list = frame.list;
@@ -958,7 +958,7 @@ namespace nier {
     // read state earlier in this list, so a copy into one is skipped until all copies are tracked
     if (homeOf(d) == D3D12_RESOURCE_STATE_COMMON) {
       g_copiesSkipped++;
-      return;
+      return false;
     }
 
     // The game copies onto a compared depth target? Not expected (colour targets), but its pass would end here
@@ -976,6 +976,7 @@ namespace nier {
     firstUse(d, { 0u, 0u });       // it holds the copy now: no guessed clear on its first use as a target
     g_depthFresh.emplace(d, 0u, 0u);
     g_copies++;
+    return true;
   }
 
 

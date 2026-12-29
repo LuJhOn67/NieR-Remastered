@@ -100,6 +100,11 @@ static void testTargetHook() {
   const uint64_t before = drawStateVersion();
   assert(reinterpret_cast<decltype(&gameTargets)>(slots[1][16])(nullptr, nullptr, nullptr) == 7u);
   assert(g_gameCalls == 1 && drawStateVersion() != before);
+
+  // A clear (vf11) and a target copy (vf18) that our list does not have must still reach the game
+  assert(reinterpret_cast<decltype(&gameTargets)>(slots[1][11])(nullptr, nullptr, nullptr) == 7u);
+  assert(reinterpret_cast<int(*)(void*, void*, int, const int*, uint8_t)>(slots[1][18])(nullptr, nullptr, 0, nullptr, 0) == 7);
+  assert(g_gameCalls == 3);
 }
 
 // D3D11 destroys an object under its own lock while another thread, holding the bindings lock, waits for D3D11: the

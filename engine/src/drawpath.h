@@ -27,7 +27,7 @@ namespace nier {
   void drawPathClear(ID3D11DeviceContext* d3d, const uint32_t* desc);
   // Same, the game's target copy (Context vf18): rect {x, y, w, h} of src's subresource 0 to dst's at 0, 0.
   // Null resources: a copy the census cannot record, only counted
-  void drawPathCopy(ID3D11DeviceContext* d3d, ID3D11Resource* src, ID3D11Resource* dst, const int* rect);
+  bool drawPathCopy(ID3D11DeviceContext* d3d, ID3D11Resource* src, ID3D11Resource* dst, const int* rect);   // false: not recorded
   // Same, the game's ResolveSubresource: a multisampled target into a plain texture
   void drawPathResolve(ID3D11Resource* src, UINT srcSub, ID3D11Resource* dst, UINT dstSub, DXGI_FORMAT format);
   // Same, a compute dispatch: the game's CS (ID3D11ComputeShader*, its DXBC) with its tables (stage 2)

@@ -50,9 +50,9 @@ namespace nier {
   bool bindDrawsEveryFrame();   // nier_engine\\continuous: every draw goes onto DX12
   bool bindGameDrawsOff();   // after bindCensusDraw: our picture is on screen and nier_engine\nodraw exists
   // Render thread, Context vf11 (clear): recorded on the census frame
-  void bindCensusClear(const void* ctx, const uint32_t* desc);
+  bool bindCensusClear(const void* ctx, const uint32_t* desc);   // true: our list has it
   // Render thread, Context vf18 (copy of a bound render target into another target): recorded on the census frame
-  void bindCensusCopy(const void* ctx, const void* dst, int index, const int* rect);
+  bool bindCensusCopy(const void* ctx, const void* dst, int index, const int* rect);   // true: our list has it
   // Compute context hooks: dispatches, structured buffer uploads, append counters
   void hookDispatch(HookedClass& compute);
   void reportBindings(uint32_t seconds);

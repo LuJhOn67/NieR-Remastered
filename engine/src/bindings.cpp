@@ -965,18 +965,19 @@ namespace nier {
   }
 
 
-  void bindCensusClear(const void* ctx, const uint32_t* desc) {
+  bool bindCensusClear(const void* ctx, const uint32_t* desc) {
     if (!ctx || !inCensus(field<ID3D11DeviceContext*>(ctx, 8)))
-      return;
+      return false;
 
     std::lock_guard lock(g_lock);
     drawPathClear(field<ID3D11DeviceContext*>(ctx, 8), desc);
+    return true;
   }
 
 
-  void bindCensusCopy(const void* ctx, const void* dst, int index, const int* rect) {
+  bool bindCensusCopy(const void* ctx, const void* dst, int index, const int* rect) {
     if (!ctx || !inCensus(field<ID3D11DeviceContext*>(ctx, 8)))
-      return;
+      return false;
 
     // FINDINGS (Context clears and copies): the source is the bound target object at ctx+0x20 + index*0x10; target
     // objects keep their impl at +0x60 {+8 resolved texture, +0x10 RTV, +0x18 multisampled}, a format id at +0x28
@@ -986,14 +987,14 @@ namespace nier {
     std::lock_guard lock(g_lock);
 
     if (src && dst && field<int32_t>(src, 0x28) != field<int32_t>(dst, 0x28))
-      return;                                             // a format conversion: the game draws it, recorded as that draw
+      return false;                                             // a format conversion: the game draws it, recorded as that draw
 
     if (srcImpl && field<int32_t>(srcImpl, 0x18) != 0)
-      return;                                             // a resolve: recorded in bindResolve
+      return false;                                             // a resolve: recorded in bindResolve
 
     if (!srcImpl || !dstImpl || !rect) {
       drawPathCopy(nullptr, nullptr, nullptr, nullptr);   // counted, not recorded
-      return;
+      return false;
     }
 
     ComPtr<ID3D11Resource> from, to;
@@ -1008,7 +1009,7 @@ namespace nier {
       to = field<ID3D11Resource*>(dstImpl, 8);
     }
 
-    drawPathCopy(field<ID3D11DeviceContext*>(ctx, 8), from.Get(), to.Get(), rect);
+    return drawPathCopy(field<ID3D11DeviceContext*>(ctx, 8), from.Get(), to.Get(), rect);
   }
 
 

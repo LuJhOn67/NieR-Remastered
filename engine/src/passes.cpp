@@ -45,6 +45,7 @@ namespace nier {
     uint64_t               g_frameId = 0;
     std::atomic<bool>      g_capture = false;
     std::atomic<uint64_t>  g_targetChanges;
+    std::atomic<uint64_t>  g_clearsLeft, g_copiesLeft;   // not done by the game: its drawing is off
 
     uint64_t frameId() {
       return *reinterpret_cast<volatile uint64_t*>(&g_device->counts[FrameSlot]);
@@ -90,11 +91,19 @@ namespace nier {
     }
 
     int __fastcall copyHook(void* context, void* dst, int index, const int* rect, uint8_t flag) {
-      bindCensusCopy(context, dst, index, rect);
+      const bool ours = bindCensusCopy(context, dst, index, rect);
       // Between different formats the game draws the copy: it binds dst, draws, then binds the old targets again.
       g_targetChanges.fetch_add(1, std::memory_order_relaxed);
       keepContextHooks();   // a copy out of a multisampled target is a resolve
-      int result = g_copyOriginal(context, dst, index, rect, flag);
+      int result = 1;
+
+      // Our picture has this copy and the game's targets hold nothing to copy. Conversions and resolves still run:
+      // ours are recorded from the draw and the resolve they make
+      if (ours && bindGameDrawsOff())
+        g_copiesLeft.fetch_add(1, std::memory_order_relaxed);
+      else
+        result = g_copyOriginal(context, dst, index, rect, flag);
+
       g_targetChanges.fetch_add(1, std::memory_order_relaxed);
       return result;
     }
@@ -105,7 +114,13 @@ namespace nier {
     }
 
     int __fastcall clearHook(void* context, const uint32_t* desc) {
-      bindCensusClear(context, desc);   // before the game's: a compared target is copied with what was drawn on it
+      // Ours before the game's: a compared target is copied with what was drawn on it.
+      // Depth / stencil are still cleared: the game's compute work runs on D3D11, and those clears cost next to nothing
+      if (bindCensusClear(context, desc) && bindGameDrawsOff() && !(desc[3] & 6u)) {
+        g_clearsLeft.fetch_add(1, std::memory_order_relaxed);
+        return 1;
+      }
+
       return g_clearOriginal(context, desc);
     }
 
@@ -163,7 +178,9 @@ namespace nier {
   void reportPasses(uint32_t seconds) {
     static uint64_t last = 0;
     uint64_t now = renderTargetChanges();
-    log("%3us render target changes %llu (+2 per target copy)", seconds, static_cast<unsigned long long>(now - last));
+    log("%3us render target changes %llu (+2 per target copy) | not cleared / not copied by the game %llu / %llu",
+      seconds, static_cast<unsigned long long>(now - last), static_cast<unsigned long long>(g_clearsLeft.exchange(0)),
+      static_cast<unsigned long long>(g_copiesLeft.exchange(0)));
     last = now;
 
     if (seconds % 30u == 0u)
