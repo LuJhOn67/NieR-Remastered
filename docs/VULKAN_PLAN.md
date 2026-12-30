@@ -1,6 +1,8 @@
 # Vulkan Backend Plan
 
-This document maps every DirectX 12 dependency in `engine/src/`, its Vulkan 1.3 equivalent, the shared-engine vs. backend boundary for switching between DX12 and Vulkan, the DXBC-to-SPIR-V shader translation options, and an incremental migration order where the DX12 backend stays working and tested after every step.
+This document maps every DirectX 12 dependency in `engine/src/`, its Vulkan equivalent, the shared-engine vs. backend boundary for switching between DX12 and Vulkan, the DXBC-to-SPIR-V shader translation options, and an incremental migration order where the DX12 backend stays working and tested after every step.
+
+**Target Vulkan version:** Use **Vulkan 1.3** as the minimum floor (for broad Android / Turnip compatibility), and automatically opt into **Vulkan 1.4** features (`push_descriptor`, `dynamic_rendering_local_reads`, `maintenance5/6`) on desktop Windows and PC Linux ports (NVIDIA, Mesa RADV, Mesa ANV) whenever the driver reports `apiVersion >= 1.4`.
 
 ---
 
