@@ -488,12 +488,15 @@ int main() {
   // The preview window: a list with a copy shows exactly one image, a list without one shows none
   {
     D3D12_RESOURCE_DESC pd = { D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 64, 64, 1, 1, DXGI_FORMAT_R8G8B8A8_TYPELESS, { 1, 0 } };
-    Microsoft::WRL::ComPtr<ID3D12Resource> picture, other;
+    Microsoft::WRL::ComPtr<ID3D12Resource> picture, other, wrongFmt;
     assert(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &pd, D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr,
       IID_PPV_ARGS(&picture))));
     pd.Width = 32;
     assert(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &pd, D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr,
       IID_PPV_ARGS(&other))));
+    pd.Format = DXGI_FORMAT_R32_FLOAT;
+    assert(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &pd, D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr,
+      IID_PPV_ARGS(&wrongFmt))));
     uint32_t frame = 5;
     auto copy = [](ID3D12Resource* r) { auto open = frameList(); return previewCopy(open.list, open.queue, r); };
     assert(!copy(picture.Get()));                   // off
@@ -505,12 +508,16 @@ int main() {
     frameNext(device.Get(), nullptr, frame++);
     assert(previewShown() == 1);
     frameNext(device.Get(), nullptr, frame++);      // no copy in that one
-    assert(previewShown() == 1 && !copy(other.Get()));
-    for (int i = 0; i < 20; i++) {                  // more frames than images
+    assert(previewShown() == 1 && !copy(wrongFmt.Get()));
+    // A second size resizes the swap chain and is shown
+    assert(copy(other.Get()));
+    frameNext(device.Get(), nullptr, frame++);
+    assert(previewShown() == 2);
+    for (int i = 0; i < 20; i++) {                  // resizes back and runs more frames than images
       assert(copy(picture.Get()));
       frameNext(device.Get(), nullptr, frame++);
     }
-    assert(previewShown() == 21 && device->GetDeviceRemovedReason() == S_OK);
+    assert(previewShown() == 22 && device->GetDeviceRemovedReason() == S_OK);
     Sleep(300);
     assert(!previewVisible());                      // pictures keep coming, but another program has the focus
     HWND w = FindWindowW(L"NierEnginePreview", L"NieR DX12");

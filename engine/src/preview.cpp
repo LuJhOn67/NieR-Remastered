@@ -37,6 +37,26 @@ namespace nier {
       }
     }
 
+    bool waitQueue(ID3D12CommandQueue* queue) {
+      ComPtr<ID3D12Device> device;
+      ComPtr<ID3D12Fence> fence;
+
+      if (!queue || FAILED(queue->GetDevice(IID_PPV_ARGS(&device)))
+       || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
+        return false;
+
+      HANDLE ev = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+
+      if (!ev)
+        return false;
+
+      bool ok = SUCCEEDED(queue->Signal(fence.Get(), 1))
+        && SUCCEEDED(fence->SetEventOnCompletion(1, ev))
+        && ::WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0;
+      ::CloseHandle(ev);
+      return ok;
+    }
+
     HRESULT makeChain(ID3D12CommandQueue* queue, HWND window) {
       // Windows' own dxgi: the one linked by name is DXVK's in the game folder, and that refuses a DX12 queue
       wchar_t path[MAX_PATH + 16];
@@ -126,9 +146,9 @@ namespace nier {
         return;
       }
 
-      g_ready.store(true, std::memory_order_release);
-      ::SetTimer(window, 1, 100, nullptr);
       log("preview: window ready, picture %ux%u format %d", g_desc.Width, g_desc.Height, int(g_desc.Format));
+      ::SetTimer(window, 1, 100, nullptr);
+      g_ready.store(true, std::memory_order_release);
 
       for (MSG m; ::GetMessageW(&m, nullptr, 0, 0) > 0; )
         ::DispatchMessageW(&m);
@@ -174,10 +194,24 @@ namespace nier {
     if (!g_ready.load(std::memory_order_acquire))
       return false;
 
-    // shortcut: the window keeps the first picture's size; resize the swap chain when changing resolution matters
     if (g_desc.Width != d.Width || g_desc.Height != d.Height || g_desc.Format != format) {
-      g_other++;
-      return false;
+      if (!waitQueue(queue)) {
+        g_other++;
+        return false;
+      }
+
+      HRESULT hr = g_chain->ResizeBuffers(Images, UINT(d.Width), d.Height, format, 0);
+
+      if (FAILED(hr)) {
+        log("preview: ResizeBuffers %ux%u format %d FAILED %08X", UINT(d.Width), d.Height, int(format), uint32_t(hr));
+        g_other++;
+        return false;
+      }
+
+      g_desc.Width = UINT(d.Width);
+      g_desc.Height = d.Height;
+      g_desc.Format = format;
+      log("preview: resized to %ux%u format %d", g_desc.Width, g_desc.Height, int(g_desc.Format));
     }
 
     ComPtr<ID3D12Resource> image;
