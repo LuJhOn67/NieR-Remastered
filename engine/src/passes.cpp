@@ -114,9 +114,8 @@ namespace nier {
     }
 
     int __fastcall clearHook(void* context, const uint32_t* desc) {
-      // Ours before the game's: a compared target is copied with what was drawn on it.
-      // Depth / stencil are still cleared: the game's compute work runs on D3D11, and those clears cost next to nothing
-      if (bindCensusClear(context, desc) && bindGameDrawsOff() && !(desc[3] & 6u)) {
+      // Ours before the game's: a compared target is copied with what was drawn on it
+      if (bindCensusClear(context, desc) && bindGameDrawsOff()) {
         g_clearsLeft.fetch_add(1, std::memory_order_relaxed);
         return 1;
       }

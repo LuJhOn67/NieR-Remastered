@@ -956,12 +956,12 @@ namespace nier {
   }
 
 
-  void bindResolve(ID3D11DeviceContext* d3d, ID3D11Resource* dst, UINT dstSub, ID3D11Resource* src, UINT srcSub, DXGI_FORMAT format) {
+  bool bindResolve(ID3D11DeviceContext* d3d, ID3D11Resource* dst, UINT dstSub, ID3D11Resource* src, UINT srcSub, DXGI_FORMAT format) {
     if (!inCensus(d3d))
-      return;
+      return false;
 
     std::lock_guard lock(g_lock);
-    drawPathResolve(src, srcSub, dst, dstSub, format);
+    return drawPathResolve(src, srcSub, dst, dstSub, format);
   }
 
 
@@ -970,8 +970,7 @@ namespace nier {
       return false;
 
     std::lock_guard lock(g_lock);
-    drawPathClear(field<ID3D11DeviceContext*>(ctx, 8), desc);
-    return true;
+    return drawPathClear(field<ID3D11DeviceContext*>(ctx, 8), desc);
   }
 
 
@@ -1014,15 +1013,15 @@ namespace nier {
 
 
   // args: group counts at byte `offset` of this buffer (indirect), else desc {x, y, z}
-  static void bindCensusDispatch(const void* computeCtx, const uint32_t* desc, ID3D11Resource* args = nullptr, uint32_t offset = 0) {
+  static bool bindCensusDispatch(const void* computeCtx, const uint32_t* desc, ID3D11Resource* args = nullptr, uint32_t offset = 0) {
     if (!computeCtx || (!desc && !args))
-      return;
+      return false;
 
     // The compute context has no state cache: it binds straight to D3D11 (FINDINGS: Hw compute context), so read it back
     auto d3d = field<ID3D11DeviceContext*>(computeCtx, 8);
 
     if (!d3d || !inCensus(d3d))
-      return;
+      return false;
 
     ComPtr<ID3D11ComputeShader> cs;
     d3d->CSGetShader(&cs, nullptr, nullptr);
@@ -1080,10 +1079,10 @@ namespace nier {
     if (args) {
       g_census.indirect++;
       count(CatVb, args);
-      drawPathDispatch(cs.Get(), bytecode, tables, 0u, 0u, 0u, args, offset);
-    } else {
-      drawPathDispatch(cs.Get(), bytecode, tables, desc[0], desc[1], desc[2], nullptr, 0u);
+      return drawPathDispatch(cs.Get(), bytecode, tables, 0u, 0u, 0u, args, offset);
     }
+
+    return drawPathDispatch(cs.Get(), bytecode, tables, desc[0], desc[1], desc[2], nullptr, 0u);
   }
 
 
@@ -1095,6 +1094,15 @@ namespace nier {
     constexpr uint32_t ReadSlot = 9u;
     using DispatchFn = int(__fastcall*)(void* ctx, const uint32_t* desc);
     DispatchFn g_dispatch = nullptr;
+    std::atomic<uint64_t> g_dispatchesLeft;
+
+    // Compute vf29 / vf30 flip an optional uint32_t[2]* fence at desc + 0x10 to {1, 0} after submitting to D3D11
+    void finishDispatchFence(const void* desc) {
+      if (auto fence = desc ? field<volatile long*>(desc, 0x10) : nullptr) {
+        ::InterlockedExchange(fence, 1);
+        ::InterlockedExchange(fence + 1, 0);
+      }
+    }
 
     int __fastcall dispatchHook(void* ctx, const uint32_t* desc) {
       if (ctx) {
@@ -1102,7 +1110,12 @@ namespace nier {
         keepContextHooks();
       }
 
-      bindCensusDispatch(ctx, desc);
+      if (bindCensusDispatch(ctx, desc) && bindGameDrawsOff()) {
+        g_dispatchesLeft.fetch_add(1, std::memory_order_relaxed);
+        finishDispatchFence(desc);
+        return 1;
+      }
+
       return g_dispatch(ctx, desc);
     }
 
@@ -1176,9 +1189,23 @@ namespace nier {
     }
 
     int __fastcall indirectHook(void* ctx, uint64_t desc, uint64_t a2, uint64_t a3) {
-      if (desc)
+      if (ctx) {
+        watchContext(field<ID3D11DeviceContext*>(ctx, 8));
+        keepContextHooks();
+      }
+
+      bool ours = false;
+
+      if (desc) {
         if (ID3D11Resource* args = bufferOf(field<uint64_t>(desc, 0), 0x18))
-          bindCensusDispatch(ctx, nullptr, args, field<uint32_t>(desc, 8));
+          ours = bindCensusDispatch(ctx, nullptr, args, field<uint32_t>(desc, 8));
+      }
+
+      if (ours && bindGameDrawsOff()) {
+        g_dispatchesLeft.fetch_add(1, std::memory_order_relaxed);
+        finishDispatchFence(reinterpret_cast<const void*>(desc));
+        return 1;
+      }
 
       return g_compute[IndirectSlot](ctx, desc, a2, a3);
     }
@@ -1260,9 +1287,10 @@ namespace nier {
     {
       std::lock_guard lock(g_lock);
       log("%3us particle counts: %u buffers copied, %u reads (%u bytes) | %u words compared with ours (%u not zero), "
-        "%u differ (last: game %u, ours %u), %u reads too early",
+        "%u differ (last: game %u, ours %u), %u reads too early | not dispatched by the game %llu",
         seconds, drawPathCountCopies(), g_countReads, g_countBytes, g_countCompare.compared, g_countCompare.nonzero,
-        g_countCompare.differ, g_countCompare.game, g_countCompare.ours, g_countCompare.early);
+        g_countCompare.differ, g_countCompare.game, g_countCompare.ours, g_countCompare.early,
+        static_cast<unsigned long long>(g_dispatchesLeft.exchange(0)));
       g_countReads = 0;
       g_countCompare = { };
     }

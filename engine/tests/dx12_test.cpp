@@ -105,6 +105,19 @@ static void testTargetHook() {
   assert(reinterpret_cast<decltype(&gameTargets)>(slots[1][11])(nullptr, nullptr, nullptr) == 7u);
   assert(reinterpret_cast<int(*)(void*, void*, int, const int*, uint8_t)>(slots[1][18])(nullptr, nullptr, 0, nullptr, 0) == 7);
   assert(g_gameCalls == 3);
+
+  // Same for compute dispatches (vf29 / vf30): an unrecorded dispatch must still reach the game
+  static void* computeSlots[35];
+  static HookedClass compute;
+  std::fill(std::begin(computeSlots), std::end(computeSlots), reinterpret_cast<void*>(&gameTargets));
+  compute.label = "test-compute";
+  compute.vtable.slots = computeSlots;
+  compute.vtable.count = 35u;
+  assert(hookClass(compute));
+  hookDispatch(compute);
+  assert(reinterpret_cast<int(*)(void*, const uint32_t*)>(computeSlots[29])(nullptr, nullptr) == 7);
+  assert(reinterpret_cast<int(*)(void*, uint64_t, uint64_t, uint64_t)>(computeSlots[30])(nullptr, 0, 0, 0) == 7);
+  assert(g_gameCalls == 5);
 }
 
 // D3D11 destroys an object under its own lock while another thread, holding the bindings lock, waits for D3D11: the

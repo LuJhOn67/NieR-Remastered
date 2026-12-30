@@ -847,13 +847,13 @@ namespace nier {
   }
 
 
-  void drawPathClear(ID3D11DeviceContext* d3d, const uint32_t* desc) {
+  bool drawPathClear(ID3D11DeviceContext* d3d, const uint32_t* desc) {
     auto device = dx12Device();
     auto frame = frameList();
 
     if (!d3d || !desc || !device || !frame.list) {
       g_clearsSkipped++;
-      return;
+      return false;
     }
 
     ID3D12GraphicsCommandList* list = frame.list;
@@ -866,6 +866,8 @@ namespace nier {
 
     for (uint32_t i = 0; i < 4u; i++)
       rtViews[i].Attach(raw[i]);
+
+    bool ok = true;
 
     // Hw clear desc (FINDINGS: vf11): {ARGB colour, float depth, u8 stencil, flags: 1 colour, 2 depth, 4 stencil}
     if (desc[3] & 1u) {
@@ -889,6 +891,7 @@ namespace nier {
         // A clear can come before the census's first draw onto this target: its copy is made here then
         if (!game || !copyOf(game.Get(), ours)) {
           g_clearsSkipped++;
+          ok = false;
           continue;
         }
 
@@ -897,6 +900,7 @@ namespace nier {
 
         if (!rtvFor(device, list, v.Get(), ours.resource.Get(), 0.0f, h)) {
           g_clearsSkipped++;
+          ok = false;
           continue;
         }
 
@@ -918,7 +922,7 @@ namespace nier {
       if ((vd.Flags & (D3D11_DSV_READ_ONLY_DEPTH | D3D11_DSV_READ_ONLY_STENCIL))
        || !game || !copyOf(game.Get(), ours)) {
         g_clearsSkipped++;
-        return;
+        return false;
       }
 
       // The compared target: a clear starts its next use, so the pass drawn so far is copied first
@@ -937,12 +941,14 @@ namespace nier {
 
       if (!dsvFor(device, list, view.Get(), ours.resource.Get(), value, h)) {
         g_clearsSkipped++;
-        return;
+        return false;
       }
 
       list->ClearDepthStencilView(h, D3D12_CLEAR_FLAGS(flags), value, uint8_t(desc[2] & 0xFFu), 0, nullptr);
       g_clears++;
     }
+
+    return ok;
   }
 
 
@@ -987,7 +993,7 @@ namespace nier {
   }
 
 
-  void drawPathResolve(ID3D11Resource* src, UINT srcSub, ID3D11Resource* dst, UINT dstSub, DXGI_FORMAT format) {
+  bool drawPathResolve(ID3D11Resource* src, UINT srcSub, ID3D11Resource* dst, UINT dstSub, DXGI_FORMAT format) {
     auto frame = frameList();
     DxCopy from, to;
 
@@ -995,7 +1001,7 @@ namespace nier {
     if (!src || !dst || !dx12Device() || !frame.list || dx12FindCopy(BindKind::GpuResource, src, from) != DxFind::Ok || !from.resource
      || !copyOf(dst, to) || homeOf(to.resource.Get()) == D3D12_RESOURCE_STATE_COMMON) {
       g_copiesSkipped++;
-      return;
+      return false;
     }
 
     ID3D12Resource* d = to.resource.Get();
@@ -1005,16 +1011,19 @@ namespace nier {
     const UINT mips = d->GetDesc().MipLevels;
     firstUse(d, { dstSub % mips, dstSub / mips });   // like drawPathCopy: no guessed clear over it
     g_copies++;
+    return true;
   }
 
 
-  void drawPathDispatch(const void* cs, const std::shared_ptr<const std::vector<uint8_t>>& bytecode, const TableHandles& tables, UINT x, UINT y, UINT z,
+  bool drawPathDispatch(const void* cs, const std::shared_ptr<const std::vector<uint8_t>>& bytecode, const TableHandles& tables, UINT x, UINT y, UINT z,
       ID3D11Resource* argsBuffer, UINT offset) {
     auto skip = [&](uint32_t why) {
       g_dispatchSkipped[why]++;
 
       for (uint32_t w = 0; w < tables.writeCount; w++)
         dx12MarkUnwritten(tables.writes[w]);
+
+      return false;
     };
 
     if (!bytecode)
@@ -1088,6 +1097,7 @@ namespace nier {
 
     frameNote({ reinterpret_cast<uintptr_t>(cs), FrameNoteDispatch, x, y * z });
     g_dispatches++;
+    return true;
   }
 
 

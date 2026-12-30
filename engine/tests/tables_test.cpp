@@ -139,11 +139,11 @@ static void testDispatches(ID3D12Device* device, ID3D11Device* d3d11) {
   assert(tables.ok && tables.writeCount == 1u);
   drawPathFill(args.Get(), groups, sizeof(groups));
   drawPathCounterSet(list.Get(), 3u);
-  drawPathDispatch(&bytecode, bytecode, tables, 0u, 0u, 0u, args.Get(), 12u);     // 3 + 2 groups of 5 = 13
-  drawPathDispatch(&bytecode, bytecode, tables, 0u, 0u, 0u, lone.Get(), 0u);      // args unknown: skipped
+  assert(drawPathDispatch(&bytecode, bytecode, tables, 0u, 0u, 0u, args.Get(), 12u));     // 3 + 2 groups of 5 = 13
+  assert(!drawPathDispatch(&bytecode, bytecode, tables, 0u, 0u, 0u, lone.Get(), 0u));     // args unknown: skipped
   drawPathCounterCopy(args.Get(), 12u, list.Get());
-  drawPathDispatch(&bytecode, bytecode, tables, 0u, 0u, 0u, args.Get(), 12u);     // 13 + 13 groups of 5 = 78
-  drawPathDispatch(&bytecode, bytecode, tables, 1u, 2u, 1u, nullptr, 0u);         // direct: + 10 = 88
+  assert(drawPathDispatch(&bytecode, bytecode, tables, 0u, 0u, 0u, args.Get(), 12u));     // 13 + 13 groups of 5 = 78
+  assert(drawPathDispatch(&bytecode, bytecode, tables, 1u, 2u, 1u, nullptr, 0u));         // direct: + 10 = 88
   drawPathCounterCopy(result.Get(), 4u, list.Get());
   drawPathCounterCopy(result.Get(), Bytes, list.Get());                            // past the end: ignored
 
@@ -235,9 +235,10 @@ static void testResolve(ID3D12Device* device, ID3D11Device* d3d11) {
   d3d11->GetImmediateContext(&context);
   context->OMSetRenderTargets(1, view.GetAddressOf(), nullptr);
   drawPathBegin(true);
-  drawPathClear(context.Get(), clear);
-  drawPathResolve(ms.Get(), 0u, plain.Get(), 0u, td.Format);
-  drawPathResolve(unknown.Get(), 0u, plain.Get(), 0u, td.Format);   // a target we have no copy of: left out
+  assert(!drawPathClear(nullptr, clear));
+  assert(drawPathClear(context.Get(), clear));
+  assert(drawPathResolve(ms.Get(), 0u, plain.Get(), 0u, td.Format));
+  assert(!drawPathResolve(unknown.Get(), 0u, plain.Get(), 0u, td.Format));   // a target we have no copy of: left out
   drawPathEnd(nullptr);
   context->OMSetRenderTargets(0, nullptr, nullptr);
 
@@ -692,7 +693,7 @@ void testTables(ID3D12Device* device, IDXGIAdapter* warp) {
   cs.srv[0] = late.Get();
   TableHandles skipped = tablesDraw(2u, cs);
   assert(!skipped.ok && skipped.writeCount == 1u && skipped.writes[0] == filled.resource.Get());
-  drawPathDispatch(&shader, shader, skipped, 1u, 1u, 1u, nullptr, 0u);
+  assert(!drawPathDispatch(&shader, shader, skipped, 1u, 1u, 1u, nullptr, 0u));
   reader.srv[1] = nullptr;
   assert(!tablesDraw(1u, reader).ok);
   dx12MarkWritten(filled.resource.Get());

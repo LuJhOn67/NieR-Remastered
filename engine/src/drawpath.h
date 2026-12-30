@@ -25,16 +25,16 @@ namespace nier {
   // The viewport of the draw just handed to drawPathDraw; null if that was not recorded
   const D3D12_VIEWPORT* drawPathViewport();
   // Render thread, census frame, bindings lock held: the game's clear (Context vf11) on our copies of the bound targets
-  void drawPathClear(ID3D11DeviceContext* d3d, const uint32_t* desc);
+  bool drawPathClear(ID3D11DeviceContext* d3d, const uint32_t* desc);   // false: some part was not recorded
   // Same, the game's target copy (Context vf18): rect {x, y, w, h} of src's subresource 0 to dst's at 0, 0.
   // Null resources: a copy the census cannot record, only counted
   bool drawPathCopy(ID3D11DeviceContext* d3d, ID3D11Resource* src, ID3D11Resource* dst, const int* rect);   // false: not recorded
   // Same, the game's ResolveSubresource: a multisampled target into a plain texture
-  void drawPathResolve(ID3D11Resource* src, UINT srcSub, ID3D11Resource* dst, UINT dstSub, DXGI_FORMAT format);
+  bool drawPathResolve(ID3D11Resource* src, UINT srcSub, ID3D11Resource* dst, UINT dstSub, DXGI_FORMAT format);   // false: not recorded
   // Same, a compute dispatch: the game's CS (ID3D11ComputeShader*, its DXBC) with its tables (stage 2)
   // args: the game's buffer with the group counts at byte `offset` (indirect), null = x, y, z
-  void drawPathDispatch(const void* cs, const std::shared_ptr<const std::vector<uint8_t>>& bytecode, const TableHandles& tables, UINT x, UINT y, UINT z,
-    ID3D11Resource* args, UINT offset);
+  bool drawPathDispatch(const void* cs, const std::shared_ptr<const std::vector<uint8_t>>& bytecode, const TableHandles& tables, UINT x, UINT y, UINT z,
+    ID3D11Resource* args, UINT offset);   // false: not recorded
   // Same: contents the CPU gave a buffer that compute can write, onto our copy of it
   void drawPathFill(ID3D11Resource* game, const void* data, uint32_t size);
   // Any frame, bindings lock held: the CPU's data onto (a box of) one subresource of our copy of a texture.

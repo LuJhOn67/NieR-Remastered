@@ -70,7 +70,7 @@ namespace nier {
       g_staging.erase(it);
     }
     std::atomic<uint64_t> g_cbUpdates, g_cbBytes, g_structUploads, g_structBytes, g_structBusy;
-    std::atomic<uint64_t> g_texMirrored, g_texMirroredBytes, g_texSkipped, g_unhookedWrites;
+    std::atomic<uint64_t> g_texMirrored, g_texMirroredBytes, g_texSkipped, g_unhookedWrites, g_resolvesLeft;
 
     // Texture maps (vf5 WRITE_DISCARD): the game writes into DXVK's mapping itself (swapping the pointer like VB / IB
     // maps broke textures some callers write through another copy of it); at unmap that image goes, as a one-mip DDS,
@@ -392,7 +392,12 @@ namespace nier {
 
     void STDMETHODCALLTYPE d3dResolveHook(ID3D11DeviceContext* ctx, ID3D11Resource* dst, UINT dstSub, ID3D11Resource* src, UINT srcSub,
         DXGI_FORMAT format) {
-      bindResolve(ctx, dst, dstSub, src, srcSub, format);
+      if (bindResolve(ctx, dst, dstSub, src, srcSub, format) && bindGameDrawsOff()) {
+        g_resolvesLeft.fetch_add(1, std::memory_order_relaxed);
+        g_resolve.keep();
+        return;
+      }
+
       reinterpret_cast<D3dResolveFn>(g_resolve.original)(ctx, dst, dstSub, src, srcSub, format);
       g_resolve.keep();
     }
@@ -721,6 +726,10 @@ namespace nier {
     unsigned long long su = take(g_structUploads), sub = take(g_structBytes), busy = take(g_structBusy);
     unsigned long long vw = take(g_vbWritten), iw = take(g_ibWritten);
     unsigned long long txm = take(g_texMirrored), txb = take(g_texMirroredBytes), uw = take(g_unhookedWrites);
+    unsigned long long rl = take(g_resolvesLeft);
+
+    if (rl)
+      log("%3us MSAA resolves not done by the game: %llu", seconds, rl);
 
     if (txm || uw)
       log("%3us dynamic mirrors: %llu mapped textures (%.1f MB), %llu writes to %u buffers made outside the Hw hooks",
